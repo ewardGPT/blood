@@ -1,0 +1,194 @@
+namespace fleet_misc_scripts_tests
+
+test "columns list preserves the source order and count" {
+    assert fleet_misc_scripts.COL_COUNT == 58
+    assert fleet_misc_scripts.COLUMNS.len() == 58
+    assert fleet_misc_scripts.COLUMNS[0] == "hash"
+    assert fleet_misc_scripts.COLUMNS[1] == "name"
+    assert fleet_misc_scripts.COLUMNS[14] == "score"
+    assert fleet_misc_scripts.COLUMNS[37] == "ml_score"
+    assert fleet_misc_scripts.COLUMNS[57] == "cluster_label_new"
+    let csv = fleet_misc_scripts.columns_csv()
+    assert csv.starts_with("hash,name,phone")
+    assert csv.ends_with("cluster_profile,cluster_label_new")
+    let commas: u64 = 0
+    for i in 0..csv.len() {
+        if csv.byte(i) == ',' { commas += 1 }
+    }
+    assert commas == 57
+}
+
+test "null_when_empty classifies integer and real columns" {
+    assert fleet_misc_scripts.is_int_col("score")
+    assert fleet_misc_scripts.is_int_col("is_hot_lead")
+    assert fleet_misc_scripts.is_int_col("is_hot_lead_v2")
+    assert fleet_misc_scripts.is_int_col("aws_conv_score")
+    assert fleet_misc_scripts.is_int_col("cluster_label")
+    assert fleet_misc_scripts.is_int_col("cluster_label_new")
+    assert fleet_misc_scripts.is_real_col("ml_score")
+    assert fleet_misc_scripts.is_real_col("ensemble_score")
+    assert fleet_misc_scripts.is_real_col("ensemble_score_v2")
+    assert fleet_misc_scripts.is_real_col("conversion_probability")
+    assert fleet_misc_scripts.null_when_empty("score")
+    assert fleet_misc_scripts.null_when_empty("ml_score")
+    assert !fleet_misc_scripts.null_when_empty("name")
+    assert !fleet_misc_scripts.null_when_empty("price")
+    assert !fleet_misc_scripts.is_int_col("ensemble_tier")
+}
+
+test "normalize_cell turns empty int and real values into NULL but keeps text" {
+    assert fleet_misc_scripts.normalize_cell("score", .Text("")) is .Null
+    assert fleet_misc_scripts.normalize_cell("conversion_probability", .Text("")) is .Null
+    let kept = fleet_misc_scripts.normalize_cell("name", .Text(""))
+    assert kept is .Text(value) && value == ""
+    assert fleet_misc_scripts.normalize_cell("name", .Null) is .Null
+    let zero = fleet_misc_scripts.normalize_cell("score", .Int(0))
+    assert zero is .Int(v) && v == 0
+    let real_zero = fleet_misc_scripts.normalize_cell("ml_score", .Real(0.0))
+    assert real_zero is .Real(v) && v == 0.0
+    let text = fleet_misc_scripts.normalize_cell("score", .Text("not-empty"))
+    assert text is .Text(v) && v == "not-empty"
+}
+
+test "SQL builders produce expected clauses and PG parameter numbering" {
+    assert fleet_misc_scripts.truncate_sql() == "TRUNCATE TABLE leads"
+    assert fleet_misc_scripts.count_sql() == "SELECT COUNT(*) FROM leads"
+    assert fleet_misc_scripts.select_batch_sql(5000, 10000) == "SELECT * FROM leads LIMIT 5000 OFFSET 10000"
+    let one = fleet_misc_scripts.insert_chunk_sql(1)
+    assert one.starts_with("INSERT INTO leads (hash,name,phone")
+    assert one.contains("VALUES ($1,$2,$3")
+    // The 58th placeholder closes the single row.
+    assert one.contains("$58) ON CONFLICT (hash) DO NOTHING")
+    let two = fleet_misc_scripts.insert_chunk_sql(2)
+    assert two.contains("$58),($59,$60")
+    assert two.contains("$116) ON CONFLICT (hash) DO NOTHING")
+    assert fleet_misc_scripts.chunk_rows(32767, 58) == 564
+    assert fleet_misc_scripts.chunk_rows(58, 58) == 1
+    assert fleet_misc_scripts.chunk_rows(10, 58) == 1
+}
+
+priv fn migrate_env(pairs: Vec<(str, str)>) -> fleet_misc_scripts.EnvStore {
+    let store = fleet_misc_scripts.env_store_new()
+    for pair in pairs {
+        fleet_misc_scripts.env_set(mut store, pair.0, pair.1)
+    }
+    store
+}
+
+test "resolve_pg_settings prefers MIGRATE_PG over standard PG variables" {
+    let env = migrate_env([
+        ("PGHOST", "pg-standard.invalid"),
+        ("PGPORT", "6543"),
+        ("PGDATABASE", "standard_db"),
+        ("PGUSER", "standard_user"),
+        ("PGPASSWORD", "standard-fake-pass"),
+        ("MIGRATE_PG_HOST", "pg-migrate.invalid"),
+        ("MIGRATE_PG_PORT", "15432"),
+        ("MIGRATE_PG_DATABASE", "migrate_db"),
+        ("MIGRATE_PG_USER", "migrate_user"),
+        ("MIGRATE_PG_PASSWORD", "migrate-fake-pass"),
+    ])
+    match fleet_misc_scripts.resolve_pg_settings(env) {
+        .Ok(settings) => {
+            assert settings.host == "pg-migrate.invalid"
+            assert settings.port == 15432
+            assert settings.database == "migrate_db"
+            assert settings.user == "migrate_user"
+            assert settings.password == "migrate-fake-pass"
+            assert fleet_misc_scripts.pg_target_label(settings) == "pg-migrate.invalid/migrate_db"
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "resolve_pg_settings falls back to PG variables and defaults port" {
+    let env = migrate_env([
+        ("PGHOST", "pg-fallback.invalid"),
+        ("PGDATABASE", "fallback_db"),
+        ("PGUSER", "fallback_user"),
+    ])
+    match fleet_misc_scripts.resolve_pg_settings(env) {
+        .Ok(settings) => {
+            assert settings.host == "pg-fallback.invalid"
+            assert settings.port == 5432
+            assert settings.database == "fallback_db"
+            assert settings.user == "fallback_user"
+            assert settings.password == ""
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "resolve_pg_settings reports missing and invalid values without secrets" {
+    let missing = migrate_env([("PGDATABASE", "db"), ("PGUSER", "user")])
+    match fleet_misc_scripts.resolve_pg_settings(missing) {
+        .Ok(_) => assert false,
+        .Err(message) => assert message == "PGHOST or MIGRATE_PG_HOST is required",
+    }
+    let missing_db = migrate_env([("PGHOST", "h"), ("PGUSER", "u")])
+    match fleet_misc_scripts.resolve_pg_settings(missing_db) {
+        .Ok(_) => assert false,
+        .Err(message) => assert message == "PGDATABASE or MIGRATE_PG_DATABASE is required",
+    }
+    let missing_user = migrate_env([("PGHOST", "h"), ("PGDATABASE", "d")])
+    match fleet_misc_scripts.resolve_pg_settings(missing_user) {
+        .Ok(_) => assert false,
+        .Err(message) => assert message == "PGUSER or MIGRATE_PG_USER is required",
+    }
+    let bad_port = migrate_env([
+        ("PGHOST", "h"),
+        ("PGDATABASE", "d"),
+        ("PGUSER", "u"),
+        ("PGPORT", "70000"),
+        ("PGPASSWORD", "fake-secret-not-in-error"),
+    ])
+    match fleet_misc_scripts.resolve_pg_settings(bad_port) {
+        .Ok(_) => assert false,
+        .Err(message) => {
+            assert message == "invalid PostgreSQL port (expected 1..65535)"
+            assert !message.contains("fake-secret")
+        },
+    }
+    assert fleet_misc_scripts.parse_port("5432") == .Some(5432)
+    assert fleet_misc_scripts.parse_port("0") is .None
+    assert fleet_misc_scripts.parse_port("-1") is .None
+    assert fleet_misc_scripts.parse_port("65535") == .Some(65535)
+    assert fleet_misc_scripts.parse_port("65536") is .None
+}
+
+test "resolve_sqlite_path prefers argument then env then HOME then neutral fallback" {
+    assert fleet_misc_scripts.resolve_sqlite_path(.Some("/arg/leads.db"), .Some("/env/leads.db"), .Some("/home/u")) == "/arg/leads.db"
+    assert fleet_misc_scripts.resolve_sqlite_path(.None, .Some("/env/leads.db"), .Some("/home/u")) == "/env/leads.db"
+    assert fleet_misc_scripts.resolve_sqlite_path(.None, .None, .Some("/home/u")) == "/home/u/scrape/leads.db"
+    assert fleet_misc_scripts.resolve_sqlite_path(.None, .None, .None) == "./scrape/leads.db"
+    assert fleet_misc_scripts.resolve_sqlite_path(.None, .Some(""), .Some("")) == "./scrape/leads.db"
+}
+
+test "migrate output lines match the source wording" {
+    assert fleet_misc_scripts.connecting_sqlite_line("/tmp/leads.db") == "Connecting to SQLite: /tmp/leads.db\n"
+    assert fleet_misc_scripts.total_leads_line(42) == "Total leads in SQLite: 42\n"
+    let settings = fleet_misc_scripts.PgSettings {
+        host: "db.invalid",
+        port: 5432,
+        database: "app",
+        user: "u",
+        password: "fake-password",
+    }
+    assert fleet_misc_scripts.connecting_pg_line(settings) == "Connecting to PG: db.invalid/app\n"
+    assert fleet_misc_scripts.migration_progress(250, 1000) == "  Migrated 250/1000 (25%)\n"
+    assert fleet_misc_scripts.migration_complete_line(1000) == "\n✅ Migration complete. PG has 1000 leads.\n"
+}
+
+test "parse_migrate_args supports --sqlite and rejects unknown flags" {
+    let ok = fleet_misc_scripts.parse_migrate_args(["--sqlite", "/tmp/a.db"])
+    assert ok.sqlite_path == .Some("/tmp/a.db")
+    assert ok.error is .None
+    let eq = fleet_misc_scripts.parse_migrate_args(["--sqlite=/tmp/b.db"])
+    assert eq.sqlite_path == .Some("/tmp/b.db")
+    let missing = fleet_misc_scripts.parse_migrate_args(["--sqlite"])
+    assert missing.error is .Some("argument --sqlite: expected one argument")
+    let unknown = fleet_misc_scripts.parse_migrate_args(["--other"])
+    assert unknown.error is .Some("unrecognized argument: --other")
+    let help = fleet_misc_scripts.parse_migrate_args(["--help"])
+    assert help.help
+}

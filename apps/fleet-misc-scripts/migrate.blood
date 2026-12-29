@@ -1,0 +1,286 @@
+namespace fleet_misc_scripts
+
+pub const COL_COUNT: u64 = 58
+
+pub const COLUMNS: [str; 58] = [
+    "hash", "name", "phone", "address", "rating", "reviews", "category", "website",
+    "booking_url", "price", "status", "sponsored", "query", "line_type", "score",
+    "quality", "scraped_at", "email", "verification_status", "verification_date",
+    "bounce_score", "verified", "sub_segment", "conv_score", "compliance_status",
+    "normalized_name", "intel_title", "intel_word_count", "intel_services",
+    "intel_status", "trust_score", "crawler_email", "synced_at", "email_source",
+    "email_found_at", "source", "hubspot_pushed_at", "ml_score", "ensemble_score",
+    "ensemble_tier", "is_hot_lead", "ensemble_score_v2", "ensemble_tier_v2",
+    "is_hot_lead_v2", "conversion_probability", "company_size", "revenue_estimate",
+    "outreach_angle", "reasoning", "review_sentiment", "enrichment_provider",
+    "enriched_at", "aws_conv_score", "hopper_enriched_at", "created_at",
+    "cluster_label", "cluster_profile", "cluster_label_new",
+]
+
+pub const PG_MAX_PARAMS: u64 = 32767
+pub const BATCH_SIZE: u64 = 5000
+
+pub const MIGRATE_USAGE: str = "usage: fleet-misc-scripts migrate-to-pg [--sqlite PATH]\n\nMigrate leads rows from SQLite to PostgreSQL. The PostgreSQL host, database, user,\nand password come from PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD or the\nMIGRATE_PG_HOST/MIGRATE_PG_PORT/MIGRATE_PG_DATABASE/MIGRATE_PG_USER/MIGRATE_PG_PASSWORD\noverrides. Secrets are never printed.\n"
+
+@derive(Eq, Show)
+pub struct MigrateCli {
+    pub sqlite_path: Option<str>,
+    pub help: bool,
+    pub error: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct PgSettings {
+    pub host: str,
+    pub port: u16,
+    pub database: str,
+    pub user: str,
+    pub password: str,
+}
+
+pub fn parse_migrate_args(args: [str]) -> MigrateCli {
+    let sqlite_path: Option<str> = .None
+    let help: bool = false
+    let error: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            help = true
+        } else if arg == "--sqlite" {
+            if i + 1 >= args.len() {
+                error = .Some("argument --sqlite: expected one argument")
+                break
+            }
+            if args[i + 1].len() == 0 {
+                error = .Some("argument --sqlite: path must not be empty")
+                break
+            }
+            sqlite_path = .Some(args[i + 1].clone())
+            i += 1
+        } else if arg.starts_with("--sqlite=") {
+            let value = arg[9..].clone()
+            if value.len() == 0 {
+                error = .Some("argument --sqlite: path must not be empty")
+                break
+            }
+            sqlite_path = .Some(value)
+        } else {
+            error = .Some("unrecognized argument: $arg")
+            break
+        }
+        i += 1
+    }
+    MigrateCli { sqlite_path, help, error }
+}
+
+pub fn is_int_col(name: str) -> bool {
+    name == "score"
+        || name == "is_hot_lead"
+        || name == "is_hot_lead_v2"
+        || name == "aws_conv_score"
+        || name == "cluster_label"
+        || name == "cluster_label_new"
+}
+
+pub fn is_real_col(name: str) -> bool {
+    name == "ml_score"
+        || name == "ensemble_score"
+        || name == "ensemble_score_v2"
+        || name == "conversion_probability"
+}
+
+pub fn null_when_empty(name: str) -> bool {
+    is_int_col(name) || is_real_col(name)
+}
+
+@derive(Show)
+pub enum SqliteCell {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Blob(Vec<u8>),
+}
+
+/// Mirrors the source's NULL_WHEN_EMPTY rule: empty/None values in the int/real columns
+/// become NULL, while an empty string in a text column is preserved.
+pub fn normalize_cell(column: str, cell: SqliteCell) -> SqliteCell {
+    match cell {
+        .Null => .Null,
+        .Int(value) => .Int(value),
+        .Real(value) => .Real(value),
+        .Text(value) => if null_when_empty(column) && value.len() == 0 { .Null } else { .Text(value.clone()) },
+        .Blob(value) => .Blob(value.clone()),
+    }
+}
+
+pub fn columns_csv() -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < COLUMNS.len() {
+        if i > 0 { out.push(",") }
+        out.push(COLUMNS[i])
+        i += 1
+    }
+    out
+}
+
+pub fn truncate_sql() -> str {
+    "TRUNCATE TABLE leads"
+}
+
+pub fn count_sql() -> str {
+    "SELECT COUNT(*) FROM leads"
+}
+
+pub fn select_batch_sql(limit: u64, offset: u64) -> str {
+    let out: str = "SELECT * FROM leads LIMIT "
+    out.push_u64(limit)
+    out.push(" OFFSET ")
+    out.push_u64(offset)
+    out
+}
+
+pub fn insert_chunk_sql(rows: u64) -> str {
+    let out: str = "INSERT INTO leads ("
+    out.push(columns_csv())
+    out.push(") VALUES ")
+    let param: u64 = 1
+    let r: u64 = 0
+    while r < rows {
+        if r > 0 { out.push(",") }
+        out.push("(")
+        let c: u64 = 0
+        while c < COL_COUNT {
+            if c > 0 { out.push(",") }
+            out.push("$")
+            out.push_u64(param)
+            param += 1
+            c += 1
+        }
+        out.push(")")
+        r += 1
+    }
+    out.push(" ON CONFLICT (hash) DO NOTHING")
+    out
+}
+
+pub fn chunk_rows(max_params: u64, columns: u64) -> u64 {
+    if columns == 0 { return 1 }
+    let n = max_params / columns
+    if n == 0 { 1 } else { n }
+}
+
+pub fn parse_port(raw: str) -> Option<u16> {
+    if raw.len() == 0 { return .None }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc > 65535 { return .None }
+        i += 1
+    }
+    if acc == 0 { return .None }
+    .Some(acc.to_u16())
+}
+
+priv fn pick_env(env: EnvStore, primary: str, fallback: str) -> Option<str> {
+    match env_get(env, primary) {
+        .Some(v) => if v.len() > 0 { return .Some(v) },
+        .None => (),
+    }
+    match env_get(env, fallback) {
+        .Some(v) => if v.len() > 0 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn pick_env3(env: EnvStore, primary: str, alias: str, fallback: str) -> Option<str> {
+    match pick_env(env, primary, alias) {
+        .Some(v) => .Some(v),
+        .None => match env_get(env, fallback) {
+            .Some(v) => if v.len() > 0 { .Some(v) } else { .None },
+            .None => .None,
+        },
+    }
+}
+
+/// Resolve PostgreSQL connection parameters from an environment map. Credentials never appear
+/// in error messages; host/database/user are required, password is optional.
+pub fn resolve_pg_settings(env: EnvStore) -> Result<PgSettings, str> {
+    let host = match pick_env(env, "MIGRATE_PG_HOST", "PGHOST") {
+        .Some(v) => v,
+        .None => return .Err("PGHOST or MIGRATE_PG_HOST is required"),
+    }
+    let database = match pick_env3(env, "MIGRATE_PG_DATABASE", "MIGRATE_PG_DB", "PGDATABASE") {
+        .Some(v) => v,
+        .None => return .Err("PGDATABASE or MIGRATE_PG_DATABASE is required"),
+    }
+    let user = match pick_env(env, "MIGRATE_PG_USER", "PGUSER") {
+        .Some(v) => v,
+        .None => return .Err("PGUSER or MIGRATE_PG_USER is required"),
+    }
+    let port: u16 = match pick_env(env, "MIGRATE_PG_PORT", "PGPORT") {
+        .Some(raw) => match parse_port(raw) {
+            .Some(p) => p,
+            .None => return .Err("invalid PostgreSQL port (expected 1..65535)"),
+        },
+        .None => 5432u16,
+    }
+    let password = pick_env(env, "MIGRATE_PG_PASSWORD", "PGPASSWORD") ?? ""
+    .Ok(PgSettings { host, port, database, user, password })
+}
+
+pub fn resolve_sqlite_path(override_path: Option<str>, env_path: Option<str>, home: Option<str>) -> str {
+    match override_path {
+        .Some(p) => if p.len() > 0 { return p.clone() },
+        .None => (),
+    }
+    match env_path {
+        .Some(p) => if p.len() > 0 { return p.clone() },
+        .None => (),
+    }
+    let base = match home {
+        .Some(h) => if h.len() > 0 { h.clone() } else { "." },
+        .None => ".",
+    }
+    std.path.join(base, "scrape/leads.db")
+}
+
+pub fn pg_target_label(settings: PgSettings) -> str {
+    let out: str = settings.host.clone()
+    out.push("/")
+    out.push(settings.database)
+    out
+}
+
+pub fn connecting_sqlite_line(path: str) -> str {
+    "Connecting to SQLite: $path\n"
+}
+
+pub fn total_leads_line(total: u64) -> str {
+    "Total leads in SQLite: $total\n"
+}
+
+pub fn connecting_pg_line(settings: PgSettings) -> str {
+    "Connecting to PG: ${pg_target_label(settings)}\n"
+}
+
+pub fn migration_progress(offset: u64, total: u64) -> str {
+    let pct: u64 = if total == 0 { 0 } else { 100 * offset / total }
+    let out: str = "  Migrated "
+    out.push_u64(offset)
+    out.push("/")
+    out.push_u64(total)
+    out.push(" (")
+    out.push_u64(pct)
+    out.push("%)\n")
+    out
+}
+
+pub fn migration_complete_line(pg_count: u64) -> str {
+    "\n✅ Migration complete. PG has ${pg_count} leads.\n"
+}

@@ -1,0 +1,335 @@
+namespace fleet_misc_scripts
+
+pub const AGENTS_MD_NAME: str = "AGENTS.md"
+
+pub const SAMPLE_AGENTS_MD: str = "# Project conventions (benchmark fixture)\n\n## Rules\n- Tests live next to source files, named *_test.py\n- Use conventional commits: feat|fix|chore(scope): description\n- No type-error suppression (no type: ignore)\n- Run the test suite before declaring done\n"
+
+pub const BENCH_USAGE: str = "usage: fleet-misc-scripts bench-agents-md --agent AGENT --tasks TASKS --out OUT [--repo DIR] [--runs N] [--verify]\n\nPaired AGENTS.md benchmark harness. Each task runs with and without AGENTS.md;\nwall-clock seconds and output bytes are written to a CSV and deltas printed.\n"
+
+@derive(Eq, Show)
+pub struct BenchOptions {
+    pub agent: str,
+    pub tasks: Option<str>,
+    pub out: Option<str>,
+    pub repo: Option<str>,
+    pub runs: u64,
+    pub verify: bool,
+}
+
+@derive(Eq, Show)
+pub struct BenchCli {
+    pub options: Option<BenchOptions>,
+    pub help: bool,
+    pub error: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct BenchCondition {
+    pub name: str,
+    pub with_md: bool,
+}
+
+@derive(Eq, Show)
+pub struct BenchRow {
+    pub task: str,
+    pub condition: str,
+    pub run: u64,
+    pub wall_clock_s: f64,
+    pub output_bytes: u64,
+    pub verify: str,
+}
+
+pub fn parse_bench_args(args: [str]) -> BenchCli {
+    let agent: Option<str> = .None
+    let tasks: Option<str> = .None
+    let out: Option<str> = .None
+    let repo: Option<str> = .None
+    let verify: bool = false
+    let runs: u64 = 1
+    let help: bool = false
+    let error: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            help = true
+        } else if arg == "--verify" {
+            verify = true
+        } else if arg == "--agent" || arg == "--tasks" || arg == "--out" || arg == "--repo" || arg == "--runs" {
+            if i + 1 >= args.len() {
+                error = .Some("argument ${arg}: expected one argument")
+                break
+            }
+            let value = args[i + 1].clone()
+            i += 1
+            if arg == "--agent" {
+                agent = .Some(value)
+            } else if arg == "--tasks" {
+                tasks = .Some(value)
+            } else if arg == "--out" {
+                out = .Some(value)
+            } else if arg == "--repo" {
+                repo = .Some(value)
+            } else {
+                match parse_runs(value) {
+                    .Some(n) => runs = n,
+                    .None => {
+                        error = .Some("argument --runs: invalid int value: '$value'")
+                        break
+                    },
+                }
+            }
+        } else if arg.starts_with("--agent=") || arg.starts_with("--tasks=") || arg.starts_with("--out=") || arg.starts_with("--repo=") || arg.starts_with("--runs=") {
+            let eq = find_first_eq(arg) ?? 0
+            let name = arg[0..eq].clone()
+            let value = arg[eq + 1..].clone()
+            if name == "--agent" {
+                agent = .Some(value)
+            } else if name == "--tasks" {
+                tasks = .Some(value)
+            } else if name == "--out" {
+                out = .Some(value)
+            } else if name == "--repo" {
+                repo = .Some(value)
+            } else {
+                match parse_runs(value) {
+                    .Some(n) => runs = n,
+                    .None => {
+                        error = .Some("argument --runs: invalid int value: '$value'")
+                        break
+                    },
+                }
+            }
+        } else {
+            error = .Some("unrecognized argument: $arg")
+            break
+        }
+        i += 1
+    }
+    if error is .None && !help {
+        if agent is .None {
+            error = .Some("the following arguments are required: --agent")
+        } else if tasks is .None {
+            error = .Some("the following arguments are required: --tasks")
+        } else if out is .None {
+            error = .Some("the following arguments are required: --out")
+        }
+    }
+    match error {
+        .Some(_) => BenchCli { options: .None, help, error },
+        .None => if help {
+            BenchCli { options: .None, help, error: .None }
+        } else {
+            let options = BenchOptions {
+                agent: agent ?? "",
+                tasks,
+                out,
+                repo,
+                runs,
+                verify,
+            }
+            BenchCli { options: .Some(options), help, error: .None }
+        },
+    }
+}
+
+priv fn find_first_eq(s: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '=' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_runs(raw: str) -> Option<u64> {
+    if raw.len() == 0 { return .None }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+        i += 1
+    }
+    .Some(acc)
+}
+
+pub fn parse_tasks(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in split_lines_py(text) {
+        let stripped = py_strip(line)
+        if stripped.len() > 0 {
+            out.push(stripped)
+        }
+    }
+    out
+}
+
+pub fn condition_order(task_index: u64) -> Vec<BenchCondition> {
+    let out = Vec.new<BenchCondition>()
+    if task_index % 2 == 0 {
+        out.push(BenchCondition { name: "with-agents-md", with_md: true })
+        out.push(BenchCondition { name: "without-agents-md", with_md: false })
+    } else {
+        out.push(BenchCondition { name: "without-agents-md", with_md: false })
+        out.push(BenchCondition { name: "with-agents-md", with_md: true })
+    }
+    out
+}
+
+pub fn round_two(value: f64) -> f64 {
+    std.f64.round_ties_even(value * 100.0) / 100.0
+}
+
+pub fn make_row(task: str, condition: str, run: u64, elapsed_s: f64, output_bytes: u64, verify: str) -> BenchRow {
+    BenchRow {
+        task: task.clone(),
+        condition: condition.clone(),
+        run,
+        wall_clock_s: round_two(elapsed_s),
+        output_bytes,
+        verify: verify.clone(),
+    }
+}
+
+pub fn verify_passed(exit_ok: bool, stdout: str, stderr: str) -> bool {
+    exit_ok && (stdout.contains("passed") || stderr.contains("passed"))
+}
+
+pub fn render_csv(rows: Vec<BenchRow>) -> str {
+    let out: str = "task,condition,run,wall_clock_s,output_bytes,verify\r\n"
+    for row in rows {
+        let wall: str = ""
+        std.text.push_f64_shortest(mut wall, row.wall_clock_s)
+        out.push(csv_field(row.task))
+        out.push(",")
+        out.push(csv_field(row.condition))
+        out.push(",")
+        out.push(u64_text(row.run))
+        out.push(",")
+        out.push(csv_field(wall))
+        out.push(",")
+        out.push(u64_text(row.output_bytes))
+        out.push(",")
+        out.push(csv_field(row.verify))
+        out.push("\r\n")
+    }
+    out
+}
+
+pub fn condition_rows(rows: Vec<BenchRow>, condition: str) -> Vec<BenchRow> {
+    let out = Vec.new<BenchRow>()
+    for row in rows {
+        if row.condition == condition {
+            out.push(BenchRow {
+                task: row.task.clone(),
+                condition: row.condition.clone(),
+                run: row.run,
+                wall_clock_s: row.wall_clock_s,
+                output_bytes: row.output_bytes,
+                verify: row.verify.clone(),
+            })
+        }
+    }
+    out
+}
+
+pub fn avg_wall(rows: Vec<BenchRow>) -> f64 {
+    if rows.len() == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for row in rows { sum += row.wall_clock_s }
+    sum / rows.len().to_f64()
+}
+
+pub fn avg_output(rows: Vec<BenchRow>) -> f64 {
+    if rows.len() == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for row in rows { sum += row.output_bytes.to_f64() }
+    sum / rows.len().to_f64()
+}
+
+pub fn count_verify_pass(rows: Vec<BenchRow>) -> u64 {
+    let n: u64 = 0
+    for row in rows {
+        if row.verify == "pass" { n += 1 }
+    }
+    n
+}
+
+priv fn pad_right_spaces(s: str, width: u64) -> str {
+    let out: str = ""
+    out.push(s)
+    if s.len() < width {
+        for _ in 0..width - s.len() {
+            out.push(" ")
+        }
+    }
+    out
+}
+
+pub fn render_bench_summary(rows: Vec<BenchRow>, out_path: str, verify_enabled: bool) -> str {
+    let out: str = "wrote "
+    out.push_u64(rows.len())
+    out.push(" rows to ")
+    out.push(out_path)
+    out.push("\n")
+
+    let with_rows = condition_rows(rows, "with-agents-md")
+    let without_rows = condition_rows(rows, "without-agents-md")
+
+    let conds: [str; 2] = ["with-agents-md", "without-agents-md"]
+    for cond in conds {
+        let rs = condition_rows(rows, cond)
+        if rs.len() > 0 {
+            let avg_t = avg_wall(rs)
+            let avg_b = avg_output(rs)
+            out.push(pad_right_spaces(cond, 18))
+            out.push(" n=")
+            out.push(pad_left_spaces(u64_text(rs.len()), 3))
+            out.push("  avg wall_clock=")
+            out.push(pad_left_spaces(fmt_fixed(avg_t, 1), 6))
+            out.push("s  avg output=")
+            out.push(pad_left_spaces(fmt_fixed(avg_b, 0), 8))
+            out.push("B")
+            if verify_enabled {
+                out.push("  verify pass=")
+                out.push_u64(count_verify_pass(rs))
+                out.push("/")
+                out.push_u64(rs.len())
+            }
+            out.push("\n")
+        }
+    }
+
+    if with_rows.len() > 0 && without_rows.len() > 0 {
+        let wt = avg_wall(with_rows)
+        let nt = avg_wall(without_rows)
+        let wb = avg_output(with_rows)
+        let nb = avg_output(without_rows)
+        if nt > 0.0 {
+            out.push("delta time   : ")
+            out.push(fmt_signed_fixed1(100.0 * (wt - nt) / nt))
+            out.push("% (with vs without)\n")
+        }
+        if nb > 0.0 {
+            out.push("delta output : ")
+            out.push(fmt_signed_fixed1(100.0 * (wb - nb) / nb))
+            out.push("% (with vs without)\n")
+        }
+        if verify_enabled {
+            out.push("verify       : ")
+            out.push_u64(count_verify_pass(with_rows))
+            out.push("/")
+            out.push_u64(with_rows.len())
+            out.push(" with vs ")
+            out.push_u64(count_verify_pass(without_rows))
+            out.push("/")
+            out.push_u64(without_rows.len())
+            out.push(" without\n")
+        }
+    }
+    out
+}

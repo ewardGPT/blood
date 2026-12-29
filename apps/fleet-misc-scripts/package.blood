@@ -1,0 +1,12 @@
+/// `fleet_misc_scripts`: bench-agents-md, migrate-to-pg, and consolidate-secrets ports.
+Package {
+    name: "fleet_misc_scripts"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_misc_scripts.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pg", caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

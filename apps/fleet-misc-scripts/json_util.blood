@@ -1,0 +1,232 @@
+namespace fleet_misc_scripts
+
+/// Ordered JSON tree matching Python's `json.loads` dict semantics: duplicate object keys
+/// keep the first position and the last value, and number text is preserved.
+@derive(Eq)
+pub enum Json {
+    Null,
+    Bool { value: bool },
+    Number { text: str },
+    Str { value: str },
+    Array { items: Vec<Json> },
+    Object { entries: Vec<JsonEntry> },
+}
+
+@derive(Eq)
+pub struct JsonEntry {
+    pub key: str,
+    pub value: Json,
+}
+
+pub fn json_obj_get(entries: Vec<JsonEntry>, key: str) -> Option<Json> {
+    for entry in entries {
+        if entry.key == key {
+            return .Some(entry.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn json_obj_set(mut entries: Vec<JsonEntry>, key: str, value: Json) {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key {
+            let old = std.mem.replace(mut entries[i].value, value.clone())
+            let _ = old
+            return
+        }
+        i += 1
+    }
+    entries.push(JsonEntry { key: key.clone(), value: value.clone() })
+}
+
+pub fn json_obj_remove(mut entries: Vec<JsonEntry>, key: str) {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key {
+            let _ = entries.try_remove(i)
+            return
+        }
+        i += 1
+    }
+}
+
+pub fn json_entries_snapshot(entries: Vec<JsonEntry>) -> Vec<JsonEntry> {
+    let out = Vec.new<JsonEntry>()
+    for entry in entries {
+        out.push(JsonEntry { key: entry.key.clone(), value: entry.value.clone() })
+    }
+    out
+}
+
+pub fn json_from_std(move value: std.json.Value) -> Json {
+    match value {
+        .Null => Json.Null,
+        .Bool { value: flag } => Json.Bool { value: flag },
+        .Number { value: number } => Json.Number { text: number.text },
+        .Str { value: text } => Json.Str { value: text },
+        .List { items } => {
+            let out = Vec.new<Json>()
+            let n = items.len()
+            let i: u64 = 0
+            while i < n {
+                out.push(json_from_std(std.buf.get(items, i).clone()))
+                i += 1
+            }
+            Json.Array { items: out }
+        },
+        .Object { keys, values } => {
+            let entries = Vec.new<JsonEntry>()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                let key = std.buf.get(keys, i)
+                let val = json_from_std(std.buf.get(values, i).clone())
+                json_obj_set(mut entries, key, val)
+                i += 1
+            }
+            Json.Object { entries }
+        },
+    }
+}
+
+pub fn json_parse(text: str) -> Result<Json, str> {
+    match try std.json.Value.parse(text) {
+        .Ok(value) => .Ok(json_from_std(value)),
+        .Err(_) => .Err("invalid JSON"),
+    }
+}
+
+pub fn json_object_entries(value: Json) -> Result<Vec<JsonEntry>, str> {
+    match value {
+        .Object { entries } => .Ok(entries.clone()),
+        _ => .Err("expected a JSON object"),
+    }
+}
+
+pub fn json_push_hex4(mut out: str, code: u32) {
+    out.push("\\u")
+    push_hex_nibble(mut out, (code >> 12) & 15)
+    push_hex_nibble(mut out, (code >> 8) & 15)
+    push_hex_nibble(mut out, (code >> 4) & 15)
+    push_hex_nibble(mut out, code & 15)
+}
+
+priv fn push_hex_nibble(mut out: str, nibble: u32) {
+    let v = nibble & 15
+    if v < 10 {
+        out.push_u64(v.to_u64())
+    } else if v == 10 {
+        out.push("a")
+    } else if v == 11 {
+        out.push("b")
+    } else if v == 12 {
+        out.push("c")
+    } else if v == 13 {
+        out.push("d")
+    } else if v == 14 {
+        out.push("e")
+    } else {
+        out.push("f")
+    }
+}
+
+/// Python `json.dumps(s, ensure_ascii=True)` string quoting.
+pub fn json_quote_python(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 34 {
+            out.push("\\\"")
+        } else if u == 92 {
+            out.push("\\\\")
+        } else if u == 8 {
+            out.push("\\b")
+        } else if u == 12 {
+            out.push("\\f")
+        } else if u == 10 {
+            out.push("\\n")
+        } else if u == 13 {
+            out.push("\\r")
+        } else if u == 9 {
+            out.push("\\t")
+        } else if u < 32 {
+            json_push_hex4(mut out, u)
+        } else if u < 127 {
+            std.text.push_char(mut out, c)
+        } else if u <= 0xffff {
+            json_push_hex4(mut out, u)
+        } else {
+            let v = u - 0x10000
+            let hi = 0xd800 + (v >> 10)
+            let lo = 0xdc00 + (v & 0x3ff)
+            json_push_hex4(mut out, hi)
+            json_push_hex4(mut out, lo)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn push_indent(mut out: str, depth: u64) {
+    for _ in 0..depth {
+        out.push("  ")
+    }
+}
+
+priv fn push_json_value(mut out: str, value: Json, depth: u64) {
+    match value {
+        .Null => out.push("null"),
+        .Bool { value: flag } => if flag { out.push("true") } else { out.push("false") },
+        .Number { text } => out.push(text),
+        .Str { value: text } => out.push(json_quote_python(text)),
+        .Array { items } => {
+            let n = items.len()
+            if n == 0 {
+                out.push("[]")
+            } else {
+                out.push("[\n")
+                let i: u64 = 0
+                while i < n {
+                    push_indent(mut out, depth + 1)
+                    let item = items[i].clone()
+                    push_json_value(mut out, item, depth + 1)
+                    if i + 1 < n { out.push(",") }
+                    out.push("\n")
+                    i += 1
+                }
+                push_indent(mut out, depth)
+                out.push("]")
+            }
+        },
+        .Object { entries } => {
+            let n = entries.len()
+            if n == 0 {
+                out.push("{}")
+            } else {
+                out.push("{\n")
+                let i: u64 = 0
+                while i < n {
+                    push_indent(mut out, depth + 1)
+                    let key = entries[i].key.clone()
+                    out.push(json_quote_python(key))
+                    out.push(": ")
+                    let val = entries[i].value.clone()
+                    push_json_value(mut out, val, depth + 1)
+                    if i + 1 < n { out.push(",") }
+                    out.push("\n")
+                    i += 1
+                }
+                push_indent(mut out, depth)
+                out.push("}")
+            }
+        },
+    }
+}
+
+/// Python `json.dumps(value, indent=2)` with `ensure_ascii=True` (no trailing newline).
+pub fn json_dumps_python(value: Json) -> str {
+    let out: str = ""
+    push_json_value(mut out, value, 0)
+    out
+}
