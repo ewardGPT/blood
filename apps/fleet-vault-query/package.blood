@@ -1,0 +1,9 @@
+/// `fleet_vault_query`: search the fleet Obsidian vault, its graph and Gortex.
+Package {
+    name: "fleet_vault_query"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_vault_query.main"
+    caps: [.Fs, .Env, .Process, .Stdio]
+    deps: [Dep { name: "regex", caps: [] }]
+}

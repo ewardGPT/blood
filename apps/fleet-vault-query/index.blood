@@ -1,0 +1,222 @@
+/// Pure parsing, matching, and rendering for `_meta/vault-index.json`.
+namespace fleet_vault_query
+
+@derive(Copy, Eq, Show)
+pub enum ParseJsonError {
+    Bad,
+}
+
+@derive(Eq, Show)
+pub struct Project {
+    pub slug: str,
+    pub match_tag: str,
+    pub aliases: Vec<str>,
+    pub tag_display: str,
+    pub path_display: str,
+    pub domain_display: str,
+    pub graph_nodes_display: str,
+    pub gortex_display: str,
+    pub seeds_open_display: str,
+}
+
+priv fn json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match (try obj.get(key)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+pub fn value_python_repr(v: std.json.Value) -> str {
+    match v {
+        .Null => "None",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => python_repr(value),
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(value_python_repr(items.get(i)))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let out: str = "{"
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if i > 0 { out.push(", ") }
+                out.push(python_repr(keys.get(i)))
+                out.push(": ")
+                out.push(value_python_repr(values.get(i)))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+/// Python `str(value)` for the scalar fields a vault index carries.
+pub fn value_python_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Null => "None",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Number { value } => value.text.clone(),
+        .List { .. } | .Object { .. } => value_python_repr(v),
+    }
+}
+
+priv fn display_field(meta: std.json.Value, key: str) -> str {
+    match json_field(meta, key) {
+        .Some(v) => value_python_str(v),
+        .None => "None",
+    }
+}
+
+priv fn match_tag_of(meta: std.json.Value) -> str {
+    match json_field(meta, "tag") {
+        .Some(v) => value_python_str(v),
+        .None => "",
+    }
+}
+
+priv fn aliases_of(meta: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let value = match json_field(meta, "aliases") {
+        .Some(v) => v,
+        .None => return out,
+    }
+    match value {
+        .Null => {},
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(value_python_str(items.get(i)))
+            }
+        },
+        .Str { value } => {
+            if value.len() > 0 {
+                let at: u64 = 0
+                while at < value.len() {
+                    let d = std.text.decode_char(value, at)
+                    out.push(value[at..at + d.len].clone())
+                    at += d.len
+                }
+            }
+        },
+        .Bool { value: b } => {
+            if b { out.push("True") }
+        },
+        .Number { .. } | .Object { .. } => return out,
+    }
+    out
+}
+
+priv fn project_from(slug: str, meta: std.json.Value) -> Project {
+    Project {
+        slug: slug.clone(),
+        match_tag: match_tag_of(meta),
+        aliases: aliases_of(meta),
+        tag_display: display_field(meta, "tag"),
+        path_display: display_field(meta, "path"),
+        domain_display: display_field(meta, "domain"),
+        graph_nodes_display: display_field(meta, "graph_nodes"),
+        gortex_display: display_field(meta, "gortex"),
+        seeds_open_display: display_field(meta, "seeds_open"),
+    }
+}
+
+/// Parse the `projects` object of a vault index, preserving file order.
+pub fn parse_projects(text: str) -> Result<Vec<Project>, ParseJsonError> {
+    let root = match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(ParseJsonError.Bad),
+    }
+    let out = Vec.new<Project>()
+    if !(root is .Object { .. }) { return .Ok(out) }
+    let projects = match json_field(root, "projects") {
+        .Some(v) => v,
+        .None => return .Ok(out),
+    }
+    if !(projects is .Object { .. }) { return .Ok(out) }
+    match projects {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let meta = values.get(i)
+                if meta is .Object { .. } {
+                    out.push(project_from(keys.get(i), meta))
+                }
+            }
+        },
+        _ => {},
+    }
+    .Ok(out)
+}
+
+priv fn project_matches(p: Project, needle: str) -> bool {
+    if std.text.ascii_lower_str(p.slug).contains(needle) { return true }
+    if std.text.ascii_lower_str(p.match_tag).contains(needle) { return true }
+    for alias in p.aliases {
+        if std.text.ascii_lower_str(alias).contains(needle) { return true }
+    }
+    false
+}
+
+/// Indices of projects whose slug, tag, or aliases contain `name` (case-insensitive ASCII).
+pub fn match_project_indices(projects: [Project], name: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let needle = std.text.ascii_lower_str(name)
+    for i in 0..projects.len() {
+        if project_matches(projects[i], needle) { out.push(i) }
+    }
+    out
+}
+
+/// Full path to a project's hub note.
+pub fn hub_path(vault: str, slug: str) -> str {
+    std.path.normalize(std.path.join(vault, "Projects/${slug}.md"))
+}
+
+/// Python `print()` output for one matching project hub (three lines).
+pub fn render_project_line(p: Project, vault: str) -> str {
+    let hub = hub_path(vault, p.slug)
+    let out: str = "${p.slug}: $hub\n"
+    out.push("  tag: ${p.tag_display}  path: ${p.path_display}\n")
+    out.push("  domain: ${p.domain_display}  graph nodes: ${p.graph_nodes_display}  gortex: ${p.gortex_display}  open tasks: ${p.seeds_open_display}\n")
+    out
+}
+
+/// Python `print(); print(hub[:3000])` suffix for a single project match.
+pub fn render_hub_suffix(hub_text: str) -> str {
+    let out: str = "\n"
+    out.push(truncate_chars(hub_text, 3000))
+    out.push("\n")
+    out
+}
+
+priv fn fn_or_null(root: std.json.Value, key: str) -> std.json.Value {
+    match json_field(root, key) {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+}
+
+/// Python `json.dumps({"vault": ..., "generated_at": ..., "counts": ..., "graph": ...}, indent=2)`.
+/// Returns the JSON text without a trailing newline.
+pub fn stats_json(text: str) -> Result<str, ParseJsonError> {
+    let root = match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(ParseJsonError.Bad),
+    }
+    let o = std.json.object()
+    o.push("vault", fn_or_null(root, "vault"))
+    o.push("generated_at", fn_or_null(root, "generated_at"))
+    o.push("counts", fn_or_null(root, "counts"))
+    o.push("graph", fn_or_null(root, "graph"))
+    let compact = std.json.Value.encode(o.finish())
+    match (try std.json.format_pretty_with(compact, std.json.PrettyOptions { escape_non_ascii: true })) {
+        .Ok(pretty) => .Ok(pretty),
+        .Err(_) => .Err(ParseJsonError.Bad),
+    }
+}

@@ -1,0 +1,230 @@
+/// Pure query engine pieces: file filtering, search, link extraction, and rendering.
+namespace fleet_vault_query
+
+/// Whether a vault-relative path is a markdown file outside the skipped directories.
+pub fn markdown_allowed(rel: str, with_graphify: bool) -> bool {
+    let parts = rel.split("/")
+    let n = parts.len()
+    if n == 0 { return false }
+    if !parts[n - 1].ends_with(".md") { return false }
+    for i in 0..n - 1 {
+        let part = parts[i]
+        if part == ".obsidian" || part == ".git" || part == ".Trash" { return false }
+        if !with_graphify && part == "Graphify" { return false }
+    }
+    true
+}
+
+/// One `search` output line: `rel:line_no:line[:400]` plus newline.
+pub fn format_search_hit(rel: str, line_no: u64, line: str) -> str {
+    "$rel:$line_no:${truncate_chars(line, 400)}\n"
+}
+
+/// Compile a Python-style search pattern with optional case folding.
+pub fn compile_pattern(pattern: str, ignore_case: bool) -> Result<regex.Matcher, regex.Refused> {
+    let source: str = if ignore_case { std.text.concat("(?i)", pattern) } else { pattern.clone() }
+    match (try regex.Matcher.compile(source, budget: .Runtime)) {
+        .Ok(m) => .Ok(m),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Scan `text` line-by-line and return formatted hits up to the global `max_hits` cutoff.
+pub fn search_text(
+    rel: str,
+    text: str,
+    matcher: regex.Matcher,
+    max_hits: i64,
+    hits_before: u64,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if regex.is_match(matcher, line) {
+            out.push(format_search_hit(rel, i + 1, line))
+            if (hits_before + out.len()).to_i64() >= max_hits { break }
+        }
+    }
+    out
+}
+
+/// Candidate indices for `open`, matching the Python insert(0)/append ordering.
+pub fn open_candidate_indices(rels: [str], note: str) -> Vec<u64> {
+    let needle = std.text.ascii_lower_str(note)
+    let exact = Vec.new<u64>()
+    let stems = Vec.new<u64>()
+    for i in 0..rels.len() {
+        let rel = rels[i]
+        let lower = std.text.ascii_lower_str(rel)
+        let exact_hit = lower == needle
+            || (lower.ends_with(".md") && lower[0..lower.len() - 3] == needle)
+        if exact_hit {
+            exact.push(i)
+        } else if std.text.ascii_lower_str(python_stem(rel)) == needle {
+            stems.push(i)
+        }
+    }
+    let out = Vec.new<u64>()
+    let k = exact.len()
+    let j: u64 = k
+    while j > 0 {
+        j -= 1
+        out.push(exact[j])
+    }
+    for idx in stems { out.push(idx) }
+    out
+}
+
+priv fn vec_has(v: Vec<str>, s: str) -> bool {
+    if v.len() == 0 { return false }
+    for i in 0..v.len() {
+        if v[i] == s { return true }
+    }
+    false
+}
+
+priv fn clean_link_target(raw: str) -> str {
+    let bar = std.text.find_byte_in(raw, 0, raw.len, '|')
+    let before_bar = if bar < raw.len { raw[0..bar] } else { raw }
+    let hash = std.text.find_byte_in(before_bar, 0, before_bar.len, '#')
+    let before_hash = if hash < before_bar.len { before_bar[0..hash] } else { before_bar }
+    let trimmed = before_hash.trim()
+    let end: u64 = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '\\' {
+        end -= 1
+    }
+    trimmed[0..end].clone()
+}
+
+/// Outgoing wiki links: deduplicated, first occurrence order, `|`/`#`/wrap stripped.
+pub fn extract_links(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && text.byte(i) == '[' && text.byte(i + 1) == '[' {
+            let j = i + 2
+            while j < n && text.byte(j) != ']' { j += 1 }
+            if j < n && j > i + 2 && j + 1 < n && text.byte(j + 1) == ']' {
+                let target = clean_link_target(text[i + 2..j])
+                if target.len() > 0 && !vec_has(out, target) {
+                    out.push(target)
+                }
+                i = j + 2
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn bytes_match_at(text: str, start: u64, target: str) -> bool {
+    if start + target.len() > text.len() { return false }
+    for k in 0..target.len() {
+        if text.byte(start + k) != target.byte(k) { return false }
+    }
+    true
+}
+
+priv fn target_tail_matches(text: str, start: u64, target: str) -> bool {
+    if !bytes_match_at(text, start, target) { return false }
+    let after = start + target.len()
+    if after + 1 < text.len() && text.byte(after) == ']' && text.byte(after + 1) == ']' {
+        return true
+    }
+    if after < text.len() && (text.byte(after) == '|' || text.byte(after) == '#') {
+        let j = after + 1
+        while j < text.len() && text.byte(j) != ']' { j += 1 }
+        if j + 1 < text.len() && text.byte(j) == ']' && text.byte(j + 1) == ']' {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `text` contains an unescaped wiki link whose target is `rel_noext` or `stem`.
+pub fn has_inbound_link(text: str, rel_noext: str, stem: str) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if text.byte(i) == '[' && text.byte(i + 1) == '[' {
+            let start = i + 2
+            if target_tail_matches(text, start, rel_noext) { return true }
+            if stem.len() > 0 && target_tail_matches(text, start, stem) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Render `links` output: heading, outgoing list, blank line, sorted incoming list.
+pub fn render_links(rel: str, outgoing: [str], incoming: [str]) -> str {
+    let out: str = "# $rel\n\n"
+    out.push("## Outgoing (${outgoing.len()})\n")
+    for i in 0..outgoing.len() {
+        out.push("- ")
+        out.push(outgoing[i])
+        out.push("\n")
+    }
+    out.push("\n## Incoming (${incoming.len()})\n")
+    let sorted = incoming.to_vec()
+    sorted.sort()
+    for i in 0..sorted.len() {
+        out.push("- ")
+        out.push(sorted[i])
+        out.push("\n")
+    }
+    out
+}
+
+/// Render `open` output: up to ten candidate paths, then optional `--cat` body (8000 chars).
+pub fn render_open_output(paths: [str], cat_text: Option<str>) -> str {
+    let out: str = ""
+    let take = std.num.min<u64>(10, paths.len())
+    for i in 0..take {
+        out.push(paths[i])
+        out.push("\n")
+    }
+    match cat_text {
+        .Some(text) => {
+            out.push("\n")
+            out.push(truncate_chars(text, 8000))
+            out.push("\n")
+        },
+        .None => {},
+    }
+    out
+}
+
+/// Resolve a note argument to an absolute/relative target path with `.md` added for relative notes.
+pub fn note_target_path(note: str, vault: str) -> str {
+    if note.starts_with("/") { return std.path.normalize(note) }
+    let with_ext: str = if note.ends_with(".md") { note.clone() } else { std.text.concat(note, ".md") }
+    std.path.normalize(std.path.join(vault, with_ext))
+}
+
+/// Full argv for `graphify query`, including the program name.
+pub fn graph_command_argv(question: [str], extra: [str], global_graph: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("graphify")
+    out.push("query")
+    out.push(std.text.join(question.to_vec(), " "))
+    out.push("--graph")
+    out.push(global_graph.clone())
+    for i in 0..extra.len() { out.push(extra[i].clone()) }
+    out
+}
+
+/// Full argv for `gortex explore`, including the program name.
+pub fn gortex_command_argv(task: [str], extra: [str], repo: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("gortex")
+    out.push("explore")
+    out.push(std.text.join(task.to_vec(), " "))
+    out.push("--index")
+    out.push(repo.clone())
+    for i in 0..extra.len() { out.push(extra[i].clone()) }
+    out
+}

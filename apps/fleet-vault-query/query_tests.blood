@@ -1,0 +1,177 @@
+namespace fleet_vault_query_tests
+
+test "markdown filter skips hidden dirs and Graphify unless opted in" {
+    assert fleet_vault_query.markdown_allowed("Home.md", false)
+    assert fleet_vault_query.markdown_allowed("Projects/a.md", true)
+    assert !fleet_vault_query.markdown_allowed("Projects/a.txt", true)
+    assert !fleet_vault_query.markdown_allowed(".obsidian/a.md", true)
+    assert !fleet_vault_query.markdown_allowed("sub/.git/a.md", true)
+    assert !fleet_vault_query.markdown_allowed(".Trash/a.md", true)
+    assert !fleet_vault_query.markdown_allowed("Graphify/a.md", false)
+    assert fleet_vault_query.markdown_allowed("Graphify/a.md", true)
+    assert !fleet_vault_query.markdown_allowed("sub/Graphify/a.md", false)
+    assert fleet_vault_query.markdown_allowed("Graphify.md", false)
+}
+
+test "truncate_chars and drop_last_chars count unicode scalars" {
+    assert fleet_vault_query.truncate_chars("hello", 2) == "he"
+    assert fleet_vault_query.truncate_chars("hello", 0) == ""
+    assert fleet_vault_query.truncate_chars("héllo", 2) == "hé"
+    assert fleet_vault_query.truncate_chars("abc", 10) == "abc"
+    assert fleet_vault_query.drop_last_chars("a/b.md", 3) == "a/b"
+    assert fleet_vault_query.drop_last_chars("héllo", 2) == "hél"
+    assert fleet_vault_query.drop_last_chars("ab", 3) == ""
+}
+
+test "python_stem mirrors pathlib stems" {
+    assert fleet_vault_query.python_stem("a.md") == "a"
+    assert fleet_vault_query.python_stem("dir/a.b.md") == "a.b"
+    assert fleet_vault_query.python_stem("/abs/.hidden") == ".hidden"
+    assert fleet_vault_query.python_stem("dir/plain") == "plain"
+    assert fleet_vault_query.python_stem("trailing.") == "trailing."
+}
+
+test "python_repr quotes and escapes strings" {
+    assert fleet_vault_query.python_repr("foo") == "'foo'"
+    assert fleet_vault_query.python_repr("it's") == "\"it's\""
+    assert fleet_vault_query.python_repr("a'b\"c") == "'a\\'b\"c'"
+    assert fleet_vault_query.python_repr("a\\b") == "'a\\\\b'"
+    assert fleet_vault_query.python_repr("a\nb\t") == "'a\\nb\\t'"
+}
+
+test "format_search_hit truncates lines to 400 chars" {
+    assert fleet_vault_query.format_search_hit("dir/a.md", 3, "hello") == "dir/a.md:3:hello\n"
+    let long = std.text.repeat("x", 405)
+    let got = fleet_vault_query.format_search_hit("a.md", 1, long)
+    assert got.len() == 7 + 400 + 1
+    assert got == "a.md:1:${std.text.repeat("x", 400)}\n"
+}
+
+test "search_text finds regex matches with line numbers and case sensitivity" {
+    let m: regex.Matcher = match fleet_vault_query.compile_pattern("foo", false) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    let hits = fleet_vault_query.search_text("n.md", "foo\nbar\nFoo\nfoobar\n", m, 200, 0)
+    assert hits.len() == 2
+    assert hits[0] == "n.md:1:foo\n"
+    assert hits[1] == "n.md:4:foobar\n"
+    let mi: regex.Matcher = match fleet_vault_query.compile_pattern("foo", true) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    let hits_i = fleet_vault_query.search_text("n.md", "foo\nbar\nFoo\nfoobar\n", mi, 200, 0)
+    assert hits_i.len() == 3
+    assert hits_i[1] == "n.md:3:Foo\n"
+}
+
+test "search_text supports regex classes anchors and invalid patterns" {
+    let m: regex.Matcher = match fleet_vault_query.compile_pattern("^[a-z]+[0-9]+$", false) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    let hits = fleet_vault_query.search_text("n.md", "abc12\nABC12\nx9\ny\n", m, 200, 0)
+    assert hits.len() == 2
+    assert hits[0] == "n.md:1:abc12\n"
+    assert hits[1] == "n.md:3:x9\n"
+    assert fleet_vault_query.compile_pattern("(", false) is .Err(_)
+}
+
+test "search_text honors global max including zero and prior hits" {
+    let m: regex.Matcher = match fleet_vault_query.compile_pattern("x", false) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    let text = "x\nx\nx\n"
+    assert fleet_vault_query.search_text("n.md", text, m, 200, 0).len() == 3
+    assert fleet_vault_query.search_text("n.md", text, m, 2, 0).len() == 2
+    assert fleet_vault_query.search_text("n.md", text, m, 0, 0).len() == 1
+    assert fleet_vault_query.search_text("n.md", text, m, 3, 2).len() == 1
+    assert fleet_vault_query.search_text("n.md", "abc\n", m, 200, 0).len() == 0
+}
+
+test "open candidates order exact front matches then stems" {
+    let rels = ["a/Note.md", "b/note.md", "c/other.md", "d/Note"]
+    let got = fleet_vault_query.open_candidate_indices(rels, "note")
+    assert got.len() == 3
+    assert got[0] == 0
+    assert got[1] == 1
+    assert got[2] == 3
+    let dup = ["Note.md", "note.md"]
+    let exact = fleet_vault_query.open_candidate_indices(dup, "note")
+    assert exact.len() == 2
+    assert exact[0] == 1
+    assert exact[1] == 0
+    let path_hit = fleet_vault_query.open_candidate_indices(["a/b.md", "a/c.md"], "A/B.MD")
+    assert path_hit.len() == 1
+    assert path_hit[0] == 0
+    assert fleet_vault_query.open_candidate_indices(rels, "zzz").len() == 0
+}
+
+test "extract_links strips aliases headings wrappers and deduplicates" {
+    let text = "See [[Alpha]] and [[Beta|alias]] and ![[Gamma#Heading]] and [[Alpha]] and [[ Delta \\| x ]] and [[|only]] and [[#h]] and [[ ]]"
+    let got = fleet_vault_query.extract_links(text)
+    assert got.len() == 4
+    assert got[0] == "Alpha"
+    assert got[1] == "Beta"
+    assert got[2] == "Gamma"
+    assert got[3] == "Delta "
+    assert fleet_vault_query.extract_links("[[a] and [[b\nc]]").len() == 1
+    assert fleet_vault_query.extract_links("[[a]").len() == 0
+}
+
+test "has_inbound_link matches rel or stem with optional alias and heading" {
+    assert fleet_vault_query.has_inbound_link("x [[a/b]] y", "a/b", "b")
+    assert fleet_vault_query.has_inbound_link("![[b#head]]", "a/b", "b")
+    assert fleet_vault_query.has_inbound_link("[[b|label]]", "a/b", "b")
+    assert fleet_vault_query.has_inbound_link("[[a/b#]]", "a/b", "b")
+    assert !fleet_vault_query.has_inbound_link("[[a/bc]]", "a/b", "b")
+    assert !fleet_vault_query.has_inbound_link("[[c/a/b]]", "a/b", "b")
+    assert !fleet_vault_query.has_inbound_link("[[A/B]]", "a/b", "b")
+    assert !fleet_vault_query.has_inbound_link("[[a/b]", "a/b", "b")
+}
+
+test "render_links formats outgoing and sorted incoming" {
+    let out = fleet_vault_query.render_links("dir/note.md", ["Alpha", "Beta"], ["z.md", "a.md"])
+    assert out == "# dir/note.md\n\n## Outgoing (2)\n- Alpha\n- Beta\n\n## Incoming (2)\n- a.md\n- z.md\n"
+    let empty = fleet_vault_query.render_links("n.md", [], [])
+    assert empty == "# n.md\n\n## Outgoing (0)\n\n## Incoming (0)\n"
+}
+
+test "render_open_output caps at ten and appends cat body" {
+    let paths = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11"]
+    let listed = fleet_vault_query.render_open_output(paths, .None)
+    assert listed == "p0\np1\np2\np3\np4\np5\np6\np7\np8\np9\n"
+    let with_cat = fleet_vault_query.render_open_output(["p0"], .Some("body"))
+    assert with_cat == "p0\n\nbody\n"
+    let empty_cat = fleet_vault_query.render_open_output(["p0"], .Some(""))
+    assert empty_cat == "p0\n\n\n"
+}
+
+test "note_target_path resolves relative absolute and md suffix" {
+    assert fleet_vault_query.note_target_path("foo", "/v") == "/v/foo.md"
+    assert fleet_vault_query.note_target_path("foo.md", "/v") == "/v/foo.md"
+    assert fleet_vault_query.note_target_path("sub/bar", "/v") == "/v/sub/bar.md"
+    assert fleet_vault_query.note_target_path("/abs/x", "/v") == "/abs/x"
+    assert fleet_vault_query.note_target_path("/abs/x.md", "/v") == "/abs/x.md"
+    assert fleet_vault_query.note_target_path("foo", ".") == "foo.md"
+}
+
+test "command argv builders preserve order and joined text" {
+    let g = fleet_vault_query.graph_command_argv(["what", "is", "x"], ["--limit", "2"], "/g.json")
+    assert g.len() == 7
+    assert g[0] == "graphify"
+    assert g[1] == "query"
+    assert g[2] == "what is x"
+    assert g[3] == "--graph"
+    assert g[4] == "/g.json"
+    assert g[5] == "--limit"
+    assert g[6] == "2"
+    let x = fleet_vault_query.gortex_command_argv(["find", "thing"], [], "/repo")
+    assert x.len() == 5
+    assert x[0] == "gortex"
+    assert x[1] == "explore"
+    assert x[2] == "find thing"
+    assert x[3] == "--index"
+    assert x[4] == "/repo"
+}
