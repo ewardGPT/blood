@@ -1,0 +1,641 @@
+namespace fleet_memory
+
+/// Unified memory CLI: a Blood port of the Bash wrapper around the local memory-api server.
+pub const DEFAULT_API_URL: str = "http://127.0.0.1:18888"
+pub const DEFAULT_WRITE_AGENT: str = "openclaw"
+pub const DEFAULT_WRITE_TYPE: str = "observation"
+pub const DEFAULT_WRITE_IMPORTANCE: str = "0.5"
+pub const DEFAULT_SEARCH_LIMIT: str = "10"
+pub const DEFAULT_RECENT_LIMIT: str = "20"
+pub const HTTP_TIMEOUT_MS: u64 = 20_000
+pub const ERROR_BODY_LIMIT: u64 = 500
+pub const SEARCH_TEXT_LIMIT: u64 = 120
+pub const RECENT_TEXT_LIMIT: u64 = 120
+pub const TIMESTAMP_LIMIT: u64 = 19
+
+pub enum Command {
+    Help
+    Unknown { name: str }
+    Write {
+        text: str
+        agent: str
+        kind: str
+        tags: Vec<str>
+        importance: str
+    }
+    WriteUsage
+    Search {
+        query: str
+        agent: str
+        kind: str
+        limit: str
+    }
+    SearchUsage
+    Recent {
+        agent: str
+        limit: str
+    }
+    Agents
+    Stats
+    Health
+}
+
+pub struct RequestSpec {
+    pub method: http.Method
+    pub url: str
+    pub body: Option<str>
+}
+
+pub struct Formatted {
+    pub text: str
+    pub ok: bool
+}
+
+pub fn help_text() -> str {
+    "Usage: memory <command> [args]\n\nCommands:\n  write <text> [--agent X] [--type X] [--tags X] [--importance N]\n  search <query> [--agent X] [--type X] [--limit N]\n  recent [--agent X] [--limit N]\n  agents\n  stats\n  health\n\nSet MEMORY_API_URL to change server address (default: http://127.0.0.1:18888)\n"
+}
+
+pub fn write_usage_text() -> str {
+    "usage: memory write <text> [--agent X] [--type X] [--tags X] [--importance N]"
+}
+
+pub fn search_usage_text() -> str {
+    "usage: memory search <query> [--agent X] [--type X] [--limit N]"
+}
+
+pub fn unknown_command_message(name: str) -> str {
+    "error: unknown command: $name. Try: memory help"
+}
+
+pub fn unreachable_message(url: str) -> str {
+    "memory: cannot reach $url (is memory-api.service running?)"
+}
+
+pub fn agents_unreachable_message(api: str) -> str {
+    "error: API unreachable at $api"
+}
+
+pub fn resolve_api_url(raw: Option<str>) -> str {
+    match raw {
+        .Some(value) => if value.is_empty() { DEFAULT_API_URL } else { value.clone() },
+        .None => DEFAULT_API_URL,
+    }
+}
+
+pub fn parse_args(args: [str]) -> Command {
+    if args.len() == 0 { return .Help }
+    let name: str = args[0].clone()
+    let rest: [str] = if args.len() > 1 { args[1..] } else { [] }
+    match name {
+        "write" => parse_write(rest),
+        "search" => parse_search(rest),
+        "recent" => parse_recent(rest),
+        "agents" => .Agents,
+        "stats" => .Stats,
+        "health" => .Health,
+        "help" | "--help" | "-h" => .Help,
+        _ => .Unknown { name },
+    }
+}
+
+pub fn split_tags(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() { return out }
+    let parts: Vec<str> = raw.split(",")
+    let count: u64 = parts.len()
+    let last: u64 = if raw.ends_with(",") && count > 0 { count - 1 } else { count }
+    for i in 0..last {
+        out.push(trim_tag(parts[i]))
+    }
+    out
+}
+
+/// Approximates `echo "$t" | xargs`: strip quotes, collapse whitespace runs, trim ends.
+priv fn trim_tag(raw: str) -> str {
+    let cleaned: str = ""
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at < raw.len() {
+        let d: std.text.Decoded = std.text.decode_char(raw, at)
+        let b: u8 = raw.byte(at)
+        if d.len == 1 && (b == '"' || b == '\'') {
+            if quote == 0 { quote = b } else if quote == b { quote = 0 }
+        } else {
+            let piece: view str = raw[at..at + d.len]
+            cleaned.push(piece)
+        }
+        at += d.len
+    }
+    let parts: Vec<str> = std.text.split_whitespace(cleaned)
+    std.text.join(parts, " ")
+}
+
+priv fn parse_write(args: [str]) -> Command {
+    let text: str = ""
+    let agent: str = DEFAULT_WRITE_AGENT
+    let kind: str = DEFAULT_WRITE_TYPE
+    let tags_raw: str = ""
+    let importance: str = DEFAULT_WRITE_IMPORTANCE
+    let i: u64 = 0
+    let n: u64 = args.len()
+    if i < n && !args[i].starts_with("--") {
+        text = args[i].clone()
+        i += 1
+    }
+    while i < n {
+        let a: str = args[i]
+        if a == "--agent" {
+            if i + 1 < n { agent = args[i + 1].clone() } else { agent = "" }
+            i += 2
+        } else if a == "--type" {
+            if i + 1 < n { kind = args[i + 1].clone() } else { kind = "" }
+            i += 2
+        } else if a == "--tags" {
+            if i + 1 < n { tags_raw = args[i + 1].clone() } else { tags_raw = "" }
+            i += 2
+        } else if a == "--importance" {
+            if i + 1 < n { importance = args[i + 1].clone() } else { importance = "" }
+            i += 2
+        } else {
+            text.push(" ")
+            text.push(a)
+            i += 1
+        }
+    }
+    if text.is_empty() { return .WriteUsage }
+    .Write { text, agent, kind, tags: split_tags(tags_raw), importance }
+}
+
+priv fn parse_search(args: [str]) -> Command {
+    let query: str = ""
+    let agent: str = ""
+    let kind: str = ""
+    let limit: str = DEFAULT_SEARCH_LIMIT
+    let i: u64 = 0
+    let n: u64 = args.len()
+    if i < n && !args[i].starts_with("--") {
+        query = args[i].clone()
+        i += 1
+    }
+    while i < n {
+        let a: str = args[i]
+        if a == "--agent" {
+            if i + 1 < n { agent = args[i + 1].clone() } else { agent = "" }
+            i += 2
+        } else if a == "--type" {
+            if i + 1 < n { kind = args[i + 1].clone() } else { kind = "" }
+            i += 2
+        } else if a == "--limit" {
+            if i + 1 < n { limit = args[i + 1].clone() } else { limit = "" }
+            i += 2
+        } else {
+            query.push(" ")
+            query.push(a)
+            i += 1
+        }
+    }
+    if query.is_empty() { return .SearchUsage }
+    .Search { query, agent, kind, limit }
+}
+
+priv fn parse_recent(args: [str]) -> Command {
+    let agent: str = ""
+    let limit: str = DEFAULT_RECENT_LIMIT
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--agent" {
+            if i + 1 < n { agent = args[i + 1].clone() } else { agent = "" }
+            i += 2
+        } else if a == "--limit" {
+            if i + 1 < n { limit = args[i + 1].clone() } else { limit = "" }
+            i += 2
+        } else {
+            // Bash's recent loop does not shift on an unknown flag; ignore it here rather than hang.
+            i += 1
+        }
+    }
+    .Recent { agent, limit }
+}
+
+/// Python `urllib.parse.quote` with its default `safe='/'`: unreserved bytes plus `/` pass through.
+pub fn encode_query(raw: str) -> str {
+    let s: str = std.text.trim(raw)
+    let out: str = std.text.with_capacity(s.len() * 3)
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        let keep: bool = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~' || b == '/'
+        if keep && b < 128 {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push(hex_digit((b >> 4) & 15))
+            out.push(hex_digit(b & 15))
+        }
+    }
+    out
+}
+
+priv fn hex_digit(v: u8) -> str {
+    match v {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "A",
+        11 => "B",
+        12 => "C",
+        13 => "D",
+        14 => "E",
+        _ => "F",
+    }
+}
+
+pub fn write_url(base: str) -> str {
+    "$base/memories"
+}
+
+pub struct SearchParams {
+    pub query: str
+    pub agent: str
+    pub kind: str
+    pub limit: str
+}
+
+pub fn search_url(base: str, params: SearchParams) -> str {
+    let url: str = "$base/memories/search?query=${encode_query(params.query)}&limit=${params.limit}"
+    if !params.agent.is_empty() { url.push("&agent="); url.push(params.agent) }
+    if !params.kind.is_empty() { url.push("&type="); url.push(params.kind) }
+    url
+}
+
+pub fn recent_url(base: str, limit: str, agent: str) -> str {
+    let url: str = "$base/memories/recent?limit=$limit"
+    if !agent.is_empty() { url.push("&agent="); url.push(agent) }
+    url
+}
+
+pub fn agents_url(base: str) -> str { "$base/memories/agents" }
+pub fn stats_url(base: str) -> str { "$base/memories/stats" }
+pub fn health_url(base: str) -> str { "$base/health" }
+
+pub fn format_write_body(text: str, agent: str, kind: str, tags: [str], importance: str) -> str {
+    let trimmed_text: str = std.text.trim(text)
+    let tag_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for t in tags {
+        tag_values.push(.Str { value: t.clone() })
+    }
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("text", .Str { value: trimmed_text })
+    payload.push("agent", .Str { value: agent.clone() })
+    payload.push("type", .Str { value: kind.clone() })
+    payload.push("tags", .List { items: tag_values })
+    payload.push("importance", .Number { value: std.json.Number { text: importance.clone() } })
+    let compact: str = std.json.encode<std.json.Value>(payload.finish())
+    let pretty: str = std.json.format_pretty_with(compact, std.json.PrettyOptions {
+        indent: 2,
+        escape_non_ascii: true,
+    }) ?? compact
+    pretty
+}
+
+pub fn build_request(base: str, cmd: Command) -> Option<RequestSpec> {
+    match cmd {
+        .Write { text, agent, kind, tags, importance } => .Some(RequestSpec {
+            method: http.Method.Post,
+            url: write_url(base),
+            body: .Some(format_write_body(text, agent, kind, tags.view_of(), importance)),
+        }),
+        .Search { query, agent, kind, limit } => .Some(RequestSpec {
+            method: http.Method.Get,
+            url: search_url(base, SearchParams { query: query.clone(), agent: agent.clone(), kind: kind.clone(), limit: limit.clone() }),
+            body: .None,
+        }),
+        .Recent { agent, limit } => .Some(RequestSpec {
+            method: http.Method.Get,
+            url: recent_url(base, limit, agent),
+            body: .None,
+        }),
+        .Agents => .Some(RequestSpec { method: http.Method.Get, url: agents_url(base), body: .None }),
+        .Stats => .Some(RequestSpec { method: http.Method.Get, url: stats_url(base), body: .None }),
+        .Health => .Some(RequestSpec { method: http.Method.Get, url: health_url(base), body: .None }),
+        .Help | .Unknown { .. } | .WriteUsage | .SearchUsage => .None,
+    }
+}
+
+pub fn truncate_chars(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < s.len() && count < limit {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        at += d.len
+        count += 1
+    }
+    if at >= s.len() { s.clone() } else { s[0..at].clone() }
+}
+
+pub fn truncate_bytes(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    let cut: u64 = std.text.floor_char_boundary(s, limit)
+    s[0..cut].clone()
+}
+
+pub fn format_http_error(url: str, status: u16, body: str) -> str {
+    "memory: API error HTTP $status from $url\n${truncate_bytes(body, ERROR_BODY_LIMIT)}\n"
+}
+
+pub fn fetch_error_exit_code(cmd: Command) -> u8 {
+    match cmd {
+        .Write { .. } | .Stats | .Health => 0,
+        _ => 1,
+    }
+}
+
+pub fn is_swallowed_kind(cmd: Command) -> bool {
+    match cmd {
+        .Write { .. } | .Stats | .Health => true,
+        _ => false,
+    }
+}
+
+pub fn pretty_json(body: str) -> Formatted {
+    let options: std.json.PrettyOptions = std.json.PrettyOptions {
+        indent: 4,
+        escape_non_ascii: true,
+    }
+    let pretty: str = std.json.format_pretty_with(body, options) ?? {
+        return Formatted { text: "", ok: false }
+    }
+    let text: str = "$pretty\n"
+    Formatted { text, ok: true }
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match (try v.get(key)) {
+        .Ok(found) => .Some(found)
+        .Err(_) => .None,
+    }
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    match field(v, key) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match field(v, key) {
+        .Some(found) => found.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn field_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match field(v, key) {
+        .Some(found) => found.as_f64(),
+        .None => .None,
+    }
+}
+
+pub fn format_tags_repr(v: std.json.Value) -> str {
+    match v {
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                match items.get(i) {
+                    .Str { value } => {
+                        out.push(python_repr_str(value))
+                    },
+                    other => out.push(std.json.encode<std.json.Value>(other)),
+                }
+            }
+            out.push("]")
+            out
+        },
+        .Null => "None",
+        other => std.json.encode<std.json.Value>(other),
+    }
+}
+
+priv fn python_repr_str(s: str) -> str {
+    let use_double: bool = s.contains("'") && !s.contains("\"")
+    let quote: u8 = if use_double { '"' } else { '\'' }
+    let out: str = ""
+    if use_double { out.push("\"") } else { out.push("'") }
+    let at: u64 = 0
+    while at < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        if d.len == 1 {
+            let b: u8 = s.byte(at)
+            if b == '\\' { out.push("\\\\") }
+            else if b == quote { out.push("\\"); let one: view str = s[at..at + 1]; out.push(one) }
+            else if b == '\n' { out.push("\\n") }
+            else if b == '\r' { out.push("\\r") }
+            else if b == '\t' { out.push("\\t") }
+            else { let tail: view str = s[at..at + 1]; out.push(tail) }
+        } else {
+            let tail: view str = s[at..at + d.len]
+            out.push(tail)
+        }
+        at += d.len
+    }
+    if use_double { out.push("\"") } else { out.push("'") }
+    out
+}
+
+pub fn format_search(body: str) -> Formatted {
+    let parsed: Option<std.json.Value> = match (try std.json.Value.parse(body)) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+    let .Some(data) = parsed else { return pretty_json(body) }
+    let .Some(query) = field_str(data, "query") else { return pretty_json(body) }
+    let .Some(count) = field_u64(data, "count") else { return pretty_json(body) }
+    let .Some(results_val) = field(data, "results") else { return pretty_json(body) }
+    let .List { items } = results_val else { return pretty_json(body) }
+    let out: str = "Search results for \"$query\" ($count hits):\n\n"
+    for i in 0..items.len() {
+        let r: std.json.Value = items.get(i)
+        let .Some(score) = field_f64(r, "score") else { return pretty_json(body) }
+        let .Some(agent) = field_str(r, "agent") else { return pretty_json(body) }
+        let .Some(text) = field_str(r, "text") else { return pretty_json(body) }
+        let .Some(kind) = field_str(r, "type") else { return pretty_json(body) }
+        let .Some(tags) = field(r, "tags") else { return pretty_json(body) }
+        let .Some(timestamp) = field_str(r, "timestamp") else { return pretty_json(body) }
+        let score_text: str = std.text.fmt_f64_fixed_ties_even(score, 3)
+        out.push("  [$score_text] ($agent) ${truncate_chars(text, SEARCH_TEXT_LIMIT)}\n")
+        out.push("       type=$kind  tags=${format_tags_repr(tags)}  ${truncate_chars(timestamp, TIMESTAMP_LIMIT)}\n\n")
+    }
+    Formatted { text: out, ok: true }
+}
+
+pub fn format_recent(body: str) -> Formatted {
+    let parsed: Option<std.json.Value> = match (try std.json.Value.parse(body)) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+    let .Some(data) = parsed else { return pretty_json(body) }
+    let .Some(count) = field_u64(data, "count") else { return pretty_json(body) }
+    let .Some(results_val) = field(data, "results") else { return pretty_json(body) }
+    let .List { items } = results_val else { return pretty_json(body) }
+    let out: str = "Recent memories ($count):\n\n"
+    for i in 0..items.len() {
+        let r: std.json.Value = items.get(i)
+        let .Some(agent) = field_str(r, "agent") else { return pretty_json(body) }
+        let .Some(text) = field_str(r, "text") else { return pretty_json(body) }
+        let .Some(kind) = field_str(r, "type") else { return pretty_json(body) }
+        let .Some(tags) = field(r, "tags") else { return pretty_json(body) }
+        let .Some(timestamp) = field_str(r, "timestamp") else { return pretty_json(body) }
+        out.push("  ($agent) ${truncate_chars(text, RECENT_TEXT_LIMIT)}\n")
+        out.push("       type=$kind  tags=${format_tags_repr(tags)}  ${truncate_chars(timestamp, TIMESTAMP_LIMIT)}\n\n")
+    }
+    Formatted { text: out, ok: true }
+}
+
+pub fn format_agents(body: str) -> Formatted {
+    let parsed: Option<std.json.Value> = match (try std.json.Value.parse(body)) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+    let .Some(data) = parsed else { return Formatted { text: "", ok: false } }
+    let .Some(count) = field_u64(data, "count") else { return Formatted { text: "", ok: false } }
+    let .Some(agents_val) = field(data, "agents") else { return Formatted { text: "", ok: false } }
+    let .List { items } = agents_val else { return Formatted { text: "", ok: false } }
+    let out: str = "Known agents ($count):\n"
+    for i in 0..items.len() {
+        match items.get(i) {
+            .Str { value } => {
+                out.push("  - $value\n")
+            },
+            other => {
+                out.push("  - ${std.json.encode<std.json.Value>(other)}\n")
+            },
+        }
+    }
+    Formatted { text: out, ok: true }
+}
+
+pub fn format_command_response(cmd: Command, body: str) -> Formatted {
+    match cmd {
+        .Search { .. } => format_search(body),
+        .Recent { .. } => format_recent(body),
+        .Agents => format_agents(body),
+        .Write { .. } | .Stats | .Health => pretty_json(body),
+        .Help | .Unknown { .. } | .WriteUsage | .SearchUsage => Formatted { text: "", ok: true },
+    }
+}
+
+priv fn emit(s: str) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out(std.bytes.of_str(s))) {
+        .Ok(_) => 0,
+        .Err(_) => 1,
+    }
+}
+
+priv fn request_is_post(spec: RequestSpec) -> bool {
+    match spec.method {
+        http.Method.Post => true,
+        _ => false,
+    }
+}
+
+priv fn run_http(base: str, cmd: Command, spec: RequestSpec) -> u8 needs { http.Client, std.sys.Stdio } {
+    let req: http.ClientRequest = if request_is_post(spec) {
+        let body: str = spec.body ?? ""
+        http.ClientRequest.post(spec.url).with_json_body(body)
+    } else {
+        http.ClientRequest.get(spec.url)
+    }
+    let req = req.with_timeout(http.ClientTimeout { total_ms: HTTP_TIMEOUT_MS })
+    let result: Result<http.ClientResponse, http.ClientError> = try {
+        .Ok(http.Client.execute(req)?)
+    } catch {
+        e => .Err(e)
+    }
+    match result {
+        .Err(_) => {
+            std.sys.Stdio.eprintln(unreachable_message(spec.url))
+            if cmd is .Agents {
+                std.sys.Stdio.eprintln(agents_unreachable_message(base))
+            }
+            fetch_error_exit_code(cmd)
+        },
+        .Ok(resp) => {
+            let body: str = std.text.from_utf8_lossy(resp.body.view_of())
+            if resp.status >= 400 {
+                let message: str = format_http_error(spec.url, resp.status, body)
+                let wrote: bool = try {
+                    std.sys.Stdio.write_err_bytes(std.bytes.of_str(message))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !wrote {
+                    std.sys.Stdio.eprintln("memory: API error HTTP ${resp.status} from ${spec.url}")
+                    std.sys.Stdio.eprintln(truncate_bytes(body, ERROR_BODY_LIMIT))
+                }
+                if cmd is .Agents {
+                    std.sys.Stdio.eprintln(agents_unreachable_message(base))
+                }
+                fetch_error_exit_code(cmd)
+            } else {
+                let formatted: Formatted = format_command_response(cmd, body)
+                if formatted.ok {
+                    emit(formatted.text)
+                } else if cmd is .Agents {
+                    std.sys.Stdio.eprintln(agents_unreachable_message(base))
+                    1
+                } else if is_swallowed_kind(cmd) {
+                    0
+                } else {
+                    1
+                }
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let raw_args: Vec<str> = std.os.args()
+    let cmd: Command = parse_args(raw_args.view_of())
+    match cmd {
+        .Help => emit(help_text()),
+        .Unknown { name } => {
+            std.sys.Stdio.eprintln(unknown_command_message(name))
+            1
+        },
+        .WriteUsage => {
+            std.sys.Stdio.eprintln("error: ${write_usage_text()}")
+            1
+        },
+        .SearchUsage => {
+            std.sys.Stdio.eprintln("error: ${search_usage_text()}")
+            1
+        },
+        .Write { .. } | .Search { .. } | .Recent { .. } | .Agents | .Stats | .Health => {
+            let base: str = resolve_api_url(std.sys.Env.var("MEMORY_API_URL"))
+            let .Some(spec) = build_request(base, cmd) else { return 1 }
+            let config: http.ClientFetchConfig = http.ClientFetchConfig {
+                allow_http: true,
+                allow_private_ips: true,
+            }
+            provide { http.DnsLookup, http.ClientFetch(config) } {
+                run_http(base, cmd, spec)
+            }
+        },
+    }
+}

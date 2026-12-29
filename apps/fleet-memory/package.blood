@@ -1,0 +1,10 @@
+/// `fleet-memory`: unified memory CLI for the fleet's memory-api server.
+Package {
+    name: "fleet_memory"
+    version: "0.1.0"
+    entry: "fleet_memory.main"
+    caps: [.Env, .Stdio, .Tty, .Net, .Clock, .Fs, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

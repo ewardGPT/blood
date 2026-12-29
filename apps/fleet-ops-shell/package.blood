@@ -1,0 +1,8 @@
+/// `fleet_ops_shell`: Blood ports of fleet operations shell scripts.
+Package {
+    name: "fleet_ops_shell"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_ops_shell.main"
+    caps: [.Fs, .Env, .Process, .Clock, .Stdio]
+}

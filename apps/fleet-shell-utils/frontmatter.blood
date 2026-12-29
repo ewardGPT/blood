@@ -1,0 +1,62 @@
+namespace fleet_shell_utils
+
+/// Parsed `---` frontmatter and the remaining body.
+pub struct Frontmatter {
+    pub found: bool,
+    pub fields: Map<str, str>,
+    pub body: str,
+}
+
+/// Parse YAML-ish frontmatter lines the way `validate-templates.py` does.
+pub fn parse_frontmatter(text: str) -> Frontmatter {
+    let fields = Map.new<str, str>()
+    if !text.starts_with("---\n") {
+        return Frontmatter { found: false, fields, body: text.clone() }
+    }
+    let close = match find_from_opt(text, "\n---", 4) {
+        .Some(at) => at,
+        .None => return Frontmatter { found: false, fields, body: text.clone() },
+    }
+    let fm_view: view str = text[4..close]
+    let fm = fm_view.to_owned()
+    let after = close + 4
+    if after < text.len() && text.byte(after) == '\n' { after += 1 }
+    let body_view: view str = text[after..text.len()]
+    let body = body_view.to_owned()
+
+    for line in split_lf(fm) {
+        let colon: Option<u64> = find_first_colon(line)
+        if colon is .Some(at) {
+            let key_view: view str = line[0..at]
+            let value_view: view str = line[at + 1..line.len()]
+            let key = key_view.trim()
+            let value = strip_quotes(value_view.trim())
+            fields.insert(key, value)
+        }
+    }
+    Frontmatter { found: true, fields, body }
+}
+
+priv fn find_first_colon(line: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == ':' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Find a top-level-ish `version:` line, matching `template-drift.py`'s regex.
+pub fn frontmatter_version(text: str) -> Option<str> {
+    for line in split_lf(text) {
+        if line.starts_with("version:") {
+            let rest_view: view str = line[8..line.len()]
+            let rest = rest_view.to_owned()
+            let trimmed_view: view str = rest.trim_view()
+            if trimmed_view.len() > 0 {
+                return .Some(trimmed_view.to_owned())
+            }
+        }
+    }
+    .None
+}

@@ -1,0 +1,9 @@
+/// `fleet_memq`: one query surface for the fleet's three memory systems.
+Package {
+    name: "fleet_memq"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_memq.main"
+    caps: [.Clock, .Fs, .Env, .Stdio]
+    deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }]
+}

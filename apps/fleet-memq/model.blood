@@ -1,0 +1,109 @@
+/// Shared result types for the fleet `memq` port.
+namespace fleet_memq
+
+pub const TOP: u64 = 5
+pub const LINK_LIMIT: u64 = 30
+pub const OBS_ROW_LIMIT: u64 = 1000
+pub const LINK_SEARCH_LIMIT: u64 = 500
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Flat,
+    Global,
+    Local,
+}
+
+@derive(Eq, Show)
+pub struct RawObservation {
+    pub id: i64,
+    pub project: Option<str>,
+    pub kind: Option<str>,
+    pub title: Option<str>,
+    pub concepts: Option<str>,
+    pub text: str,
+    pub created_at_epoch: Option<i64>,
+}
+
+@derive(Eq, Show)
+pub struct ClaudeHit {
+    pub id: i64,
+    pub project: Option<str>,
+    pub kind: Option<str>,
+    pub title: str,
+    pub concepts: str,
+    pub text: str,
+}
+
+@derive(Eq, Show)
+pub struct MulchHit {
+    pub domain: str,
+    pub name: Option<str>,
+    pub kind: Option<str>,
+    pub recorded_at: Option<str>,
+    pub text: str,
+}
+
+@derive(Eq, Show)
+pub struct WikiHit {
+    pub page: str,
+    pub description: str,
+}
+
+@derive(Eq, Show)
+pub struct Link {
+    pub from: str,
+    pub entity: str,
+    pub page: str,
+    pub match_text: str,
+}
+
+@derive(Eq, Show)
+pub struct Community {
+    pub name: str,
+    pub size: u64,
+    pub summary: str,
+    pub observation_ids: Vec<i64>,
+}
+
+
+@derive(Eq, Show)
+pub struct Fanout {
+    pub entity: str,
+    pub matches: Vec<RawObservation>,
+    pub neighbors: Vec<RawObservation>,
+}
+
+@derive(Eq, Show)
+pub struct Results {
+    pub mode: Mode,
+    pub query: str,
+    pub claude: Vec<ClaudeHit>,
+    pub mulch: Vec<MulchHit>,
+    pub wiki: Vec<WikiHit>,
+    pub communities: Vec<Community>,
+    pub entity: str,
+    pub fanout: Option<Fanout>,
+    pub links: Vec<Link>,
+    pub with_links: bool,
+}
+
+@derive(Eq, Show)
+pub struct MulchSource {
+    pub domain: str,
+    pub text: str,
+}
+
+@derive(Eq, Show)
+pub struct WikiDoc {
+    pub dir: str,
+    pub name: str,
+    pub body: str,
+}
+
+@derive(Eq, Show)
+pub struct LinkObs {
+    pub id: i64,
+    pub title: Option<str>,
+    pub concepts: Option<str>,
+    pub text: str,
+}

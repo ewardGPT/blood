@@ -1,0 +1,402 @@
+namespace fleet_misc_scripts
+
+/// ASCII whitespace as Python's `str.strip`/`splitlines` sees it.
+pub fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+pub fn py_strip(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && is_space_byte(s.byte(start)) { start += 1 }
+    while end > start && is_space_byte(s.byte(end - 1)) { end -= 1 }
+    s[start..end].clone()
+}
+
+pub fn py_lstrip(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && is_space_byte(s.byte(start)) { start += 1 }
+    s[start..end].clone()
+}
+
+pub fn py_rstrip(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while end > start && is_space_byte(s.byte(end - 1)) { end -= 1 }
+    s[start..end].clone()
+}
+
+/// Python `str.splitlines()` for ASCII line breaks (`\n`, `\r`, `\r\n`, `\v`, `\f`).
+pub fn split_lines_py(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = text.len()
+    if n == 0 { return out }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '\r' {
+            out.push(text[start..i].clone())
+            if i + 1 < n && text.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            start = i
+        } else if b == '\n' || b == 11 || b == 12 {
+            out.push(text[start..i].clone())
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    out
+}
+
+pub fn find_eq(s: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '=' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_ident_start(b: u8) -> bool {
+    is_ascii_letter(b) || b == '_'
+}
+
+pub fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || is_ascii_digit(b)
+}
+
+pub fn is_valid_env_name(name: str) -> bool {
+    if name.len() == 0 { return false }
+    if !is_ident_start(name.byte(0)) { return false }
+    let i: u64 = 1
+    while i < name.len() {
+        if !is_ident_char(name.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn contains_ignore_ascii_case(haystack: str, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > haystack.len() { return false }
+    let n = haystack.len()
+    let m = needle.len()
+    let i: u64 = 0
+    while i + m <= n {
+        let j: u64 = 0
+        let ok: bool = true
+        while j < m {
+            if ascii_lower_byte(haystack.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+/// Python `shlex.split(s, posix=True, comments=False)` subset, returning an error on
+/// unmatched quotes or a trailing backslash.
+pub fn shlex_split(s: str) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_token: bool = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if quote == 0 {
+            if is_space_byte(b) {
+                if in_token {
+                    let tok: str = match try cur.to_str() {
+                        .Ok(t) => t,
+                        .Err(_) => return .Err("invalid UTF-8"),
+                    }
+                    out.push(tok)
+                    cur.clear()
+                    in_token = false
+                }
+                i += 1
+            } else if b == '\'' || b == '"' {
+                quote = b
+                in_token = true
+                i += 1
+            } else if b == '\\' {
+                if i + 1 >= n {
+                    return .Err("No escaped character")
+                }
+                cur.push_byte(s.byte(i + 1))
+                in_token = true
+                i += 2
+            } else {
+                cur.push_byte(b)
+                in_token = true
+                i += 1
+            }
+        } else if quote == '\'' {
+            if b == '\'' {
+                quote = 0
+            } else {
+                cur.push_byte(b)
+            }
+            i += 1
+        } else {
+            if b == '"' {
+                quote = 0
+                i += 1
+            } else if b == '\\' {
+                if i + 1 >= n {
+                    return .Err("No escaped character")
+                }
+                let next = s.byte(i + 1)
+                if next == '"' || next == '\\' {
+                    cur.push_byte(next)
+                    i += 2
+                } else {
+                    cur.push_byte('\\')
+                    i += 1
+                }
+            } else {
+                cur.push_byte(b)
+                i += 1
+            }
+        }
+    }
+    if quote != 0 {
+        return .Err("No closing quotation")
+    }
+    if in_token {
+        let tok: str = match try cur.to_str() {
+            .Ok(t) => t,
+            .Err(_) => return .Err("invalid UTF-8"),
+        }
+        out.push(tok)
+    }
+    .Ok(out)
+}
+
+pub fn is_shlex_safe_char(u: u32) -> bool {
+    if (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') {
+        return true
+    }
+    u == '_'
+        || u == '@'
+        || u == '%'
+        || u == '+'
+        || u == '='
+        || u == ':'
+        || u == ','
+        || u == '.'
+        || u == '/'
+        || u == '-'
+}
+
+/// Python `shlex.quote`.
+pub fn shlex_quote(s: str) -> str {
+    if s.len() == 0 { return "''" }
+    let safe = for c in s.chars() {
+        let u: u32 = c
+        if !is_shlex_safe_char(u) { break false }
+    } else { true }
+    if safe { return s.clone() }
+    let out: str = "'"
+    for c in s.chars() {
+        let u: u32 = c
+        if u == '\'' {
+            out.push("'\"'\"'")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out.push("'")
+    out
+}
+
+/// Python `str(value).strip("\"'")` when shlex parsing fails.
+pub fn strip_quotes(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && (s.byte(start) == '"' || s.byte(start) == '\'') {
+        start += 1
+    }
+    while end > start && (s.byte(end - 1) == '"' || s.byte(end - 1) == '\'') {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+/// Parse a dotenv/shell/systemd value the same way the source script does:
+/// one shlex token wins, otherwise the raw value; malformed quotes strip edge quotes.
+pub fn parse_shlex_value(value: str) -> str {
+    match shlex_split(value) {
+        .Ok(parts) => if parts.len() == 1 { parts[0].clone() } else { value.clone() },
+        .Err(_) => strip_quotes(value),
+    }
+}
+
+/// CSV field quoting matching Python's `csv.writer` default (excel) dialect.
+pub fn csv_field(s: str) -> str {
+    let needs: bool = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ',' || b == '"' || b == '\r' || b == '\n' {
+            needs = true
+            break
+        }
+        i += 1
+    }
+    if !needs { return s.clone() }
+    let out: str = "\""
+    for c in s.chars() {
+        let u: u32 = c
+        if u == '"' {
+            out.push("\"\"")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn pad_left_spaces(s: str, width: u64) -> str {
+    let out: str = ""
+    let n = s.len()
+    if n < width {
+        for _ in 0..width - n {
+            out.push(" ")
+        }
+    }
+    out.push(s)
+    out
+}
+
+pub fn u64_text(value: u64) -> str {
+    let out: str = ""
+    out.push_u64(value)
+    out
+}
+
+pub fn i64_text(value: i64) -> str {
+    let out: str = ""
+    out.push_i64(value)
+    out
+}
+
+pub fn fmt_fixed(value: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, decimals)
+}
+
+pub fn fmt_fixed_width(value: f64, decimals: u64, width: u64) -> str {
+    pad_left_spaces(fmt_fixed(value, decimals), width)
+}
+
+pub fn fmt_signed_fixed1(value: f64) -> str {
+    let out: str = ""
+    if value < 0.0 {
+        out.push("-")
+        out.push(fmt_fixed(-value, 1))
+    } else {
+        out.push("+")
+        out.push(fmt_fixed(value, 1))
+    }
+    out
+}
+
+/// Insertion-ordered string map matching a small subset of Python `dict`.
+pub struct EnvPair {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct EnvStore {
+    pub pairs: Vec<EnvPair>,
+}
+
+pub fn env_store_new() -> EnvStore {
+    EnvStore { pairs: Vec.new<EnvPair>() }
+}
+
+pub fn env_len(store: EnvStore) -> u64 {
+    store.pairs.len()
+}
+
+pub fn env_get(store: EnvStore, name: str) -> Option<str> {
+    for pair in store.pairs {
+        if pair.name == name { return .Some(pair.value.clone()) }
+    }
+    .None
+}
+
+pub fn env_set(mut store: EnvStore, name: str, value: str) {
+    let i: u64 = 0
+    while i < store.pairs.len() {
+        if store.pairs[i].name == name {
+            let old = std.mem.replace(mut store.pairs[i].value, value.clone())
+            let _ = old
+            return
+        }
+        i += 1
+    }
+    store.pairs.push(EnvPair { name: name.clone(), value: value.clone() })
+}
+
+pub fn env_set_default(mut store: EnvStore, name: str, value: str) {
+    if env_get(store, name) is .None {
+        env_set(mut store, name, value)
+    }
+}
+
+pub fn env_merge(mut store: EnvStore, other: EnvStore) {
+    for pair in other.pairs {
+        env_set(mut store, pair.name, pair.value)
+    }
+}
+
+pub fn env_copy(store: EnvStore) -> EnvStore {
+    let out = EnvStore { pairs: Vec.new<EnvPair>() }
+    for pair in store.pairs {
+        out.pairs.push(EnvPair { name: pair.name.clone(), value: pair.value.clone() })
+    }
+    out
+}
+
+pub fn env_sorted_pairs(store: EnvStore) -> Vec<EnvPair> {
+    let out = Vec.new<EnvPair>()
+    for pair in store.pairs {
+        out.push(EnvPair { name: pair.name.clone(), value: pair.value.clone() })
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}

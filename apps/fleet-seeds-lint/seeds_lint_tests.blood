@@ -1,0 +1,116 @@
+namespace fleet_seeds_lint_tests
+
+priv fn parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+test "parse_live_issues keeps non-closed ids and statuses and skips malformed records" {
+    let text = """
+{"id":"a","status":"open"}
+{"id":"b","status":"closed"}
+not json
+{"status":"open"}
+{"id":"c","status":"in_progress"}
+{"id":42,"status":"open"}
+"""
+    let live = fleet_seeds_lint.parse_live_issues(text)
+    assert live.len() == 3
+    assert live.lookup_str("a") == .Some("open")
+    assert live.lookup_str("b") == .None
+    assert live.lookup_str("c") == .Some("in_progress")
+    assert live.lookup_str("42") == .Some("open")
+}
+
+test "parse_live_issues defaults a missing status to question mark" {
+    let live = fleet_seeds_lint.parse_live_issues("{\"id\":\"x\"}")
+    assert live.lookup_str("x") == .Some("?")
+}
+
+test "findings_from_payload accepts a top-level array and drops non-object items" {
+    let payload = parse("""
+[
+  {"id":"a","field":"title","message":"bad"},
+  "nope",
+  {"issueId":"b"}
+]
+""")
+    let findings = fleet_seeds_lint.findings_from_payload(payload)
+    assert findings.len() == 2
+    assert findings[0].issue_id == .Some("a")
+    assert findings[0].field == "title"
+    assert findings[0].message == "bad"
+    assert findings[1].issue_id == .Some("b")
+    assert findings[1].field == "?"
+    assert findings[1].message == ""
+}
+
+test "findings_from_payload finds the first object array value" {
+    let payload = parse("""
+{"count":2,"items":[1,2],"findings":[{"issue":"i-1","field":"tags","message":"missing"}]}
+""")
+    let findings = fleet_seeds_lint.findings_from_payload(payload)
+    assert findings.len() == 1
+    assert findings[0].issue_id == .Some("i-1")
+    assert findings[0].field == "tags"
+    assert findings[0].message == "missing"
+}
+
+test "findings_from_payload prefers id then issueId then issue" {
+    let payload = parse("""
+[{"id":"one","issueId":"two","issue":"three"},{"issueId":"two","issue":"three"},{"issue":"three"}]
+""")
+    let findings = fleet_seeds_lint.findings_from_payload(payload)
+    assert findings[0].issue_id == .Some("one")
+    assert findings[1].issue_id == .Some("two")
+    assert findings[2].issue_id == .Some("three")
+}
+
+test "findings_from_payload falls through empty or falsey id" {
+    let payload = parse("""
+[{"id":"","issueId":null,"issue":"fallback"}]
+""")
+    let findings = fleet_seeds_lint.findings_from_payload(payload)
+    assert findings[0].issue_id == .Some("fallback")
+}
+
+test "report_for_payload counts live findings and ignores historical ones" {
+    let payload = parse("""
+{"findings":[
+  {"id":"live-1","field":"title","message":"bad title"},
+  {"id":"closed-1","field":"title","message":"old"},
+  {"id":"unknown-1"}
+]}
+""")
+    let live = Map.new<str, str>()
+    live.insert("live-1", "open")
+    live.insert("live-2", "in_progress")
+    let report = fleet_seeds_lint.report_for_payload(payload, live)
+    assert report.live_count == 2
+    assert report.historical == 2
+    assert report.blocking.len() == 1
+    assert report.blocking[0].issue_id == "live-1"
+    assert report.blocking[0].status == "open"
+    assert report.blocking[0].field == "title"
+    assert report.blocking[0].message == "bad title"
+}
+
+test "render_report prints the ok line with live and historical counts" {
+    let report = fleet_seeds_lint.Report {
+        live_count: 3,
+        historical: 4,
+        blocking: Vec.new<fleet_seeds_lint.Blocking>(),
+    }
+    assert fleet_seeds_lint.render_report(report) == "seeds-lint: ok - 0 findings on 3 non-closed issue(s); 4 historical finding(s) on closed issues ignored\n"
+}
+
+test "render_report prints blocking findings and the closing instruction" {
+    let blocking = Vec.new<fleet_seeds_lint.Blocking>()
+    blocking.push(fleet_seeds_lint.Blocking {
+        issue_id: "live-1",
+        status: "open",
+        field: "title",
+        message: "bad title",
+    })
+    let report = fleet_seeds_lint.Report { live_count: 1, historical: 2, blocking }
+    assert fleet_seeds_lint.render_report(report) == "seeds-lint: 1 finding(s) on non-closed issue(s):\n  live-1 [open] title: bad title\nComplete the issue record (or close it) before committing .seeds/.\n"
+}

@@ -1,0 +1,393 @@
+/// Host wiring for `fleet-warren-ops`: auto-merge, factory-report and maintenance.
+namespace fleet_warren_ops
+
+const FACTORY_QUERY_TIMEOUT_MS: u64 = 60_000
+
+@derive(Eq, Show)
+priv struct AutoMergeInputs {
+    priv tokens: TokenPair
+    priv config: AutoMergeConfig
+}
+
+@derive(Eq, Show)
+priv enum HttpOutcome {
+    Response { status: u16, body: str }
+    Error { message: str }
+}
+
+@derive(Eq, Show)
+priv enum QueryOutcome {
+    Rows { rows: Vec<std.json.Value> }
+    Failed { message: str }
+}
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    let _: bool = std.sys.Stdio.write_out_or_broken_pipe(text) ?? false
+}
+
+priv fn emit_line(line: str) needs { std.sys.Stdio } {
+    let text: str = line.clone()
+    text.push("\n")
+    emit(text)
+}
+
+priv fn emit_err(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn read_env_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn prepare_auto_merge() -> Option<AutoMergeInputs> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let env_file: str = resolve_env_file(
+        std.sys.Env.var("WARREN_ENV_FILE"),
+        std.sys.Env.var("HOME"),
+    )
+    let .Some(text) = read_env_text(env_file) else {
+        emit_err("auto-merge: cannot read env file: $env_file")
+        return .None
+    }
+    let .Some(tokens) = require_tokens(parse_env_tokens(text)) else {
+        emit_err("auto-merge: GITHUB_TOKEN and WARREN_API_TOKEN must be set in $env_file")
+        return .None
+    }
+    let config: AutoMergeConfig = resolve_auto_merge_config(
+        std.sys.Env.var("WARREN_REPO"),
+        std.sys.Env.var("WARREN_GITHUB_API"),
+        std.sys.Env.var("WARREN_API_URL"),
+        std.sys.Env.var("WARREN_PROJECT_ID"),
+    )
+    .Some(AutoMergeInputs { tokens, config })
+}
+
+priv fn execute_http(move spec: HttpRequestSpec) -> HttpOutcome needs { http.Client } {
+    let req: http.ClientRequest = match spec.method {
+        .Get => http.ClientRequest.get(spec.url),
+        .Put => http.ClientRequest.put(spec.url),
+        .Post => http.ClientRequest.post(spec.url),
+    }
+    let req: http.ClientRequest = try {
+        let cur: http.ClientRequest = req
+        for header in spec.headers {
+            cur = cur.with_header(header.name, header.value)?
+        }
+        cur
+    } catch {
+        e => return .Error { message: "invalid request header: ${e}" },
+    }
+    let req: http.ClientRequest = match move spec.body {
+        .Some(body) => req.with_json_body(body),
+        .None => req,
+    }
+    let req: http.ClientRequest = req.with_timeout(http.ClientTimeout { total_ms: spec.timeout_ms })
+    let result: Result<http.ClientResponse, http.ClientError> = try {
+        .Ok(http.Client.execute(req)?)
+    } catch {
+        e => .Err(e)
+    }
+    match result {
+        .Err(e) => .Error { message: "${e}" },
+        .Ok(resp) => .Response {
+            status: resp.status,
+            body: std.text.from_utf8_lossy(resp.body.view_of()),
+        },
+    }
+}
+
+priv fn run_auto_merge_http(tokens: TokenPair, config: AutoMergeConfig) -> u8 needs { http.Client, std.sys.Stdio } {
+    let repo_base: str = github_repo_base(config.github_api, config.repo)
+    let list_spec: HttpRequestSpec = list_open_pulls_request(repo_base, tokens.github_token)
+    let list_body: str = match execute_http(move list_spec) {
+        .Error { message } => {
+            emit_err("auto-merge: $message")
+            return 1
+        },
+        .Response { status, body } => {
+            if status >= 400u16 {
+                emit_err("auto-merge: ${http_error_message(status)}")
+                return 1
+            }
+            body
+        },
+    }
+    let parsed_prs: Result<Vec<OpenPr>, str> = try {
+        .Ok(parse_open_prs(list_body)?)
+    } catch {
+        ApiError { message } => .Err(message),
+    }
+    let prs: Vec<OpenPr> = match parsed_prs {
+        .Ok(rows) => rows,
+        .Err(message) => {
+            emit_err("auto-merge: $message")
+            return 1
+        },
+    }
+    let merged_any: bool = false
+    for pr in prs {
+        if !is_mechanical_title(pr.title) {
+            continue
+        }
+        let files_spec: HttpRequestSpec = pr_files_request(repo_base, tokens.github_token, pr.number)
+        let files_body: str = match execute_http(move files_spec) {
+            .Error { message } => {
+                emit_err("auto-merge: $message")
+                return 1
+            },
+            .Response { status, body } => {
+                if status >= 400u16 {
+                    emit_err("auto-merge: ${http_error_message(status)}")
+                    return 1
+                }
+                body
+            },
+        }
+        let parsed_files: Result<Vec<str>, str> = try {
+            .Ok(parse_pr_files(files_body)?)
+        } catch {
+            ApiError { message } => .Err(message),
+        }
+        let files: Vec<str> = match parsed_files {
+            .Ok(names) => names,
+            .Err(message) => {
+                emit_err("auto-merge: $message")
+                return 1
+            },
+        }
+        if !is_mechanical(pr.title, files.view_of()) {
+            continue
+        }
+        let target: OpenPr = OpenPr { number: pr.number, title: pr.title.clone() }
+        let merge_spec: HttpRequestSpec = merge_request(repo_base, tokens.github_token, target)
+        match execute_http(move merge_spec) {
+            .Error { message } => emit_line(merge_failed_line(pr.number, message)),
+            .Response { status, body } => {
+                if status >= 400u16 {
+                    emit_line(merge_failed_line(pr.number, http_error_message(status)))
+                } else {
+                    let parsed_sha: Result<str, str> = try {
+                        .Ok(parse_merge_sha(body)?)
+                    } catch {
+                        ApiError { message } => .Err(message),
+                    }
+                    match parsed_sha {
+                        .Ok(sha) => {
+                            emit_line(merged_line(pr.number, pr.title, sha))
+                            merged_any = true
+                        },
+                        .Err(message) => emit_line(merge_failed_line(pr.number, message)),
+                    }
+                }
+            },
+        }
+    }
+    if merged_any {
+        let refresh_spec: HttpRequestSpec = refresh_request(
+            config.warren_api,
+            config.project_id,
+            tokens.warren_api_token,
+        )
+        match execute_http(move refresh_spec) {
+            .Error { message } => emit_line(refresh_failed_line(message)),
+            .Response { status, body } => {
+                if status >= 400u16 {
+                    emit_line(refresh_failed_line(http_error_message(status)))
+                } else {
+                    let parsed: Result<std.json.Value, str> = try {
+                        .Ok(std.json.Value.parse(body)?)
+                    } catch {
+                        std.json.Bad { .. } => .Err("invalid JSON from Warren refresh response"),
+                    }
+                    match parsed {
+                        .Ok(_) => emit_line("project refreshed"),
+                        .Err(message) => emit_line(refresh_failed_line(message)),
+                    }
+                }
+            },
+        }
+    }
+    0
+}
+
+priv fn exited_zero(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn run_command(program: str, args: [str], timeout_ms: u64) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    let result: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => .Err(e)
+    }
+    match result {
+        .Err(e) => .Err("${e}"),
+        .Ok(out) => if out.timed_out {
+            .Err("timed out after ${timeout_ms}ms")
+        } else {
+            .Ok(out)
+        },
+    }
+}
+
+priv fn run_query(container: str, db_path: str, sql: str) -> QueryOutcome needs { std.sys.Process } {
+    let argv: Vec<str> = container_query_argv(container, db_path, sql)
+    match run_command("docker", argv.view_of(), FACTORY_QUERY_TIMEOUT_MS) {
+        .Err(message) => .Failed { message },
+        .Ok(out) => {
+            if !exited_zero(out.status) {
+                let rows = Vec.new<std.json.Value>()
+                rows.push(error_row_value(out.stderr))
+                .Rows { rows }
+            } else {
+                let parsed: Result<Vec<std.json.Value>, str> = try {
+                    .Ok(parse_rows(out.stdout)?)
+                } catch {
+                    ReportError { message } => .Err(message),
+                }
+                match parsed {
+                    .Ok(rows) => .Rows { rows },
+                    .Err(message) => .Failed { message },
+                }
+            }
+        },
+    }
+}
+
+priv fn unwrap_query(move outcome: QueryOutcome, label: str) -> Option<Vec<std.json.Value>> needs { std.sys.Stdio } {
+    match move outcome {
+        .Rows { rows } => .Some(rows),
+        .Failed { message } => {
+            emit_err("factory-report: $label query failed: $message")
+            .None
+        },
+    }
+}
+
+priv fn run_factory_report(days: i64, as_json: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let container: str = resolve_container(std.sys.Env.var("WARREN_CONTAINER"))
+    let db_path: str = resolve_db_path(std.sys.Env.var("WARREN_DB_PATH"))
+    let summary_outcome: QueryOutcome = run_query(container, db_path, summary_sql(days))
+    let agents_outcome: QueryOutcome = run_query(container, db_path, station_sql(days))
+    let failures_outcome: QueryOutcome = run_query(container, db_path, failures_sql(days))
+    let triggers_outcome: QueryOutcome = run_query(container, db_path, triggers_sql())
+    let cycle_outcome: QueryOutcome = run_query(container, db_path, station_cycle_sql(days))
+    let .Some(summary_rows) = unwrap_query(move summary_outcome, "summary") else { return 1 }
+    let .Some(agents_rows) = unwrap_query(move agents_outcome, "stations") else { return 1 }
+    let .Some(failures_rows) = unwrap_query(move failures_outcome, "failures") else { return 1 }
+    let .Some(triggers_rows) = unwrap_query(move triggers_outcome, "triggers") else { return 1 }
+    let .Some(cycle_rows) = unwrap_query(move cycle_outcome, "cycle") else { return 1 }
+    let .Some(summary) = summary_rows.get_cloned(0) else {
+        emit_err("factory-report: summary query returned no rows")
+        return 1
+    }
+    let agents: std.json.Value = rows_value(agents_rows)
+    let failures: std.json.Value = rows_value(failures_rows)
+    let triggers: std.json.Value = rows_value(triggers_rows)
+    let cycle: std.json.Value = rows_value(cycle_rows)
+    if as_json {
+        let formatted: Result<str, str> = try {
+            .Ok(format_report_json(summary, agents, failures, triggers)?)
+        } catch {
+            std.json.Bad { .. } => .Err("cannot encode JSON report"),
+        }
+        match formatted {
+            .Ok(text) => {
+                emit(text)
+                0
+            },
+            .Err(message) => {
+                emit_err("factory-report: $message")
+                1
+            },
+        }
+    } else {
+        let report: TextReport = format_report_text(days, summary, agents, failures, triggers, cycle)
+        if report.ok {
+            emit(report.text)
+            0
+        } else {
+            emit_err("factory-report: ${report.error}")
+            1
+        }
+    }
+}
+
+priv fn run_maintenance() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let container: str = resolve_container(std.sys.Env.var("WARREN_CONTAINER"))
+    let db_path: str = resolve_db_path(std.sys.Env.var("WARREN_DB_PATH"))
+    let archive_path: str = resolve_burrow_archive(std.sys.Env.var("WARREN_BURROW_ARCHIVE"))
+    let data_dir: str = resolve_data_dir(std.sys.Env.var("WARREN_DATA_DIR"))
+
+    let retention_args: Vec<str> = container_python_argv(container, retention_code_for(db_path))
+    let retention_out: std.sys.Output = match run_command("docker", retention_args.view_of(), RETENTION_TIMEOUT_MS) {
+        .Ok(out) => out,
+        .Err(message) => {
+            emit_err("maintenance: retention command failed: $message")
+            return 1
+        },
+    }
+    let archive_args: Vec<str> = archive_purge_argv(container, archive_path)
+    let archive_out: std.sys.Output = match run_command("docker", archive_args.view_of(), ARCHIVE_TIMEOUT_MS) {
+        .Ok(out) => out,
+        .Err(message) => {
+            emit_err("maintenance: archive purge command failed: $message")
+            return 1
+        },
+    }
+    let disk_args: Vec<str> = disk_check_argv(container, data_dir)
+    let disk_out: std.sys.Output = match run_command("docker", disk_args.view_of(), DISK_TIMEOUT_MS) {
+        .Ok(out) => out,
+        .Err(message) => {
+            emit_err("maintenance: disk check command failed: $message")
+            return 1
+        },
+    }
+    let text: str = format_maintenance_output(MaintenanceOutput {
+        retention_stdout: retention_out.stdout,
+        retention_stderr: retention_out.stderr,
+        archive_stdout: archive_out.stdout,
+        disk_stdout: disk_out.stdout,
+    })
+    emit(text)
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let raw: Vec<str> = std.os.args()
+    let args: [str] = if raw.len() > 1 { raw[1..] } else { [] }
+    match parse_cli(args) {
+        .Help => {
+            emit(help_text())
+            0
+        },
+        .UsageError { message } => {
+            emit_err("fleet-warren-ops: $message")
+            2
+        },
+        .AutoMerge => {
+            let .Some(inputs) = prepare_auto_merge() else { return 1 }
+            let http_config: http.ClientFetchConfig = http.ClientFetchConfig {
+                allow_http: true,
+                allow_private_ips: true,
+            }
+            provide { http.DnsLookup, http.ClientFetch(http_config) } {
+                run_auto_merge_http(inputs.tokens, inputs.config)
+            }
+        },
+        .FactoryReport { days, as_json } => run_factory_report(days, as_json),
+        .Maintenance => run_maintenance(),
+    }
+}

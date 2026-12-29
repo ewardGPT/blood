@@ -1,0 +1,71 @@
+namespace fleet_ops_shell
+
+pub struct ProxmoxEnvRaw {
+    pub home: Option<str> = .None
+    pub proxmox_target: Option<str> = .None
+    pub proxmox_backup_dest: Option<str> = .None
+}
+
+pub struct ProxmoxConfig {
+    pub target: str
+    pub dest: str
+    pub home: str
+}
+
+pub fn resolve_proxmox_config(raw: ProxmoxEnvRaw) -> ProxmoxConfig {
+    ProxmoxConfig {
+        target: env_text(raw.proxmox_target, "root@proxmox.invalid"),
+        dest: env_text(raw.proxmox_backup_dest, "/mnt/vzsnap0/backups"),
+        home: home_or(raw.home, "/tmp"),
+    }
+}
+
+pub fn proxmox_daily_dir(cfg: ProxmoxConfig, date: str) -> str {
+    "${cfg.dest}/daily/${date}"
+}
+
+pub fn proxmox_mkdir_plan(cfg: ProxmoxConfig, date: str) -> CmdPlan {
+    let cmd: str = "mkdir -p ${cfg.dest}/daily/${date} ${cfg.dest}/config ${cfg.dest}/hopper-research"
+    let args: Vec<str> = [cfg.target.clone(), cmd]
+    plan("ssh", args)
+}
+
+fn proxmox_rsync_plan(cfg: ProxmoxConfig, source: str, remote_dir: str) -> CmdPlan {
+    let args: Vec<str> = [
+        "-avz", "--no-owner", "--no-group",
+        source.clone(),
+        "${cfg.target}:${remote_dir}",
+    ]
+    plan("rsync", args)
+}
+
+pub fn proxmox_rsync_plans(cfg: ProxmoxConfig, date: str) -> Vec<CmdPlan> {
+    let out = Vec.new<CmdPlan>()
+    let daily = "${cfg.dest}/daily/${date}/"
+    out.push(proxmox_rsync_plan(cfg, join_path(cfg.home, "scrape/leads.db"), daily))
+    out.push(proxmox_rsync_plan(cfg, join_path(cfg.home, "scrape/delivery/deliveries.db"), daily))
+    let config_dir = join_path(cfg.home, "scrape/config")
+    let config_src = config_dir
+    config_src.push("/")
+    out.push(proxmox_rsync_plan(cfg, config_src, "${cfg.dest}/config/"))
+    let hopper = join_path(cfg.home, "hopper-research")
+    let hopper_src = hopper
+    hopper_src.push("/")
+    out.push(proxmox_rsync_plan(cfg, hopper_src, "${cfg.dest}/hopper-research/"))
+    out.push(proxmox_rsync_plan(cfg, join_path(cfg.home, ".hermes/config.yaml"), daily))
+    out
+}
+
+pub fn proxmox_du_plan(cfg: ProxmoxConfig, date: str) -> CmdPlan {
+    let cmd = "du -sh ${cfg.dest}/daily/${date}/"
+    let args: Vec<str> = [cfg.target.clone(), cmd]
+    plan("ssh", args)
+}
+
+pub fn proxmox_start_line(timestamp: str) -> str {
+    "[${timestamp}] Starting backup...\n"
+}
+
+pub fn proxmox_complete_line(timestamp: str) -> str {
+    "[${timestamp}] Backup complete. Size:\n"
+}

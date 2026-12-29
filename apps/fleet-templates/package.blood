@@ -1,0 +1,8 @@
+/// `fleet-templates`: Warren templating-layer validation, drift, selection, stats and scoring.
+Package {
+    name: "fleet_templates"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_templates.main"
+    caps: [.Fs, .Env, .Clock, .Stdio]
+}

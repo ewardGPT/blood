@@ -1,0 +1,175 @@
+namespace fleet_ops_shell
+
+pub const DEFAULT_UPSTREAM_TAG: str = "v0.19.3"
+
+pub struct UpgradeEnvRaw {
+    pub home: Option<str> = .None
+    pub warren_env_file: Option<str> = .None
+    pub warren_container_name: Option<str> = .None
+    pub warren_upstream_repo: Option<str> = .None
+    pub warren_upgrade_build_prefix: Option<str> = .None
+    pub warren_sapling_src: Option<str> = .None
+    pub warren_burrow_src: Option<str> = .None
+    pub warren_health_url: Option<str> = .None
+    pub warren_image: Option<str> = .None
+}
+
+pub struct UpgradeArgs {
+    pub tag: str
+    pub help: bool
+}
+
+pub fn parse_upgrade_args(args: [str]) -> UpgradeArgs {
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+        return UpgradeArgs { tag: DEFAULT_UPSTREAM_TAG.clone(), help: true }
+    }
+    if args.len() > 0 {
+        return UpgradeArgs { tag: args[0].clone(), help: false }
+    }
+    UpgradeArgs { tag: DEFAULT_UPSTREAM_TAG.clone(), help: false }
+}
+
+pub struct UpgradeConfig {
+    pub tag: str
+    pub build_dir: str
+    pub env_file: str
+    pub name: str
+    pub repo_url: str
+    pub sapling_src: str
+    pub burrow_src: str
+    pub health_url: str
+    pub image: str
+}
+
+pub fn resolve_upgrade_config(raw: UpgradeEnvRaw, tag: str) -> UpgradeConfig {
+    let home = home_or(raw.home, "/tmp")
+    let prefix = env_text(raw.warren_upgrade_build_prefix, "/tmp/warren-upstream-")
+    let build_dir: str = prefix
+    build_dir.push(tag)
+    UpgradeConfig {
+        tag: tag.clone(),
+        build_dir,
+        env_file: env_text(raw.warren_env_file, join_path(home, "warren/.env")),
+        name: env_text(raw.warren_container_name, "warren"),
+        repo_url: env_text(raw.warren_upstream_repo, "https://github.com/jayminwest/warren.git"),
+        sapling_src: env_text(
+            raw.warren_sapling_src,
+            join_path(home, ".bun/install/global/node_modules/@os-eco/sapling-cli/src"),
+        ),
+        burrow_src: env_text(raw.warren_burrow_src, join_path(home, "projects/burrow/src")),
+        health_url: env_text(raw.warren_health_url, "http://localhost:8084/healthz"),
+        image: env_text(raw.warren_image, "warren:local"),
+    }
+}
+
+pub fn upgrade_ps_plan() -> CmdPlan {
+    let args: Vec<str> = ["ps", "-a", "--format", "{{.Names}}"]
+    plan("docker", args)
+}
+
+pub fn upgrade_inspect_plan(cfg: UpgradeConfig) -> CmdPlan {
+    let args: Vec<str> = [
+        "inspect", cfg.name.clone(), "--format",
+        "image={{.Config.Image}} ports={{json .HostConfig.PortBindings}}",
+    ]
+    plan("docker", args)
+}
+
+pub fn upgrade_clone_plan(cfg: UpgradeConfig) -> CmdPlan {
+    let args: Vec<str> = [
+        "clone", "--depth", "1", "--branch", cfg.tag.clone(), cfg.repo_url.clone(), cfg.build_dir.clone(),
+    ]
+    plan("git", args)
+}
+
+pub fn upgrade_rev_parse_plan(cfg: UpgradeConfig) -> CmdPlan {
+    let args: Vec<str> = ["-C", cfg.build_dir.clone(), "rev-parse", "--short", "HEAD"]
+    plan("git", args)
+}
+
+pub fn upgrade_build_plan(cfg: UpgradeConfig) -> CmdPlan {
+    let args: Vec<str> = ["build", "-t", cfg.image.clone(), cfg.build_dir.clone()]
+    plan("docker", args)
+}
+
+pub fn upgrade_rm_plan(cfg: UpgradeConfig) -> CmdPlan {
+    let args: Vec<str> = ["rm", "-f", cfg.name.clone()]
+    plan("docker", args)
+}
+
+pub fn upgrade_run_args(cfg: UpgradeConfig) -> Vec<str> {
+    let out: Vec<str> = [
+        "-d",
+        "--name", cfg.name.clone(),
+        "--restart", "unless-stopped",
+        "--security-opt", "apparmor=unconfined",
+        "--security-opt", "seccomp=unconfined",
+        "--security-opt", "systempaths=unconfined",
+        "--cap-add", "SYS_ADMIN",
+        "-p", "8084:8084",
+        "-v", "warren_warren_data:/data",
+        "-v", "/dev/null:/canopy-source",
+        "-v", "${cfg.sapling_src}:/usr/local/install/global/node_modules/@os-eco/sapling-cli/src",
+        "-v", "${cfg.burrow_src}:/usr/local/install/global/node_modules/@os-eco/burrow-cli/src",
+        "-v", "${cfg.burrow_src}:/app/node_modules/@os-eco/burrow-cli/src",
+        "--env-file", cfg.env_file.clone(),
+        cfg.image.clone(),
+    ]
+    out
+}
+
+pub fn upgrade_run_plan(cfg: UpgradeConfig) -> CmdPlan {
+    let args = Vec.new<str>()
+    args.push("run")
+    for arg in upgrade_run_args(cfg) {
+        args.push(arg.clone())
+    }
+    plan("docker", args)
+}
+
+pub fn upgrade_health_plan(cfg: UpgradeConfig) -> CmdPlan {
+    curl_health_plan(cfg.health_url, 5, true)
+}
+
+pub fn upgrade_version_plan() -> CmdPlan {
+    let args: Vec<str> = ["-fsS", "http://localhost:8084/version"]
+    plan("curl", args)
+}
+
+pub fn upgrade_doctor_plan(cfg: UpgradeConfig) -> CmdPlan {
+    let args: Vec<str> = ["exec", cfg.name.clone(), "warren", "doctor"]
+    plan("docker", args)
+}
+
+pub fn upgrade_logs_plan(cfg: UpgradeConfig) -> CmdPlan {
+    let args: Vec<str> = ["logs", cfg.name.clone(), "--tail", "40"]
+    plan("docker", args)
+}
+
+pub fn upstream_backup_line(name: str) -> str {
+    "backing up container name + mount hints from existing ${name} ...\n"
+}
+
+pub fn upstream_clone_line(tag: str) -> str {
+    "cloning jayminwest/warren @ ${tag} ...\n"
+}
+
+pub fn upstream_head_line(short_head: str) -> str {
+    "source HEAD: ${short_head}\n"
+}
+
+pub fn upstream_build_line() -> str {
+    "building warren:local (this may take several minutes) ...\n"
+}
+
+pub fn upstream_recreate_line(name: str) -> str {
+    "recreating ${name} ...\n"
+}
+
+pub fn upstream_healthy_line(elapsed_secs: u64) -> str {
+    "warren healthy after ${elapsed_secs}s\n"
+}
+
+pub fn upstream_failed_line() -> str {
+    "DEPLOY FAILED: no /healthz on :8084 after 300s\n"
+}

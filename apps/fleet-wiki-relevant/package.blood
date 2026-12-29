@@ -1,0 +1,8 @@
+/// `fleet-wiki-relevant`: surface wiki pages relevant to the active project.
+Package {
+    name: "fleet_wiki_relevant"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_wiki_relevant.main"
+    caps: [.Fs, .Env, .Stdio]
+}

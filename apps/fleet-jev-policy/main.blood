@@ -1,0 +1,457 @@
+namespace fleet_jev_policy
+
+priv const ENV_NAMES: [str; 14] = [
+    "OMP_AGENT_DIR",
+    "HOME",
+    "PWD",
+    "OMP_JEV_GATE",
+    "OMP_JEV_DELEGATE",
+    "OMP_JEV_OUTAGE_POLICY",
+    "OMP_JEV_GATE_ENFORCE_RULES",
+    "OMP_JEV_NOTICE",
+    "OMP_DECISION_POLICY",
+    "OMP_DECISION_STATE_DIR",
+    "TYPESAFE_API_KEY",
+    "TYPESAFE_KEY_FILE",
+    "OMP_JEV_LEDGER",
+    "OMP_JEV_LABELS",
+]
+
+priv fn emit_out(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn gather_env() -> Vec<(str, str)> needs { std.sys.Env } {
+    let env = Vec.new<(str, str)>()
+    for name in ENV_NAMES {
+        match std.sys.Env.var(name) {
+            .Some(v) => env.push((name.clone(), v)),
+            .None => (),
+        }
+    }
+    env
+}
+
+priv fn home_from_env(env: Vec<(str, str)>) -> str {
+    env_trimmed_or(env, "HOME", ".")
+}
+
+priv fn agent_dir_from_env(env: Vec<(str, str)>) -> str {
+    let fallback = std.path.join(home_from_env(env), ".omp/agent")
+    env_trimmed_or(env, "OMP_AGENT_DIR", fallback)
+}
+
+priv fn cwd_from_env(env: Vec<(str, str)>) -> str {
+    env_trimmed_or(env, "PWD", ".")
+}
+
+priv fn current_day() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    std.time.format_date(std.time.utc(wall).date)
+}
+
+priv fn pad3(n: u64) -> str {
+    let t = u64_text(n)
+    if t.len() == 1 {
+        "00${t}"
+    } else if t.len() == 2 {
+        "0${t}"
+    } else {
+        t
+    }
+}
+
+priv fn iso_now() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let dt = std.time.utc(wall)
+    let date = std.time.format_date(dt.date)
+    let hour = dt.time.hour.to_u64()
+    let minute = dt.time.minute.to_u64()
+    let second = dt.time.second.to_u64()
+    let ms = dt.time.nano.to_u64() / 1_000_000
+    "${date}T${pad2(u64_text(hour))}:${pad2(u64_text(minute))}:${pad2(u64_text(second))}.${pad3(ms)}Z"
+}
+
+priv fn cutoff_day() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let cutoff = std.time.Timestamp { ns: wall.ns - 2_678_400_000_000_000 }
+    std.time.format_date(std.time.utc(cutoff).date)
+}
+
+priv fn check_arch_host(agent_dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let arch_path = std.path.join(agent_dir, "policy/arch-guards.json")
+    let arch_text = match read_optional_text(arch_path) {
+        .Some(t) => t,
+        .None => return .Err("configuration"),
+    }
+    let policy = match parse_arch_policy(arch_text) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let rels = arch_policy_files(policy)
+    let files = Vec.new<(str, str)>()
+    for rel in rels {
+        let full = std.path.join(agent_dir, rel)
+        let text = match read_optional_text(full) {
+            .Some(t) => t,
+            .None => return .Err("configuration"),
+        }
+        files.push((full, text))
+    }
+    check_arch_policy(agent_dir, policy, files)
+}
+
+priv fn source_hash_host(agent_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let path = std.path.join(agent_dir, "lib/required-runtime.ts")
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("configuration"),
+    }
+    let digest = std.crypto.sha256(bytes)
+    .Ok(std.enc.hex_str(digest))
+}
+
+priv fn recent_bindings_host(agent_dir: str) -> Result<Json, str> needs { std.sys.Fs } {
+    let path = std.path.join(agent_dir, "decision-admission/enforcement.jsonl")
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("configuration"),
+    }
+    if !exists {
+        return .Ok(recent_bindings_zero())
+    }
+    let data = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("configuration"),
+    }
+    let size = data.len()
+    let truncated = size > 65536
+    let start = if truncated { size - 65536 } else { 0 }
+    let text = std.text.from_utf8_lossy(data[start..size])
+    if start > 0 {
+        let first_nl = match try std.text.find(text, "\n") {
+            .Ok(i) => i,
+            .Err(_) => return .Ok(recent_bindings_tail("", true)),
+        }
+        let rest = text[first_nl + 1..text.len()].clone()
+        return .Ok(recent_bindings_tail(rest, truncated))
+    }
+    .Ok(recent_bindings_tail(text, truncated))
+}
+
+priv fn assert_required_policy(agent_dir: str, env: Vec<(str, str)>, cwd: str) -> Result<(), str> needs { std.sys.Fs } {
+    for rel in REQUIRED_FILES {
+        let exists = match try std.sys.Fs.exists(std.path.join(agent_dir, rel)) {
+            .Ok(b) => b,
+            .Err(_) => return .Err("configuration"),
+        }
+        if !exists {
+            return .Err("configuration")
+        }
+    }
+    validate_required_env(env, agent_dir, cwd)?
+    if !credential_env_present(env) {
+        let key_path = key_file_path(env, home_from_env(env))
+        let present = match read_optional_text(key_path) {
+            .Some(t) => t.trim().len() > 0,
+            .None => false,
+        }
+        if !present {
+            return .Err("configuration")
+        }
+    }
+    let roles_path = std.path.join(agent_dir, "policy/roles.json")
+    let roles_text = match read_optional_text(roles_path) {
+        .Some(t) => t,
+        .None => return .Err("configuration"),
+    }
+    if !roles_policy_valid(roles_text) {
+        return .Err("configuration")
+    }
+    let failures = check_arch_host(agent_dir)?
+    if failures.len() > 0 {
+        return .Err("configuration")
+    }
+    let paths = storage_paths(agent_dir, env, cwd)
+    match load_policy_file(paths.policy_path) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(adm_error_code(e)),
+    }
+    .Ok(())
+}
+
+priv fn build_policy_status(agent_dir: str, env: Vec<(str, str)>, cwd: str) -> Result<Json, str> needs { std.sys.Fs, std.sys.Clock } {
+    assert_required_policy(agent_dir, env, cwd)?
+    let day = current_day()
+    let snapshot = match admission_status(agent_dir, env, cwd, day) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(adm_error_code(e)),
+    }
+    let admission = admission_snapshot_json(snapshot)
+    let recent = recent_bindings_host(agent_dir)?
+    let source_hash = source_hash_host(agent_dir)?
+    .Ok(policy_status_json(recent, source_hash, admission))
+}
+
+priv fn policy_failure(code: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Required OMP policy check failed (${code}); check installed files, enforced modes, credentials and policy hash.")
+}
+
+priv fn run_policy(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let env = gather_env()
+    let default_dir = agent_dir_from_env(env)
+    let parsed = parse_policy_args(args, default_dir)
+    if parsed.help {
+        emit_out(policy_help_text())
+        return 0
+    }
+    if parsed.error {
+        policy_failure("configuration")
+        return 1
+    }
+    let agent_dir = parsed.agent_dir
+    match check_arch_host(agent_dir) {
+        .Ok(failures) => {
+            if failures.len() > 0 {
+                policy_failure("configuration")
+                return 1
+            }
+        },
+        .Err(code) => {
+            policy_failure(code)
+            return 1
+        },
+    }
+    let cwd = cwd_from_env(env)
+    if parsed.action == "adopt" {
+        let day = current_day()
+        let cutoff = cutoff_day()
+        match adopt_policy(parsed.expected_hash, agent_dir, env, cwd, day, cutoff) {
+            .Ok(snapshot) => {
+                let text = json_pretty(admission_snapshot_json(snapshot))
+                emit_out("${text}\n")
+                0
+            },
+            .Err(e) => {
+                policy_failure(adm_error_code(e))
+                1
+            },
+        }
+    } else {
+        match build_policy_status(agent_dir, env, cwd) {
+            .Ok(status) => {
+                if parsed.action == "status" {
+                    let text = json_pretty(status)
+                    emit_out("${text}\n")
+                } else {
+                    emit_out("Required OMP policy and architecture: ok\n")
+                }
+                0
+            },
+            .Err(code) => {
+                policy_failure(code)
+                1
+            },
+        }
+    }
+}
+
+priv fn ledger_file_path(env: Vec<(str, str)>, home: str) -> str {
+    let fallback = std.path.join(home, ".omp/agent/jev-reflex/ledger.jsonl")
+    env_trimmed_or(env, "OMP_JEV_LEDGER", fallback)
+}
+
+priv fn labels_file_path(env: Vec<(str, str)>, ledger_path: str) -> str {
+    let parent_opt: Option<str> = try std.path.parent(ledger_path)
+    let default_labels = match parent_opt {
+        .Some(parent) => join_label_parent(parent),
+        .None => "labels.jsonl",
+    }
+    env_trimmed_or(env, "OMP_JEV_LABELS", default_labels)
+}
+
+priv fn join_label_parent(parent: str) -> str {
+    if parent.len() == 0 || parent == "." {
+        "labels.jsonl"
+    } else {
+        std.path.join(parent, "labels.jsonl")
+    }
+}
+
+priv fn run_outcome(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let env = gather_env()
+    let home = home_from_env(env)
+    let default_seeds = std.path.join(home, ".seeds/issues.jsonl")
+    let parsed = parse_outcome_args(args, default_seeds)
+    if !parsed.valid {
+        std.sys.Stdio.eprintln(OUTCOME_USAGE)
+        return 1
+    }
+    let seeds_events = read_seed_events_host(parsed.seeds_path)
+    let events = Vec.new<OutcomeEvent>()
+    for ev in seeds_events {
+        events.push(ev.clone())
+    }
+    match parsed.events_path {
+        .Some(path) => {
+            match read_event_file_host(path) {
+                .Ok(more) => {
+                    for ev in more {
+                        events.push(ev.clone())
+                    }
+                },
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("jev-outcome-cli: failed to read events")
+                    return 1
+                },
+            }
+        },
+        .None => (),
+    }
+    let ledger_path = ledger_file_path(env, home)
+    let labels_path = labels_file_path(env, ledger_path)
+    let entries = filter_unlabeled(read_ledger_host(ledger_path, labels_path))
+    let limited = limit_entries(entries, parsed.limit)
+    let now = iso_now()
+    let events_count = events.len()
+    let report = join_outcomes(limited, events, now)
+    if !parsed.dry_run {
+        append_labels_file(labels_path, report.labels)
+    }
+    if parsed.json {
+        let out = json_pretty(outcome_report_json(parsed.dry_run, parsed.seeds_path, events_count, report))
+        emit_out("${out}\n")
+    } else {
+        let out = outcome_text_report(parsed.dry_run, events_count, report)
+        emit_out(out)
+    }
+    0
+}
+
+priv fn read_stdin_text() -> Result<str, str> needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch {
+        std.sys.IoError { .. } => return .Err("stdin"),
+    }
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => return .Err("stdin"),
+    }
+    .Ok(text)
+}
+
+priv fn read_json_option(value: Option<str>) -> Result<Option<std.json.Value>, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = match value {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if raw.len() == 0 {
+        return .Ok(.None)
+    }
+    let text = if raw == "-" {
+        match read_stdin_text() {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        let path = if raw.starts_with("@") {
+            raw[1..raw.len()].clone()
+        } else {
+            raw
+        }
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return .Err("io"),
+            std.Malformed { .. } => return .Err("io"),
+        }
+        text
+    }
+    let parsed = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err("json"),
+    }
+    .Ok(.Some(parsed))
+}
+
+priv fn run_merge(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed = parse_merge_args(args)
+    let input_value = match read_json_option(parsed.input) {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.sys.Stdio.eprintln(MERGE_USAGE_FOR_ERROR)
+            return 1
+        },
+    }
+    let input = match input_value {
+        .Some(v) => match merge_input_from_json(v) {
+            .Some(i) => i,
+            .None => {
+                std.sys.Stdio.eprintln(merge_usage_text())
+                return 2
+            },
+        },
+        .None => {
+            std.sys.Stdio.eprintln(merge_usage_text())
+            return 2
+        },
+    }
+    let plan = merge_plan(input)
+    if parsed.command == "plan" {
+        let plan_json = merge_plan_json(plan)
+        let out = json_pretty(plan_json)
+        emit_out("${out}\n")
+        for issue in plan.issues {
+            if issue.severity == "block" {
+                return 4
+            }
+        }
+        return 0
+    }
+    if parsed.command == "decide" {
+        let answers_value = match read_json_option(parsed.answers) {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.sys.Stdio.eprintln(MERGE_USAGE_FOR_ERROR)
+                return 1
+            },
+        }
+        let answer = parse_merge_answer(answers_value)
+        let verdict = decide_merge(plan, answer, parsed.reversible_bar, parsed.behavior_bar)
+        let verdict_json = merge_verdict_json(verdict)
+        let out = json_pretty(verdict_json)
+        emit_out("${out}\n")
+        if verdict.level == "allow" {
+            return 0
+        }
+        if verdict.level == "review" {
+            return 3
+        }
+        return 4
+    }
+    std.sys.Stdio.eprintln(merge_usage_text())
+    2
+}
+
+const MERGE_USAGE_FOR_ERROR: str = "jev-merge-cli: invalid input"
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let raw = std.os.args()
+    let args: [str] = if raw.len() > 1 { raw[1..] } else { [] }
+    if args.len() == 0 {
+        emit_out(wrapper_help_text())
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" {
+        emit_out(wrapper_help_text())
+        return 0
+    }
+    let rest: [str] = if args.len() > 1 { args[1..] } else { [] }
+    if cmd == "policy" {
+        return run_policy(rest)
+    }
+    if cmd == "outcome" {
+        return run_outcome(rest)
+    }
+    if cmd == "merge" {
+        return run_merge(rest)
+    }
+    std.sys.Stdio.eprintln("fleet_jev_policy: unknown command; use --help for usage")
+    2
+}

@@ -1,0 +1,121 @@
+namespace fleet_ops_shell
+
+pub struct BackupEnvRaw {
+    pub home: Option<str> = .None
+    pub warren_backup_dest: Option<str> = .None
+    pub warren_container: Option<str> = .None
+    pub warren_image: Option<str> = .None
+    pub warren_db_container: Option<str> = .None
+    pub warren_backup_keep: Option<str> = .None
+}
+
+pub struct BackupConfig {
+    pub dest: str
+    pub container: str
+    pub image: str
+    pub container_db: str
+    pub keep: u64
+}
+
+pub fn resolve_backup_config(raw: BackupEnvRaw) -> BackupConfig {
+    let home = home_or(raw.home, "/tmp")
+    let keep = match raw.warren_backup_keep {
+        .Some(text) => parse_u64_option(text) ?? 3,
+        .None => 3,
+    }
+    BackupConfig {
+        dest: env_text(raw.warren_backup_dest, join_path(home, "backups/warren")),
+        container: env_text(raw.warren_container, "warren"),
+        image: env_text(raw.warren_image, "warren:local"),
+        container_db: env_text(raw.warren_db_container, "/data/warren.db"),
+        keep,
+    }
+}
+
+pub struct BackupPaths {
+    pub db: str
+    pub gz: str
+    pub filename: str
+}
+
+pub fn backup_paths(dest: str, ts: str) -> BackupPaths {
+    let filename = "warren-${ts}.db"
+    BackupPaths {
+        db: join_path(dest, filename),
+        gz: join_path(dest, "warren-${ts}.db.gz"),
+        filename,
+    }
+}
+
+pub fn backup_python_payload(container_db: str, filename: str) -> str {
+    let code: str = "import sqlite3\nc = sqlite3.connect('"
+    code.push(container_db)
+    code.push("')\nc.execute(\"VACUUM INTO '/backups/")
+    code.push(filename)
+    code.push("'\")\nc.close()\nprint('compact backup written')")
+    code
+}
+
+pub fn backup_docker_plan(cfg: BackupConfig, ts: str) -> CmdPlan {
+    let paths = backup_paths(cfg.dest, ts)
+    let payload = backup_python_payload(cfg.container_db, paths.filename)
+    let mount = "${cfg.dest}:/backups"
+    let args: Vec<str> = [
+        "run", "--rm", "--entrypoint", "python3",
+        "--volumes-from", cfg.container.clone(),
+        "-v", mount,
+        cfg.image.clone(),
+        "-c", payload,
+    ]
+    plan("docker", args)
+}
+
+pub fn gzip_plan(db_path: str) -> CmdPlan {
+    let args: Vec<str> = ["-f", db_path.clone()]
+    plan("gzip", args)
+}
+
+pub fn du_plan(gz_path: str) -> CmdPlan {
+    let args: Vec<str> = ["-h", gz_path.clone()]
+    plan("du", args)
+}
+
+pub fn parse_du_size(output: str) -> str {
+    let fields = split_ws(output)
+    if fields.len() == 0 { return "" }
+    fields[0].clone()
+}
+
+pub struct BackupFile {
+    pub name: str
+    pub mtime_ns: i64
+}
+
+pub fn is_backup_gz_name(name: str) -> bool {
+    name.starts_with("warren-") && name.ends_with(".gz")
+}
+
+/// Return backup names to delete: keep `keep` newest by mtime, delete the rest.
+pub fn retention_removals(files: Vec<BackupFile>, keep: u64) -> Vec<str> {
+    let sorted = files.clone()
+    sorted.sort_by { a, b =>
+        if a.mtime_ns > b.mtime_ns { .Less }
+        else if a.mtime_ns < b.mtime_ns { .Greater }
+        else if a.name > b.name { .Less }
+        else if a.name < b.name { .Greater }
+        else { .Equal }
+    }
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < sorted.len() {
+        if i >= keep {
+            out.push(sorted[i].name.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn backup_success_line(gz_path: str, size: str) -> str {
+    "warren backup ok: ${gz_path} (${size})\n"
+}

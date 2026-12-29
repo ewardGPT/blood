@@ -1,0 +1,88 @@
+namespace fleet_misc_scripts_tests
+
+test "parse_bench_args accepts separate and equals forms" {
+    let cli = fleet_misc_scripts.parse_bench_args(["--agent", "claude -p", "--tasks=t.txt", "--out", "o.csv", "--runs", "3", "--verify", "--repo", "/tmp/r"])
+    assert cli.error is .None
+    match cli.options {
+        .Some(opts) => {
+            assert opts.agent == "claude -p"
+            assert opts.tasks == .Some("t.txt")
+            assert opts.out == .Some("o.csv")
+            assert opts.repo == .Some("/tmp/r")
+            assert opts.runs == 3
+            assert opts.verify
+        },
+        .None => assert false,
+    }
+}
+
+test "parse_bench_args reports missing required arguments and bad runs" {
+    let missing = fleet_misc_scripts.parse_bench_args(["--agent", "x"])
+    assert missing.error == .Some("the following arguments are required: --tasks")
+    let bad = fleet_misc_scripts.parse_bench_args(["--agent", "x", "--tasks", "t", "--out", "o", "--runs", "abc"])
+    assert bad.error == .Some("argument --runs: invalid int value: 'abc'")
+    let unknown = fleet_misc_scripts.parse_bench_args(["--wat"])
+    assert unknown.error == .Some("unrecognized argument: --wat")
+    let help = fleet_misc_scripts.parse_bench_args(["--help"])
+    assert help.help
+    assert help.error is .None
+    let neg = fleet_misc_scripts.parse_bench_args(["--agent", "x", "--tasks", "t", "--out", "o", "--runs", "-1"])
+    assert neg.error == .Some("argument --runs: invalid int value: '-1'")
+    let over = fleet_misc_scripts.parse_bench_args(["--agent", "x", "--tasks", "t", "--out", "o", "--runs", "18446744073709551616"])
+    assert over.error == .Some("argument --runs: invalid int value: '18446744073709551616'")
+}
+
+test "parse_tasks strips whitespace and skips blanks" {
+    let tasks = fleet_misc_scripts.parse_tasks("  first task  \n\n\tsecond\t\n   \nthird")
+    assert tasks.len() == 3
+    assert tasks[0] == "first task"
+    assert tasks[1] == "second"
+    assert tasks[2] == "third"
+}
+
+test "condition_order alternates for odd task indexes" {
+    let even = fleet_misc_scripts.condition_order(0)
+    assert even[0].name == "with-agents-md"
+    assert even[0].with_md
+    assert even[1].name == "without-agents-md"
+    assert !even[1].with_md
+    let odd = fleet_misc_scripts.condition_order(3)
+    assert odd[0].name == "without-agents-md"
+    assert !odd[0].with_md
+    assert odd[1].name == "with-agents-md"
+    assert odd[1].with_md
+}
+
+test "render_csv writes header CRLF and quoted fields" {
+    let rows = Vec.new<fleet_misc_scripts.BenchRow>()
+    rows.push(fleet_misc_scripts.make_row("say \"hi\", now", "with-agents-md", 0, 1.239, 5, "na"))
+    let csv = fleet_misc_scripts.render_csv(rows)
+    assert csv == "task,condition,run,wall_clock_s,output_bytes,verify\r\n\"say \"\"hi\"\", now\",with-agents-md,0,1.24,5,na\r\n"
+}
+
+test "verify_passed requires exit zero and passed in either stream" {
+    assert fleet_misc_scripts.verify_passed(true, "2 passed", "")
+    assert fleet_misc_scripts.verify_passed(true, "", "1 passed")
+    assert !fleet_misc_scripts.verify_passed(false, "1 passed", "")
+    assert !fleet_misc_scripts.verify_passed(true, "no tests ran", "")
+}
+
+test "render_bench_summary reproduces Python averages deltas and verify line" {
+    let rows = Vec.new<fleet_misc_scripts.BenchRow>()
+    rows.push(fleet_misc_scripts.make_row("t1", "with-agents-md", 0, 1.2, 100, "pass"))
+    rows.push(fleet_misc_scripts.make_row("t1", "with-agents-md", 0, 1.4, 200, "fail"))
+    rows.push(fleet_misc_scripts.make_row("t1", "without-agents-md", 0, 1.0, 100, "pass"))
+    rows.push(fleet_misc_scripts.make_row("t1", "without-agents-md", 0, 2.0, 300, "pass"))
+    let summary = fleet_misc_scripts.render_bench_summary(rows, "out.csv", true)
+    let expected = "wrote 4 rows to out.csv\nwith-agents-md     n=  2  avg wall_clock=   1.3s  avg output=     150B  verify pass=1/2\nwithout-agents-md  n=  2  avg wall_clock=   1.5s  avg output=     200B  verify pass=2/2\ndelta time   : -13.3% (with vs without)\ndelta output : -25.0% (with vs without)\nverify       : 1/2 with vs 2/2 without\n"
+    assert summary == expected
+}
+
+test "render_bench_summary omits verify suffix when disabled and handles zero rows" {
+    let empty = Vec.new<fleet_misc_scripts.BenchRow>()
+    assert fleet_misc_scripts.render_bench_summary(empty, "out.csv", false) == "wrote 0 rows to out.csv\n"
+    let rows = Vec.new<fleet_misc_scripts.BenchRow>()
+    rows.push(fleet_misc_scripts.make_row("t1", "with-agents-md", 0, 1.0, 100, "na"))
+    let summary = fleet_misc_scripts.render_bench_summary(rows, "out.csv", false)
+    assert summary == "wrote 1 rows to out.csv\nwith-agents-md     n=  1  avg wall_clock=   1.0s  avg output=     100B\n"
+}

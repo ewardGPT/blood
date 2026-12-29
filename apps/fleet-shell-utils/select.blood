@@ -1,0 +1,107 @@
+namespace fleet_shell_utils
+
+priv fn is_stopword(word: str) -> bool {
+    if word == "the" || word == "a" || word == "an" || word == "and" || word == "or" { return true }
+    if word == "for" || word == "of" || word == "to" || word == "in" || word == "on" { return true }
+    if word == "with" || word == "please" || word == "want" || word == "need" { return true }
+    if word == "help" || word == "make" || word == "add" || word == "fix" { return true }
+    if word == "write" || word == "build" { return true }
+    false
+}
+
+/// Python `re.findall(r"[a-z0-9][a-z0-9-]*", text.lower())` minus stopwords and len <= 2.
+pub fn tokenize(text: str) -> Set<str> {
+    let out = Set.new<str>()
+    let lower = std.text.ascii_lower_str(text)
+    let n = lower.len()
+    let i: u64 = 0
+    let in_token: bool = false
+    let start: u64 = 0
+    while i < n {
+        let b = lower.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if in_token {
+            if alnum || b == '-' {
+                i += 1
+            } else {
+                if i - start > 2 {
+                    let word: view str = lower[start..i]
+                    if !is_stopword(word) { out.insert(word.to_owned()) }
+                }
+                in_token = false
+                i += 1
+            }
+        } else if alnum {
+            in_token = true
+            start = i
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if in_token && n - start > 2 {
+        let word: view str = lower[start..n]
+        if !is_stopword(word) { out.insert(word.to_owned()) }
+    }
+    out
+}
+
+priv fn set_contains(items: Set<str>, needle: str) -> bool {
+    let view_items = items.items_view()
+    for item in view_items {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn has_any_keyword(query: Set<str>, keywords: [str]) -> bool {
+    for keyword in keywords {
+        if set_contains(query, keyword) { return true }
+    }
+    false
+}
+
+pub fn score_template(query: Set<str>, template: TemplateEntry) -> i64 {
+    let desc = match template.description {
+        .Some(text) => tokenize(text),
+        .None => tokenize(""),
+    }
+    let overlap: i64 = 0
+    for token in query.items_view() {
+        if set_contains(desc, token) { overlap += 1 }
+    }
+    let seed_keywords: [str; 6] = ["task", "issue", "ticket", "request", "intake", "sprint"]
+    let plan_keywords: [str; 7] = ["plan", "migration", "refactor", "design", "architecture", "multi-step", "epic"]
+    let workflow_keywords: [str; 6] = ["review", "release", "triage", "deploy", "verify", "gate"]
+    let bonus: i64 = match template.kind {
+        .Some(kind) => {
+            if kind == "seed" && has_any_keyword(query, seed_keywords) { 2 }
+            else if kind == "plan" && has_any_keyword(query, plan_keywords) { 2 }
+            else if kind == "workflow" && has_any_keyword(query, workflow_keywords) { 2 }
+            else { 0 }
+        },
+        .None => 0,
+    }
+    overlap + bonus
+}
+
+pub struct Ranked {
+    pub score: i64,
+    pub id: str,
+}
+
+pub fn rank_templates(query: Set<str>, registry: Registry) -> Vec<Ranked> {
+    let ranked = Vec.new<Ranked>()
+    for template in registry.templates {
+        let score = score_template(query, template)
+        ranked.push(Ranked { score, id: template.id.clone() })
+    }
+    ranked.sort_by { a, b =>
+        if a.score != b.score {
+            b.score.cmp(a.score)
+        } else {
+            b.id.cmp(a.id)
+        }
+    }
+    ranked
+}

@@ -1,0 +1,82 @@
+/// Pure VM tests for env resolution, token parsing and project mapping.
+namespace fleet_sd_run
+
+test "paths derive neutral defaults from HOME" {
+    let paths: Paths = resolve_paths(.None, .None, .None, .None, .None, .Some("/home/tester"))
+    assert paths.api_url == "http://127.0.0.1:8084"
+    assert paths.env_file == "/home/tester/warren/.env"
+    assert paths.db == "/home/tester/warren/data/warren.db"
+    assert paths.log_file == "/home/tester/logs/sd-run.log"
+    assert paths.repo_root == "/home/tester"
+}
+
+test "unset HOME keeps relative defaults" {
+    let paths: Paths = resolve_paths(.None, .None, .None, .None, .None, .None)
+    assert paths.env_file == "warren/.env"
+    assert paths.db == "warren/data/warren.db"
+    assert paths.log_file == "logs/sd-run.log"
+    assert paths.repo_root == "."
+}
+
+test "explicit overrides win and empty overrides fall back" {
+    let paths: Paths = resolve_paths(
+        .Some("http://127.0.0.1:9999"),
+        .Some("/tmp/env"),
+        .Some("/tmp/warren.db"),
+        .Some("/tmp/run.log"),
+        .Some("/tmp/repo"),
+        .Some("/ignored"),
+    )
+    assert paths.api_url == "http://127.0.0.1:9999"
+    assert paths.env_file == "/tmp/env"
+    assert paths.db == "/tmp/warren.db"
+    assert paths.log_file == "/tmp/run.log"
+    assert paths.repo_root == "/tmp/repo"
+    let empty: Paths = resolve_paths(.Some(""), .Some(""), .Some(""), .Some(""), .Some(""), .Some("/h"))
+    assert empty.api_url == "http://127.0.0.1:8084"
+    assert empty.env_file == "/h/warren/.env"
+    assert empty.db == "/h/warren/data/warren.db"
+    assert empty.log_file == "/h/logs/sd-run.log"
+    assert empty.repo_root == "/h"
+}
+
+test "token parsing matches grep/cut/tr semantics" {
+    let text: str = "OTHER=1\nWARREN_API_TOKEN=\"abc'def\"\nWARREN_API_TOKEN=second\n"
+    assert parse_warren_token(text) == .Some("abcdef")
+    assert parse_warren_token("WARREN_API_TOKEN=\n") == .Some("")
+    assert parse_warren_token("export WARREN_API_TOKEN=nope\n") == .None
+    assert parse_warren_token("WARREN_API_TOKEN=a=b\n") == .Some("a=b")
+    assert parse_warren_token("") == .None
+}
+
+test "seed prefixes map to the original warren projects" {
+    assert project_for_seed("ubuntu-295d") == .Some("prj_ypk3x2nzztdd")
+    assert project_for_seed("robinhood-1") == .Some("prj_8nh1jacrrqd6")
+    assert project_for_seed("quant-1") == .Some("prj_8nh1jacrrqd6")
+    assert project_for_seed("trading-1") == .Some("prj_fas654qr2r68")
+    assert project_for_seed("research-1") == .Some("prj_fas654qr2r68")
+    assert project_for_seed("openclaw-1") == .Some("prj_dt10wfqwgr66")
+    assert project_for_seed("agentic-1") == .Some("prj_r7qfr4a924y0")
+    assert project_for_seed("spam-1") == .Some("prj_r7qfr4a924y0")
+    assert project_for_seed("inbox-1") == .Some("prj_r7qfr4a924y0")
+    assert project_for_seed("nexusgate-1") == .Some("prj_qv4y5mckxzfq")
+    assert project_for_seed("ng-1") == .Some("prj_qv4y5mckxzfq")
+    assert project_for_seed("warren-1") == .Some("prj_j0skmpa5caac")
+    assert project_for_seed("mystery-1") == .None
+    assert project_for_seed("") == .None
+}
+
+test "explicit project overrides mapping and empty falls back" {
+    assert resolve_project("ubuntu-1", .Some("prj_override")) == .Some("prj_override")
+    assert resolve_project("ubuntu-1", .Some("")) == .Some("prj_ypk3x2nzztdd")
+    assert resolve_project("mystery-1", .None) == .None
+}
+
+test "log dirname mirrors POSIX dirname" {
+    assert log_dirname("logs/sd-run.log") == "logs"
+    assert log_dirname("/home/x/.local/state/x/log") == "/home/x/.local/state/x"
+    assert log_dirname("sd-run.log") == "."
+    assert log_dirname("/sd-run.log") == "/"
+    assert log_dirname("/a/b/") == "/a"
+    assert log_dirname("") == "."
+}

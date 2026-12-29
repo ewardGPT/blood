@@ -1,0 +1,77 @@
+/// `fleet_memq`: one query surface for the fleet's three memory systems
+namespace fleet_memq
+
+priv fn emit_stdout(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? ()
+}
+
+priv fn empty_results(mode: Mode, query: str) -> Results {
+    Results {
+        mode,
+        query: query.clone(),
+        claude: Vec.new<ClaudeHit>(),
+        mulch: Vec.new<MulchHit>(),
+        wiki: Vec.new<WikiHit>(),
+        communities: Vec.new<Community>(),
+        entity: "",
+        fanout: Option<Fanout>.None,
+        links: Vec.new<Link>(),
+        with_links: false,
+    }
+}
+
+priv fn run(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let home = home_dir()
+    if opts.selftest { return selftest(home) }
+    let db_path: str = std.path.join(home, ".claude-mem")
+    db_path.push("/claude-mem.db")
+    let res = empty_results(opts.mode, opts.query)
+    match opts.mode {
+        .Global => {
+            let rows = community_rows_db(db_path, opts.query)
+            res.communities = community_from_rows(rows, TOP)
+        },
+        .Local => {
+            let entity = if opts.entity.len() > 0 { opts.entity.clone() } else { opts.query.clone() }
+            let fan = fanout_search_db(db_path, entity, TOP)
+            res.entity = entity
+            res.fanout = .Some(fan)
+        },
+        .Flat => {
+            let raw = claude_search_db(db_path, opts.query, TOP)
+            res.claude = claude_hits_from_rows(raw)
+            let sources = load_mulch_sources(home)
+            res.mulch = mulch_search(opts.query, sources, TOP)
+            let docs = load_wiki_docs(home)
+            res.wiki = wiki_search(opts.query, docs, TOP)
+        },
+    }
+    if opts.link {
+        let slugs = load_wiki_slugs(home)
+        let obs = link_obs_for_query(db_path, opts.query, LINK_LIMIT)
+        res.links = link_matches(obs, slugs, LINK_LIMIT)
+        res.with_links = true
+    }
+    let text: str = if opts.json { results_json(res) } else { render_results(res) }
+    text.push("\n")
+    emit_stdout(text)
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let parsed = parse_cli(args)
+    match parsed {
+        .Ok(opts) => run(opts),
+        .Err(ParseError.Help) => {
+            let text: str = help_text()
+            text.push("\n")
+            emit_stdout(text)
+            0
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln(render_cli_error(e))
+            2
+        },
+    }
+}

@@ -1,0 +1,313 @@
+namespace fleet_memq_tests
+
+priv fn obs(
+    id: i64,
+    project: Option<str>,
+    kind: Option<str>,
+    title: Option<str>,
+    concepts: Option<str>,
+    text: str,
+    epoch: Option<i64>,
+) -> fleet_memq.RawObservation {
+    fleet_memq.RawObservation {
+        id,
+        project: project.clone(),
+        kind: kind.clone(),
+        title: title.clone(),
+        concepts: concepts.clone(),
+        text: text.clone(),
+        created_at_epoch: epoch,
+    }
+}
+
+priv fn mulch_source(domain: str, text: str) -> fleet_memq.MulchSource {
+    fleet_memq.MulchSource { domain: domain.clone(), text: text.clone() }
+}
+
+priv fn wiki_doc(dir: str, name: str, body: str) -> fleet_memq.WikiDoc {
+    fleet_memq.WikiDoc { dir: dir.clone(), name: name.clone(), body: body.clone() }
+}
+
+priv fn link_obs(id: i64, title: Option<str>, concepts: Option<str>, text: str) -> fleet_memq.LinkObs {
+    fleet_memq.LinkObs { id, title: title.clone(), concepts: concepts.clone(), text: text.clone() }
+}
+
+test "prefix_chars counts unicode scalars like python slicing" {
+    assert fleet_memq.prefix_chars("héllo", 0) == ""
+    assert fleet_memq.prefix_chars("héllo", 3) == "hél"
+    assert fleet_memq.prefix_chars("héllo", 99) == "héllo"
+    assert fleet_memq.prefix_chars("😀a", 1) == "😀"
+    assert fleet_memq.prefix_chars("", 5) == ""
+}
+
+test "py_str_json mirrors python str for json values" {
+    let s = try { std.json.Value.parse("{\"a\":[1,\"x\",true,null],\"b\":2}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert fleet_memq.py_str_json(s) == "{'a': [1, 'x', True, None], 'b': 2}"
+    assert fleet_memq.py_str_json(std.json.Value.from_i64(-7)) == "-7"
+    assert fleet_memq.py_str_json(.Str { value: "hi" }) == "hi"
+    assert fleet_memq.py_str_json(.Null) == "None"
+}
+
+test "claude_hits_from_rows strips text and defaults null fields" {
+    let rows = Vec.new<fleet_memq.RawObservation>()
+    rows.push(obs(7, .None, .Some("observation"), .None, .None, "  hello there  ", .None))
+    rows.push(obs(8, .Some("fleet"), .Some("decision"), .Some("title"), .Some("[\"a\"]"), " body ", .None))
+    let hits = fleet_memq.claude_hits_from_rows(rows)
+    assert hits.len() == 2
+    assert hits[0].id == 7
+    assert hits[0].project is .None
+    assert hits[0].kind == .Some("observation")
+    assert hits[0].title == ""
+    assert hits[0].concepts == ""
+    assert hits[0].text == "hello there"
+    assert hits[1].project == .Some("fleet")
+    assert hits[1].title == "title"
+    assert hits[1].concepts == "[\"a\"]"
+    assert hits[1].text == "body"
+}
+
+test "mulch_search matches case-insensitively and skips malformed lines" {
+    let body = """
+{"name":"Graph Caching","description":"Use graph cache for queries","tags":["memory","graph"],"type":"pattern","recorded_at":"2026-01-02T03:04:05Z"}
+not json
+["not","object"]
+{"name":"Other","description":"Nothing here","tags":[],"type":"convention","recorded_at":"2026-02-03"}
+{"name":"Warren Worker","description":"agent fleet runner","type":"task-log","recorded_at":"2026-03-04"}
+"""
+    let sources = Vec.new<fleet_memq.MulchSource>()
+    sources.push(mulch_source("patterns", body))
+    let hits = fleet_memq.mulch_search("GRAPH", sources, fleet_memq.TOP)
+    assert hits.len() == 1
+    assert hits[0].domain == "patterns"
+    assert hits[0].name == .Some("Graph Caching")
+    assert hits[0].kind == .Some("pattern")
+    assert hits[0].recorded_at == .Some("2026-01-02T03:04:05Z")
+    assert hits[0].text == "Use graph cache for queries"
+}
+
+test "mulch_search reads skipped domains when a record is missing" {
+    let sources = Vec.new<fleet_memq.MulchSource>()
+    sources.push(mulch_source("patterns", "{\"description\":\"cache me\",\"type\":\"pattern\"}\n"))
+    let hits = fleet_memq.mulch_search("cache", sources, fleet_memq.TOP)
+    assert hits.len() == 1
+    assert hits[0].domain == "patterns"
+    assert hits[0].name == .Some("")
+    assert hits[0].recorded_at == .Some("")
+    assert hits[0].kind == .Some("pattern")
+    assert hits[0].text == "cache me"
+}
+
+test "mulch_search truncates description to 200 characters and respects limit" {
+    let long_desc: str = ""
+    for _i in 0..30 { long_desc.push("é") }
+    let sources = Vec.new<fleet_memq.MulchSource>()
+    sources.push(mulch_source("patterns", "{\"name\":\"Hit\",\"description\":\"$long_desc\",\"type\":\"pattern\"}\n{\"name\":\"Hit2\",\"description\":\"x\",\"type\":\"pattern\"}\n"))
+    let hits = fleet_memq.mulch_search("hit", sources, 1)
+    assert hits.len() == 1
+    assert hits[0].name == .Some("Hit")
+    assert hits[0].text.len() == 60
+    let all = fleet_memq.mulch_search("hit", sources, 10)
+    assert all.len() == 2
+}
+
+test "mulch_search handles null and non-string fields" {
+    let sources = Vec.new<fleet_memq.MulchSource>()
+    sources.push(mulch_source("patterns", "{\"name\":null,\"description\":null,\"type\":3,\"recorded_at\":null,\"tags\":[\"Beta\"]}\n"))
+    let hits = fleet_memq.mulch_search("beta", sources, fleet_memq.TOP)
+    assert hits.len() == 1
+    assert hits[0].name is .None
+    assert hits[0].kind == .Some("3")
+    assert hits[0].recorded_at is .None
+    assert hits[0].text == ""
+}
+
+test "mulch_search empty query returns records up to limit" {
+    let sources = Vec.new<fleet_memq.MulchSource>()
+    sources.push(mulch_source("a", "{\"name\":\"one\"}\n{\"name\":\"two\"}\n{\"name\":\"three\"}\n"))
+    assert fleet_memq.mulch_search("", sources, 2).len() == 2
+}
+
+test "wiki_search matches body, extracts description and limits" {
+    let docs = Vec.new<fleet_memq.WikiDoc>()
+    docs.push(wiki_doc("entities", "alpha.md", "---\ntitle: Alpha\ndescription: First entity page\n---\nBody about Warren\n"))
+    docs.push(wiki_doc("entities", "beta.md", "---\ntitle: Beta\n---\nNo description\n"))
+    docs.push(wiki_doc("concepts", "gamma.md", "---\ndescription:   GraphRAG concept  \n---\nwarren stuff\n"))
+    let hits = fleet_memq.wiki_search("WARREN", docs, fleet_memq.TOP)
+    assert hits.len() == 2
+    assert hits[0].page == "entities/alpha.md"
+    assert hits[0].description == "First entity page"
+    assert hits[1].page == "concepts/gamma.md"
+    assert hits[1].description == "GraphRAG concept"
+    let limited = fleet_memq.wiki_search("warren", docs, 1)
+    assert limited.len() == 1
+    assert limited[0].page == "entities/alpha.md"
+}
+
+test "wiki_search empty query returns all docs and handles missing description" {
+    let docs = Vec.new<fleet_memq.WikiDoc>()
+    docs.push(wiki_doc("entities", "a.md", "plain body"))
+    docs.push(wiki_doc("concepts", "b.md", "---\ndescription: d\n---\n"))
+    let hits = fleet_memq.wiki_search("", docs, fleet_memq.TOP)
+    assert hits.len() == 2
+    assert hits[0].description == ""
+    assert hits[1].description == "d"
+}
+
+test "extract_description picks first description line and handles blank continuation" {
+    assert fleet_memq.extract_description("---\ndescription: one\n---\n") == "one"
+    assert fleet_memq.extract_description("---\ntitle: x\n---\nbody") == ""
+    assert fleet_memq.extract_description("description: first\ndescription: second") == "first"
+    assert fleet_memq.extract_description("description:\n   next line value\nrest") == "next line value"
+    assert fleet_memq.extract_description("description:   spaced  ") == "spaced"
+}
+
+test "fanout_tokens lowercases and keeps tokens longer than two chars" {
+    let toks = fleet_memq.fanout_tokens("Agent Fleet: GraphRAG_x-y a ab c")
+    assert toks.len() == 3
+    assert toks[0] == "agent"
+    assert toks[1] == "fleet"
+    assert toks[2] == "graphrag_x-y"
+    assert fleet_memq.fanout_tokens("a bb !!" ).len() == 0
+    let dash = fleet_memq.fanout_tokens("---__abc")
+    assert dash.len() == 1
+    assert dash[0] == "---__abc"
+}
+
+test "fanout_concepts parses concept lists, lowercases, dedupes and sorts" {
+    let rows = Vec.new<fleet_memq.RawObservation>()
+    rows.push(obs(1, .Some("p"), .Some("t"), .Some("x"), .Some("[\"Beta\",\"alpha\"]"), "", .None))
+    rows.push(obs(2, .Some("p"), .Some("t"), .Some("x"), .Some("[\"alpha\",3,true,null]"), "", .None))
+    rows.push(obs(3, .Some("p"), .Some("t"), .Some("x"), .Some("bad json"), "", .None))
+    rows.push(obs(4, .Some("p"), .Some("t"), .Some("x"), .None, "", .None))
+    rows.push(obs(5, .Some("p"), .Some("t"), .Some("x"), .Some("{\"Delta\":1}"), "", .None))
+    let cs = fleet_memq.fanout_concepts(rows)
+    assert cs.len() == 6
+    assert cs[0] == "3"
+    assert cs[1] == "alpha"
+    assert cs[2] == "beta"
+    assert cs[3] == "delta"
+    assert cs[4] == "none"
+    assert cs[5] == "true"
+}
+
+test "community_from_rows groups by project, type and first concept" {
+    let rows = Vec.new<fleet_memq.RawObservation>()
+    rows.push(obs(1, .Some("fleet"), .Some("decision"), .Some("A1"), .Some("[\"memory\",\"x\"]"), "t", .Some(5)))
+    rows.push(obs(2, .Some("fleet"), .Some("decision"), .Some("A2"), .Some("[\"memory\"]"), "t", .Some(4)))
+    rows.push(obs(3, .Some("fleet"), .Some("decision"), .None, .Some("[\"graph\"]"), "fallback text", .Some(3)))
+    rows.push(obs(4, .None, .Some("observation"), .Some("B1"), .Some("bad"), "t", .Some(2)))
+    let comms = fleet_memq.community_from_rows(rows, fleet_memq.TOP)
+    assert comms.len() == 3
+    assert comms[0].name == "fleet:decision:memory"
+    assert comms[0].size == 2
+    assert comms[0].summary == "A1; A2"
+    assert comms[0].observation_ids.len() == 2
+    assert comms[0].observation_ids[0] == 1
+    assert comms[1].name == "fleet:decision:graph"
+    assert comms[1].summary == "fallback text"
+    assert comms[2].name == "<unknown>:observation"
+}
+
+test "community_from_rows limits groups and caps summary/ids lengths" {
+    let rows = Vec.new<fleet_memq.RawObservation>()
+    for i in 0..25 {
+        let concepts: str = if i == 0 { "[\"one\"]" } else { "[\"one\"]" }
+        rows.push(obs(i.to_i64(), .Some("p"), .Some("t"), .Some("T$i"), .Some(concepts), "x", .None))
+    }
+    rows.push(obs(100, .Some("p"), .Some("t"), .Some("Other"), .Some("[\"two\"]"), "x", .None))
+    let comms = fleet_memq.community_from_rows(rows, 1)
+    assert comms.len() == 1
+    assert comms[0].size == 25
+    assert comms[0].observation_ids.len() == 20
+    assert comms[0].summary == "T0; T1; T2"
+}
+
+test "community_from_rows keeps insertion order on tied sizes and handles empty values" {
+    let rows = Vec.new<fleet_memq.RawObservation>()
+    rows.push(obs(1, .Some(""), .Some(""), .Some("First"), .Some("[]"), "x", .None))
+    rows.push(obs(2, .Some(""), .Some(""), .Some("Second"), .Some("[]"), "x", .None))
+    let comms = fleet_memq.community_from_rows(rows, fleet_memq.TOP)
+    assert comms.len() == 1
+    assert comms[0].name == "<unknown>:unknown"
+    assert comms[0].size == 2
+    assert comms[0].summary == "First; Second"
+}
+
+test "community_from_rows falls back to 120 chars of text for missing titles" {
+    let rows = Vec.new<fleet_memq.RawObservation>()
+    rows.push(obs(1, .Some("p"), .Some("t"), .None, .None, "  short text  ", .None))
+    rows.push(obs(2, .Some("p"), .Some("t"), .Some(""), .None, "empty title text", .None))
+    let comms = fleet_memq.community_from_rows(rows, 1)
+    assert comms[0].summary == "  short text  ; empty title text"
+}
+
+test "build_fanout truncates matches but keeps neighbors" {
+    let matches = Vec.new<fleet_memq.RawObservation>()
+    for i in 0..4 { matches.push(obs(i.to_i64(), .None, .None, .Some("m"), .None, "t", .None)) }
+    let neighbors = Vec.new<fleet_memq.RawObservation>()
+    neighbors.push(obs(9, .Some("p"), .Some("t"), .Some("n"), .None, "t", .Some(1)))
+    let fan = fleet_memq.build_fanout("warren", matches, neighbors, 2)
+    assert fan.entity == "warren"
+    assert fan.matches.len() == 2
+    assert fan.matches[0].id == 0
+    assert fan.matches[1].id == 1
+    assert fan.neighbors.len() == 1
+    assert fan.neighbors[0].id == 9
+}
+
+test "contains_slug_word honors alphanumeric and hyphen boundaries" {
+    assert fleet_memq.contains_slug_word("see warren here", "warren")
+    assert fleet_memq.contains_slug_word("warren", "warren")
+    assert fleet_memq.contains_slug_word("warren.", "warren")
+    assert fleet_memq.contains_slug_word("warren_thing", "warren")
+    assert !fleet_memq.contains_slug_word("warrenx", "warren")
+    assert !fleet_memq.contains_slug_word("xwarren", "warren")
+    assert !fleet_memq.contains_slug_word("warren-x", "warren")
+    assert !fleet_memq.contains_slug_word("x-warren", "warren")
+    assert !fleet_memq.contains_slug_word("w", "")
+    assert !fleet_memq.contains_slug_word("warren", "warren-extra")
+    assert fleet_memq.contains_slug_word("a agent-fleet tool", "agent-fleet")
+    assert !fleet_memq.contains_slug_word("a agent-fleets tool", "agent-fleet")
+    assert fleet_memq.contains_slug_word("warren warrenx", "warren")
+}
+
+test "link_matches links one sorted slug per observation and limits output" {
+    let obs_list = Vec.new<fleet_memq.LinkObs>()
+    obs_list.push(link_obs(1, .Some("About Warren"), .Some("[\"alpha\"]"), "body"))
+    obs_list.push(link_obs(2, .Some("About beta"), .None, "mentions gamma too"))
+    obs_list.push(link_obs(3, .Some("nothing"), .None, "plain"))
+    let slugs = Vec.new<str>()
+    slugs.push("alpha")
+    slugs.push("beta")
+    slugs.push("gamma")
+    let links = fleet_memq.link_matches(obs_list, slugs, fleet_memq.LINK_LIMIT)
+    assert links.len() == 2
+    assert links[0].from == "claude-mem#1"
+    assert links[0].entity == "alpha"
+    assert links[0].page == "alpha.md"
+    assert links[0].match_text == "alpha"
+    assert links[1].from == "claude-mem#2"
+    assert links[1].entity == "beta"
+    let limited = fleet_memq.link_matches(obs_list, slugs, 1)
+    assert limited.len() == 1
+}
+
+test "link_matches case-folds blob, treats missing fields as None, and keeps uppercase slugs unmatched" {
+    let obs_list = Vec.new<fleet_memq.LinkObs>()
+    obs_list.push(link_obs(5, .None, .Some("None"), "ALPHA here"))
+    let lower = Vec.new<str>()
+    lower.push("alpha")
+    let l1 = fleet_memq.link_matches(obs_list, lower, 30)
+    assert l1.len() == 1
+    let upper = Vec.new<str>()
+    upper.push("ALPHA")
+    assert fleet_memq.link_matches(obs_list, upper, 30).len() == 0
+}
+
+test "search helpers handle empty inputs" {
+    assert fleet_memq.mulch_search("x", Vec.new<fleet_memq.MulchSource>(), 5).len() == 0
+    assert fleet_memq.wiki_search("x", Vec.new<fleet_memq.WikiDoc>(), 5).len() == 0
+    assert fleet_memq.link_matches(Vec.new<fleet_memq.LinkObs>(), Vec.new<str>(), 30).len() == 0
+    assert fleet_memq.community_from_rows(Vec.new<fleet_memq.RawObservation>(), 5).len() == 0
+    assert fleet_memq.fanout_concepts(Vec.new<fleet_memq.RawObservation>()).len() == 0
+}

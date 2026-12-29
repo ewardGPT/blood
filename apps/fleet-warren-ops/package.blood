@@ -1,0 +1,11 @@
+/// `fleet_warren_ops`: fleet Warren auto-merge, factory report and maintenance.
+Package {
+    name: "fleet_warren_ops"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_warren_ops.main"
+    caps: [.Env, .Fs, .Process, .Stdio, .Tty, .Net, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

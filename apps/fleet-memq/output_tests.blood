@@ -1,0 +1,266 @@
+namespace fleet_memq_tests
+
+priv fn empty_results(mode: fleet_memq.Mode, query: str) -> fleet_memq.Results {
+    fleet_memq.Results {
+        mode,
+        query: query.clone(),
+        claude: Vec.new<fleet_memq.ClaudeHit>(),
+        mulch: Vec.new<fleet_memq.MulchHit>(),
+        wiki: Vec.new<fleet_memq.WikiHit>(),
+        communities: Vec.new<fleet_memq.Community>(),
+        entity: "",
+        fanout: Option<fleet_memq.Fanout>.None,
+        links: Vec.new<fleet_memq.Link>(),
+        with_links: false,
+    }
+}
+
+priv fn claude_hit(id: i64, project: Option<str>, kind: Option<str>, title: str, text: str) -> fleet_memq.ClaudeHit {
+    fleet_memq.ClaudeHit {
+        id,
+        project: project.clone(),
+        kind: kind.clone(),
+        title: title.clone(),
+        concepts: "",
+        text: text.clone(),
+    }
+}
+
+priv fn mulch_hit(domain: str, name: Option<str>, kind: Option<str>, recorded: Option<str>, text: str) -> fleet_memq.MulchHit {
+    fleet_memq.MulchHit {
+        domain: domain.clone(),
+        name: name.clone(),
+        kind: kind.clone(),
+        recorded_at: recorded.clone(),
+        text: text.clone(),
+    }
+}
+
+priv fn wiki_hit(page: str, description: str) -> fleet_memq.WikiHit {
+    fleet_memq.WikiHit { page: page.clone(), description: description.clone() }
+}
+
+priv fn link(from: str, entity: str) -> fleet_memq.Link {
+    let page: str = entity.clone()
+    page.push(".md")
+    fleet_memq.Link { from: from.clone(), entity: entity.clone(), page, match_text: entity.clone() }
+}
+
+priv fn parse_json(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn jfield(v: std.json.Value, key: str) -> std.json.Value {
+    try { v.get(key)? } catch { NotFound { .. } => .Null }
+}
+
+priv fn jat(v: std.json.Value, i: u64) -> std.json.Value {
+    try { v.at(i)? } catch { NotFound { .. } => .Null }
+}
+
+test "render_results renders flat results with top-five cap and fallbacks" {
+    let res = empty_results(.Flat, "warren")
+    for i in 1..6 {
+        let title: str = if i == 2 { "" } else { "t$i" }
+        let project: Option<str> = if i == 2 { .None } else { .Some("fleet") }
+        let kind: Option<str> = if i == 2 { .Some("obs") } else { .Some("decision") }
+        res.claude.push(claude_hit(i.to_i64(), project, kind, title, "body$i"))
+    }
+    res.claude.push(claude_hit(6, .Some("fleet"), .Some("decision"), "t6", "body6"))
+    res.mulch.push(mulch_hit("patterns", .Some("My Pattern"), .Some("pattern"), .Some("2026-01-02T03:04:05"), "desc"))
+    res.mulch.push(mulch_hit("conv", .None, .None, .None, "desc"))
+    res.wiki.push(wiki_hit("entities/alpha.md", "A wiki page"))
+    let expected: str = "memq: warren\n[claude-mem] 6\n  #1 fleet/decision — t1\n  #2 None/obs — body2\n  #3 fleet/decision — t3\n  #4 fleet/decision — t4\n  #5 fleet/decision — t5\n[mulch] 2\n  patterns/My Pattern (pattern) 2026-01-02\n  conv/None (None) \n[wiki] 1\n  entities/alpha.md — A wiki page"
+    assert fleet_memq.render_results(res) == expected
+}
+
+test "render_results prints all closures empty and handles empty query" {
+    let res = empty_results(.Global, "")
+    let expected: str = "memq: (all)\n[claude-mem] 0\n[mulch] 0\n[wiki] 0"
+    assert fleet_memq.render_results(res) == expected
+}
+
+test "render_results shows links header even with no links" {
+    let res = empty_results(.Flat, "q")
+    res.with_links = true
+    assert fleet_memq.render_results(res) == "memq: q\n[claude-mem] 0\n[mulch] 0\n[wiki] 0\n[links] entity cross-links (claude-mem → wiki)"
+}
+
+test "render_results appends links and truncates text/description fields" {
+    let res = empty_results(.Local, "")
+    res.claude.push(claude_hit(9, .Some("p"), .Some("t"), "", "012345678901234567890123456789012345678901234567890123456789EXTRA"))
+    let desc: str = ""
+    for _i in 0..85 { desc.push("d") }
+    res.wiki.push(wiki_hit("entities/a.md", desc))
+    res.links.push(link("claude-mem#9", "alpha"))
+    res.links.push(link("claude-mem#10", "beta"))
+    res.with_links = true
+    let out = fleet_memq.render_results(res)
+    assert out.starts_with("memq: (all)\n[claude-mem] 1\n  #9 p/t — 012345678901234567890123456789012345678901234567890123456789")
+    assert out.contains("\n[wiki] 1\n  entities/a.md — ")
+    assert !out.contains("EXTRA")
+    assert out.ends_with("\n[links] entity cross-links (claude-mem → wiki)\n  claude-mem#9 → alpha\n  claude-mem#10 → beta")
+}
+
+test "results_json matches python json.dumps indent=1 shape for flat with links" {
+    let res = empty_results(.Flat, "warren")
+    res.claude.push(fleet_memq.ClaudeHit {
+        id: 7,
+        project: .None,
+        kind: .Some("observation"),
+        title: "Hello",
+        concepts: "[\"a\"]",
+        text: "body",
+    })
+    res.mulch.push(mulch_hit("patterns", .Some("N"), .Some("pattern"), .Some("2026-01-02"), "desc"))
+    res.wiki.push(wiki_hit("entities/a.md", "Page"))
+    res.links.push(link("claude-mem#7", "alpha"))
+    res.with_links = true
+    let expected: str = """
+{
+ "claude-mem": [
+  {
+   "source": "claude-mem",
+   "id": 7,
+   "project": null,
+   "type": "observation",
+   "title": "Hello",
+   "concepts": "[\\\"a\\\"]",
+   "text": "body"
+  }
+ ],
+ "mulch": [
+  {
+   "source": "mulch",
+   "domain": "patterns",
+   "name": "N",
+   "type": "pattern",
+   "recorded_at": "2026-01-02",
+   "text": "desc"
+  }
+ ],
+ "wiki": [
+  {
+   "source": "wiki",
+   "page": "entities/a.md",
+   "description": "Page"
+  }
+ ],
+ "links": [
+  {
+   "from": "claude-mem#7",
+   "entity": "alpha",
+   "page": "alpha.md",
+   "match": "alpha"
+  }
+ ]
+}
+"""
+    assert fleet_memq.results_json(res) == expected
+}
+
+test "results_json global mode emits mode, query and communities in order" {
+    let res = empty_results(.Global, "warren")
+    let ids = Vec.new<i64>()
+    ids.push(1)
+    ids.push(2)
+    res.communities.push(fleet_memq.Community {
+        name: "fleet:decision:memory",
+        size: 2,
+        summary: "A; B",
+        observation_ids: ids,
+    })
+    res.with_links = true
+    let text = fleet_memq.results_json(res)
+    let expected: str = """
+{
+ "mode": "global",
+ "query": "warren",
+ "communities": [
+  {
+   "community": "fleet:decision:memory",
+   "size": 2,
+   "summary": "A; B",
+   "observation_ids": [
+    1,
+    2
+   ]
+  }
+ ],
+ "links": []
+}
+"""
+    assert text == expected
+}
+
+test "results_json local mode emits entity and fanout raw observations" {
+    let res = empty_results(.Local, "")
+    res.entity = "warren"
+    let matches = Vec.new<fleet_memq.RawObservation>()
+    matches.push(fleet_memq.RawObservation {
+        id: 1,
+        project: .None,
+        kind: .Some("observation"),
+        title: .None,
+        concepts: .None,
+        text: "t",
+        created_at_epoch: .Some(123),
+    })
+    res.fanout = .Some(fleet_memq.Fanout {
+        entity: "warren",
+        matches,
+        neighbors: Vec.new<fleet_memq.RawObservation>(),
+    })
+    let expected: str = """
+{
+ "mode": "local",
+ "entity": "warren",
+ "fanout": {
+  "entity": "warren",
+  "matches": [
+   {
+    "id": 1,
+    "project": null,
+    "type": "observation",
+    "title": null,
+    "concepts": null,
+    "text": "t",
+    "created_at_epoch": 123
+   }
+  ],
+  "neighbors": []
+ }
+}
+"""
+    assert fleet_memq.results_json(res) == expected
+}
+
+test "results_json encodes non-ascii like python ensure_ascii" {
+    let res = empty_results(.Flat, "warren")
+    res.wiki.push(wiki_hit("entities/a.md", "café"))
+    let out = fleet_memq.results_json(res)
+    assert out.contains("\"description\": \"caf\\u00e9\"")
+}
+
+test "results_json parses back with expected field values" {
+    let res = empty_results(.Flat, "q")
+    res.claude.push(claude_hit(5, .Some("fleet"), .Some("obs"), "T", "  x  "))
+    res.mulch.push(mulch_hit("d", .None, .None, .None, "t"))
+    res.wiki.push(wiki_hit("entities/a.md", "D"))
+    let parsed = parse_json(fleet_memq.results_json(res))
+    assert parsed is .Object { .. }
+    assert jfield(parsed, "claude-mem").len() == 1
+    assert jfield(parsed, "mulch").len() == 1
+    assert jfield(parsed, "wiki").len() == 1
+    let c0 = jat(jfield(parsed, "claude-mem"), 0)
+    assert jfield(c0, "id").as_i64() == .Some(5)
+    assert jfield(c0, "project").as_str() == .Some("fleet")
+    assert jfield(c0, "source").as_str() == .Some("claude-mem")
+    let m0 = jat(jfield(parsed, "mulch"), 0)
+    assert jfield(m0, "name").is_null()
+    assert jfield(m0, "type").is_null()
+    assert jfield(m0, "recorded_at").is_null()
+    let w0 = jat(jfield(parsed, "wiki"), 0)
+    assert jfield(w0, "source").as_str() == .Some("wiki")
+    assert jfield(w0, "page").as_str() == .Some("entities/a.md")
+}

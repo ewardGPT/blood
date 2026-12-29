@@ -1,0 +1,8 @@
+/// `fleet-shell-utils`: Blood ports of fleet shell utilities.
+Package {
+    name: "fleet_shell_utils"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_shell_utils.main"
+    caps: [.Fs, .Env, .Process, .Clock, .Stdio]
+}

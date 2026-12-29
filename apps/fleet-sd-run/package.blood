@@ -1,0 +1,11 @@
+/// `fleet_sd_run`: drive one seeds issue through Warren, with admission checks and closure.
+Package {
+    name: "fleet_sd_run"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_sd_run.main"
+    caps: [.Env, .Fs, .Process, .Stdio, .Tty, .Net, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

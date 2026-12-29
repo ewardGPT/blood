@@ -1,0 +1,189 @@
+namespace fleet_templates_tests
+
+priv fn valid_skill_text() -> str {
+    "---\nname: alpha\ndescription: Expand an issue/request into a structured task.\nversion: 0.1.0\nmaturity: experimental\n---\nbody line\n"
+}
+
+test "validate_skill_check accepts a valid skill" {
+    let check = fleet_templates.SkillCheck {
+        sid: "alpha",
+        text: valid_skill_text(),
+        kind: .Some("seed"),
+        has_template_md: true,
+    }
+    let findings = fleet_templates.validate_skill_check(check)
+    assert findings.fails.len() == 0
+    assert findings.warns.len() == 0
+}
+
+test "validate_skill_check treats name mismatch as warning or failure by strict" {
+    let text = "---\nname: beta\ndescription: Expand an issue/request into a structured task.\nversion: 0.1.0\nmaturity: experimental\n---\nbody\n"
+    let loose = fleet_templates.validate_skill_check(fleet_templates.SkillCheck { sid: "alpha", text: text.clone() })
+    assert loose.fails.len() == 0
+    assert loose.warns.len() == 1
+    assert loose.warns[0] == "alpha/: frontmatter name 'beta' != directory name 'alpha'"
+    let strict = fleet_templates.validate_skill_check(fleet_templates.SkillCheck { sid: "alpha", text, strict: true })
+    assert strict.fails.len() == 1
+    assert strict.fails[0] == "alpha/: frontmatter name 'beta' != directory name 'alpha'"
+    assert strict.warns.len() == 0
+}
+
+test "validate_skill_check reports missing name as None" {
+    let text = "---\ndescription: Expand an issue/request into a structured task.\nversion: 0.1.0\nmaturity: experimental\n---\nbody\n"
+    let findings = fleet_templates.validate_skill_check(fleet_templates.SkillCheck { sid: "alpha", text })
+    assert findings.warns.len() == 1
+    assert findings.warns[0] == "alpha/: frontmatter name 'None' != directory name 'alpha'"
+}
+
+test "validate_skill_check checks description char count including unicode" {
+    let description = std.text.repeat("é", 5)
+    let text = "---\nname: alpha\ndescription: ${description}\nversion: 0.1.0\nmaturity: experimental\n---\nbody\n"
+    let findings = fleet_templates.validate_skill_check(fleet_templates.SkillCheck { sid: "alpha", text })
+    assert findings.fails.len() == 0
+    assert findings.warns.len() == 1
+    assert findings.warns[0] == "alpha/: description must be 10..1024 chars (got 5) — description drives retrieval"
+}
+
+test "validate_skill_check rejects overlong description when strict" {
+    let description = std.text.repeat("a", 1025)
+    let text = "---\nname: alpha\ndescription: ${description}\nversion: 0.1.0\nmaturity: experimental\n---\nbody\n"
+    let findings = fleet_templates.validate_skill_check(fleet_templates.SkillCheck { sid: "alpha", text, strict: true })
+    assert findings.fails.len() == 1
+    assert findings.fails[0] == "alpha/: description must be 10..1024 chars (got 1025) — description drives retrieval"
+}
+
+test "validate_skill_check warns on missing version and maturity even when strict" {
+    let text = "---\nname: alpha\ndescription: Expand an issue/request into a structured task.\n---\nbody\n"
+    let findings = fleet_templates.validate_skill_check(fleet_templates.SkillCheck { sid: "alpha", text, strict: true })
+    assert findings.fails.len() == 0
+    assert findings.warns.len() == 2
+    assert findings.warns[0] == "alpha/: missing frontmatter 'version' (semver, e.g. 0.1.0)"
+    assert findings.warns[1] == "alpha/: missing frontmatter 'maturity' (experimental|curated|system)"
+}
+
+test "validate_skill_check enforces the token budget heuristic" {
+    let body = std.text.repeat("a", 20004)
+    let text = "---\nname: alpha\ndescription: Expand an issue/request into a structured task.\nversion: 0.1.0\nmaturity: experimental\n---\n${body}"
+    let findings = fleet_templates.validate_skill_check(fleet_templates.SkillCheck { sid: "alpha", text: text.clone() })
+    assert findings.fails.len() == 0
+    assert findings.warns.len() == 1
+    assert findings.warns[0] == "alpha/: SKILL.md body ~5001 tokens > 5000 budget — move detail to references/"
+    let strict = fleet_templates.validate_skill_check(fleet_templates.SkillCheck { sid: "alpha", text, strict: true })
+    assert strict.fails.len() == 1
+}
+
+test "validate_skill_check enforces the line budget" {
+    let body = std.text.repeat("a\n", 201)
+    let text = "---\nname: alpha\ndescription: Expand an issue/request into a structured task.\nversion: 0.1.0\nmaturity: experimental\n---\n${body}"
+    let findings = fleet_templates.validate_skill_check(fleet_templates.SkillCheck { sid: "alpha", text })
+    assert findings.warns.len() == 1
+    assert findings.warns[0] == "alpha/: SKILL.md 201 lines > 200 — move detail to references/"
+    let ok_body = std.text.repeat("a\n", 200)
+    let ok_text = "---\nname: alpha\ndescription: Expand an issue/request into a structured task.\nversion: 0.1.0\nmaturity: experimental\n---\n${ok_body}"
+    let ok = fleet_templates.validate_skill_check(fleet_templates.SkillCheck { sid: "alpha", text: ok_text })
+    assert ok.warns.len() == 0
+}
+
+test "validate_skill_check requires template md for seed and plan kinds" {
+    let seed = fleet_templates.validate_skill_check(fleet_templates.SkillCheck {
+        sid: "alpha",
+        text: valid_skill_text(),
+        kind: .Some("seed"),
+    })
+    assert seed.fails.len() == 1
+    assert seed.fails[0] == "alpha/: kind 'seed' requires template.md"
+    let plan = fleet_templates.validate_skill_check(fleet_templates.SkillCheck {
+        sid: "alpha",
+        text: valid_skill_text(),
+        kind: .Some("plan"),
+    })
+    assert plan.fails.len() == 1
+    assert plan.fails[0] == "alpha/: kind 'plan' requires template.md"
+    let workflow = fleet_templates.validate_skill_check(fleet_templates.SkillCheck {
+        sid: "alpha",
+        text: valid_skill_text(),
+        kind: .Some("workflow"),
+    })
+    assert workflow.fails.len() == 0
+}
+
+test "validate_skill_check warns on non-executable validate.sh" {
+    let findings = fleet_templates.validate_skill_check(fleet_templates.SkillCheck {
+        sid: "alpha",
+        text: valid_skill_text(),
+        has_validate_sh: true,
+        validate_sh_executable: false,
+    })
+    assert findings.warns.len() == 1
+    assert findings.warns[0] == "alpha/: validate.sh not executable (chmod +x)"
+    let ok = fleet_templates.validate_skill_check(fleet_templates.SkillCheck {
+        sid: "alpha",
+        text: valid_skill_text(),
+        has_validate_sh: true,
+        validate_sh_executable: true,
+    })
+    assert ok.warns.len() == 0
+}
+
+test "validate_skill_check handles missing SKILL.md by strictness" {
+    let loose = fleet_templates.validate_skill_check(fleet_templates.SkillCheck {
+        sid: "alpha",
+        text: "",
+        has_skill_md: false,
+    })
+    assert loose.fails.len() == 0
+    assert loose.warns.len() == 0
+    let strict = fleet_templates.validate_skill_check(fleet_templates.SkillCheck {
+        sid: "alpha",
+        text: "",
+        has_skill_md: false,
+        strict: true,
+    })
+    assert strict.fails.len() == 1
+    assert strict.fails[0] == "alpha/: registry-listed template missing SKILL.md"
+}
+
+priv fn valid_registry_text() -> str {
+    "{\"templates\":[{\"id\":\"alpha\",\"path\":\"templates/skills/alpha\",\"description\":\"A valid description\",\"version\":\"0.1.0\",\"kind\":\"seed\",\"aliases\":[\"a1\",\"a2\"]}]}"
+}
+
+test "validate_registry_opt accepts a valid registry on disk" {
+    let dirs = Vec.new<str>()
+    dirs.push("./templates/skills/alpha")
+    let findings = fleet_templates.validate_registry_opt(
+        .Some(valid_registry_text()),
+        ".",
+        dirs,
+    )
+    assert findings.fails.len() == 0
+    assert findings.warns.len() == 0
+}
+
+test "validate_registry_opt warns when registry is missing" {
+    let findings = fleet_templates.validate_registry_opt(.None, ".", Vec.new<str>())
+    assert findings.fails.len() == 0
+    assert findings.warns.len() == 1
+    assert findings.warns[0] == "templates/registry.json missing"
+}
+
+test "validate_registry_opt reports duplicate ids versions descriptions paths and aliases" {
+    let text = "{\"templates\":[{\"id\":\"alpha\",\"path\":\"templates/skills/missing\",\"description\":\"\",\"version\":\"\",\"aliases\":[\"dup\",\"dup\"]},{\"id\":\"alpha\",\"path\":\"templates/skills/alpha\",\"description\":\"ok\",\"version\":\"0.1.0\",\"aliases\":[\"dup\"]}]}"
+    let dirs = Vec.new<str>()
+    dirs.push("./templates/skills/alpha")
+    let findings = fleet_templates.validate_registry_opt(.Some(text), ".", dirs)
+    assert findings.fails.len() == 6
+    assert findings.fails[0] == "registry: 'alpha' missing version"
+    assert findings.fails[1] == "registry: 'alpha' missing description"
+    assert findings.fails[2] == "registry: 'alpha' path not on disk: templates/skills/missing"
+    assert findings.fails[3] == "registry: duplicate alias 'dup'"
+    assert findings.fails[4] == "registry: duplicate template id 'alpha'"
+    assert findings.fails[5] == "registry: duplicate alias 'dup'"
+}
+
+test "render_validation prints warnings then failures then counts" {
+    let findings = fleet_templates.findings_new()
+    fleet_templates.findings_add_warn(mut findings, "w1")
+    fleet_templates.findings_add_warn(mut findings, "w2")
+    fleet_templates.findings_add_fail(mut findings, "f1")
+    assert fleet_templates.render_validation(findings) == "WARN: w1\nWARN: w2\nFAIL: f1\n1 failures, 2 warnings\n"
+}

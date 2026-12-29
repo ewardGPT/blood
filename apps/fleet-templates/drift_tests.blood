@@ -1,0 +1,71 @@
+namespace fleet_templates_tests
+
+test "drift_findings flags version skew only when both versions exist and differ" {
+    let inputs = Vec.new<fleet_templates.DriftInput>()
+    inputs.push(fleet_templates.DriftInput {
+        id: "skew",
+        registry_version: .Some("0.2.0"),
+        frontmatter_version: .Some("0.1.0"),
+    })
+    inputs.push(fleet_templates.DriftInput {
+        id: "same",
+        registry_version: .Some("0.1.0"),
+        frontmatter_version: .Some("0.1.0"),
+    })
+    inputs.push(fleet_templates.DriftInput {
+        id: "missing-fm",
+        registry_version: .Some("0.1.0"),
+        frontmatter_version: .None,
+    })
+    inputs.push(fleet_templates.DriftInput {
+        id: "missing-reg",
+        registry_version: .None,
+        frontmatter_version: .Some("0.1.0"),
+    })
+    inputs.push(fleet_templates.DriftInput {
+        id: "empty",
+        registry_version: .Some(""),
+        frontmatter_version: .Some("0.1.0"),
+    })
+    let flagged = fleet_templates.drift_findings(inputs, 60)
+    assert flagged.len() == 1
+    assert flagged[0] == "skew: version skew registry=0.2.0 vs SKILL.md=0.1.0"
+}
+
+test "drift_findings flags ages strictly over the max with integer formatting" {
+    let inputs = Vec.new<fleet_templates.DriftInput>()
+    inputs.push(fleet_templates.DriftInput { id: "old", age_days: .Some(61.4) })
+    inputs.push(fleet_templates.DriftInput { id: "edge", age_days: .Some(60.0) })
+    inputs.push(fleet_templates.DriftInput { id: "fresh", age_days: .Some(12.9) })
+    inputs.push(fleet_templates.DriftInput { id: "none", age_days: .None })
+    inputs.push(fleet_templates.DriftInput { id: "round", age_days: .Some(60.5) })
+    let flagged = fleet_templates.drift_findings(inputs, 60)
+    assert flagged.len() == 2
+    assert flagged[0] == "old: 61 days old (max 60)"
+    assert flagged[1] == "round: 60 days old (max 60)"
+}
+
+test "drift_findings uses a custom max age and preserves per-input order" {
+    let inputs = Vec.new<fleet_templates.DriftInput>()
+    inputs.push(fleet_templates.DriftInput {
+        id: "both",
+        registry_version: .Some("1.0.0"),
+        frontmatter_version: .Some("2.0.0"),
+        age_days: .Some(10.6),
+    })
+    inputs.push(fleet_templates.DriftInput { id: "age-only", age_days: .Some(4.0) })
+    let flagged = fleet_templates.drift_findings(inputs, 5)
+    assert flagged.len() == 2
+    assert flagged[0] == "both: version skew registry=1.0.0 vs SKILL.md=2.0.0"
+    assert flagged[1] == "both: 11 days old (max 5)"
+    let none = fleet_templates.drift_findings(Vec.new<fleet_templates.DriftInput>(), 60)
+    assert none.len() == 0
+}
+
+test "render_drift_report prints clean and flagged reports" {
+    assert fleet_templates.render_drift_report(Vec.new<str>()) == "no template drift detected\n"
+    let flagged = Vec.new<str>()
+    flagged.push("a: version skew registry=1 vs SKILL.md=2")
+    flagged.push("b: 90 days old (max 60)")
+    assert fleet_templates.render_drift_report(flagged) == "DRIFT: a: version skew registry=1 vs SKILL.md=2\nDRIFT: b: 90 days old (max 60)\n2 template(s) flagged\n"
+}

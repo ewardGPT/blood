@@ -1,0 +1,66 @@
+namespace fleet_shell_utils_tests
+
+test "find_template_id matches all spellings and canonicalizes underscores" {
+    assert fleet_shell_utils.find_template_id("run seed-task now") == .Some("seed-task")
+    assert fleet_shell_utils.find_template_id("plan_task") == .Some("plan-task")
+    assert fleet_shell_utils.find_template_id("x review-gate y") == .Some("review-gate")
+    assert fleet_shell_utils.find_template_id("seed_task plan-task") == .Some("seed-task")
+    assert fleet_shell_utils.find_template_id("plan_task then seed-task") == .Some("plan-task")
+    assert fleet_shell_utils.find_template_id("review_gate") == .Some("review-gate")
+}
+
+test "find_template_id respects word boundaries" {
+    assert fleet_shell_utils.find_template_id("xseed-task") == .None
+    assert fleet_shell_utils.find_template_id("seed-tasks") == .None
+    assert fleet_shell_utils.find_template_id("aseed_task") == .None
+    assert fleet_shell_utils.find_template_id("no template here") == .None
+    assert fleet_shell_utils.find_template_id("seed_task_x") == .None
+}
+
+test "find_outcome is case-insensitive with whitespace and word boundaries" {
+    assert fleet_shell_utils.find_outcome("blah OUTCOME = Partial blah") == .Some("partial")
+    assert fleet_shell_utils.find_outcome("outcome=failure") == .Some("failure")
+    assert fleet_shell_utils.find_outcome("xOUTCOME=pass") == .None
+    assert fleet_shell_utils.find_outcome("OUTCOME=passed") == .None
+    assert fleet_shell_utils.find_outcome("OUTCOME = success") == .Some("success")
+    assert fleet_shell_utils.find_outcome("nothing") == .None
+    assert fleet_shell_utils.outcome_passed("pass")
+    assert fleet_shell_utils.outcome_passed("success")
+    assert fleet_shell_utils.outcome_passed("partial")
+    assert !fleet_shell_utils.outcome_passed("fail")
+    assert !fleet_shell_utils.outcome_passed("failure")
+}
+
+test "parse_jsonl skips blank lines and malformed json" {
+    let rows = fleet_shell_utils.parse_jsonl("{\"a\":1}\n\nnot json\n{\"b\":2}\n")
+    assert rows.len() == 2
+}
+
+test "extract_outcomes links rows by first template mention and keeps order" {
+    let text = """
+{"name":"seed-task run","description":"did OUTCOME=pass"}
+{"title":"plan_task work","content":"review OUTCOME = success"}
+{"description":"seed_task","content":"OUTCOME=failure"}
+{"description":"unrelated","content":"OUTCOME=pass"}
+{"description":"seed-task","content":"no outcome"}
+bad json
+"""
+    let rows = fleet_shell_utils.parse_jsonl(text)
+    let outcomes = fleet_shell_utils.extract_outcomes(rows)
+    match outcomes.lookup_str("seed-task") {
+        .Some(values) => {
+            assert values.len() == 2
+            assert values[0]
+            assert !values[1]
+        },
+        .None => assert false,
+    }
+    match outcomes.lookup_str("plan-task") {
+        .Some(values) => {
+            assert values.len() == 1
+            assert values[0]
+        },
+        .None => assert false,
+    }
+    assert outcomes.lookup_str("review-gate") == .None
+}

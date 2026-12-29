@@ -1,0 +1,120 @@
+namespace fleet_ops_shell
+
+pub struct RestartEnvRaw {
+    pub home: Option<str> = .None
+    pub warren_container_env: Option<str> = .None
+    pub warren_container_name: Option<str> = .None
+    pub warren_image: Option<str> = .None
+    pub warren_startup_timeout_seconds: Option<str> = .None
+    pub warren_db: Option<str> = .None
+    pub warren_sapling_src: Option<str> = .None
+    pub warren_burrow_src: Option<str> = .None
+    pub warren_restart_url: Option<str> = .None
+}
+
+pub struct RestartConfig {
+    pub env_file: str
+    pub name: str
+    pub image: str
+    pub startup_timeout_seconds: u64
+    pub db: str
+    pub sapling_src: str
+    pub burrow_src: str
+    pub base_url: str
+}
+
+pub fn resolve_restart_config(raw: RestartEnvRaw) -> RestartConfig {
+    let home = home_or(raw.home, "/tmp")
+    let timeout = match raw.warren_startup_timeout_seconds {
+        .Some(text) => parse_u64_option(text) ?? 600,
+        .None => 600,
+    }
+    RestartConfig {
+        env_file: env_text(raw.warren_container_env, join_path(home, ".warren/warren-container.env")),
+        name: env_text(raw.warren_container_name, "warren"),
+        image: env_text(raw.warren_image, "warren:local"),
+        startup_timeout_seconds: timeout,
+        db: env_text(raw.warren_db, DEFAULT_WARREN_DB),
+        sapling_src: env_text(
+            raw.warren_sapling_src,
+            join_path(home, ".bun/install/global/node_modules/@os-eco/sapling-cli/src"),
+        ),
+        burrow_src: env_text(raw.warren_burrow_src, join_path(home, "projects/burrow/src")),
+        base_url: env_text(raw.warren_restart_url, "http://127.0.0.1:8084"),
+    }
+}
+
+pub fn restart_run_args(cfg: RestartConfig) -> Vec<str> {
+    let out: Vec<str> = [
+        "-d",
+        "--name", cfg.name.clone(),
+        "--restart", "unless-stopped",
+        "-p", "8084:8084",
+        "--security-opt", "apparmor=unconfined",
+        "--security-opt", "seccomp=unconfined",
+        "--security-opt", "systempaths=unconfined",
+        "--cap-add", "SYS_ADMIN",
+        "--add-host", "host.docker.internal:host-gateway",
+        "--log-opt", "max-size=10m",
+        "--log-opt", "max-file=5",
+        "-v", "${cfg.sapling_src}:/usr/local/install/global/node_modules/@os-eco/sapling-cli/src",
+        "-v", "${cfg.burrow_src}:/usr/local/install/global/node_modules/@os-eco/burrow-cli/src",
+        "-v", "${cfg.burrow_src}:/app/node_modules/@os-eco/burrow-cli/src",
+        "-v", "warren_warren_data:/data",
+        "-v", "/dev/null:/canopy-source",
+        "--env-file", cfg.env_file.clone(),
+        cfg.image.clone(),
+    ]
+    out
+}
+
+pub fn restart_run_plan(cfg: RestartConfig) -> CmdPlan {
+    let args = Vec.new<str>()
+    args.push("run")
+    for arg in restart_run_args(cfg) {
+        args.push(arg.clone())
+    }
+    plan("docker", args)
+}
+
+pub fn restart_stop_plan(name: str) -> CmdPlan {
+    let args: Vec<str> = ["stop", name.clone()]
+    plan("docker", args)
+}
+
+pub fn restart_rm_plan(name: str) -> CmdPlan {
+    let args: Vec<str> = ["rm", name.clone()]
+    plan("docker", args)
+}
+
+pub fn restart_live_query_plan(db: str) -> CmdPlan {
+    sqlite_query_plan(db, "select count(*) from runs where state in ('queued','running');")
+}
+
+pub fn restart_interrupted_line(live: str) -> str {
+    "warren-restart: ${live} run(s) non-terminal will be interrupted\n"
+}
+
+pub fn restart_dry_run_text(cfg: RestartConfig) -> str {
+    let out: str = "docker stop ${cfg.name} && docker rm ${cfg.name}\ndocker run "
+    out.push(join_vec_space(restart_run_args(cfg)))
+    out.push("\n")
+    out
+}
+
+pub fn restart_health_plan(cfg: RestartConfig) -> CmdPlan {
+    curl_health_plan("${cfg.base_url}/healthz", 3, false)
+}
+
+pub fn restart_version_plan(cfg: RestartConfig) -> CmdPlan {
+    let args: Vec<str> = ["-s", "${cfg.base_url}/version"]
+    plan("curl", args)
+}
+
+pub fn restart_up_line(seconds: u64) -> str {
+    "warren-restart: up after ${seconds}s\n"
+}
+
+pub fn restart_timeout_line(cfg: RestartConfig) -> str {
+    "warren-restart: healthz did not answer within ${cfg.startup_timeout_seconds}s — check 'docker logs ${cfg.name}'\n"
+}

@@ -1,0 +1,117 @@
+namespace fleet_ops_shell
+
+test "audit args last output mode wins and ignores unknown" {
+    let a = parse_audit_args(["--json", "--csv"])
+    assert a.mode is .Csv
+    let b = parse_audit_args(["--csv", "--json", "--discover"])
+    assert b.mode is .Json
+    assert b.discover
+    let c = parse_audit_args(["--junk"])
+    assert c.mode is .Table
+    assert !c.discover
+    assert parse_audit_args([]).mode is .Table
+}
+
+test "audit resolves workspace from env override or home" {
+    let cfg = resolve_audit_config(.Some("/w"), .Some("/home/u"))
+    assert cfg.workspace == "/w"
+    let from_home = resolve_audit_config(.None, .Some("/home/u"))
+    assert from_home.workspace == "/home/u"
+    let fallback = resolve_audit_config(.None, .None)
+    assert fallback.workspace == "/tmp"
+    assert audit_path_for("/w", "repo") == "/w/repo"
+    assert audit_path_for("/w", ".") == "/w"
+}
+
+test "audit static and discover plans are stable" {
+    let repos = audit_static_repos()
+    assert repos.len() == 17
+    assert repos[0] == "eval-harness"
+    assert repos.contains("projects/palentir")
+    assert repos.contains(".hermes/hermes-agent")
+    let args = audit_find_args("/home/u")
+    assert args[0] == "/home/u"
+    assert args.contains(".git")
+    let joined = join_vec_space(args)
+    assert joined.contains("-not -path /home/u/.cache/*")
+    assert joined.contains("-not -path /home/u/ICM/*")
+    let plan = audit_discover_plan("/home/u")
+    assert plan.program == "find"
+    assert plan.args.len() == args.len()
+}
+
+test "audit parses find output sorted and relative" {
+    let out = "/w/repo/.git\n/w/alpha/.git\n\n"
+    let rels = parse_find_output(out, "/w")
+    assert rels.len() == 2
+    assert rels[0] == "alpha"
+    assert rels[1] == "repo"
+}
+
+test "audit visibility classification and remotes parsing" {
+    assert visibility_target("https://github.com/ewardGPT/warren.git", true) == "private-owned"
+    assert visibility_target("", true) == "needs-remote"
+    assert visibility_target("none", false) == "not-git-initialized"
+    assert visibility_target("https://github.com/other/repo.git", true) == "fork-or-upstream"
+    let raw = "origin\thttps://github.com/b/b.git (fetch)\norigin\thttps://github.com/b/b.git (push)\nupstream\thttps://github.com/a/a.git (fetch)\n"
+    assert parse_remotes_output(raw) == "https://github.com/a/a.git https://github.com/b/b.git"
+    assert parse_remotes_output("") == ""
+    assert count_porcelain_lines(" M a\n?? b\n") == 2
+    assert count_porcelain_lines("") == 0
+}
+
+priv fn sample_repo(path: str, branch: str, remotes: str, dirty: str) -> RepoInfo {
+    make_repo_info(RepoRaw {
+        path: path.clone(),
+        branch: branch.clone(),
+        remotes: remotes.clone(),
+        dirty: dirty.clone(),
+        has_gitignore: true,
+        size: "4.0K",
+        repo_is_git: true,
+    })
+}
+
+test "audit format csv output" {
+    let infos: Vec<RepoInfo> = [
+        sample_repo("eval-harness", "main", "https://github.com/ewardGPT/eval-harness", "3"),
+        sample_repo("scrape", "(no git)", "none", "N/A"),
+    ]
+    assert render_csv(infos) == "# Path | Branch | Remotes | Dirty Files | Visibility Target | Has .gitignore | Size\neval-harness | main | https://github.com/ewardGPT/eval-harness | 3 | private-owned | yes | 4.0K\nscrape | (no git) | none | N/A | needs-remote | yes | 4.0K\n"
+}
+
+test "audit format table widths and header" {
+    let infos: Vec<RepoInfo> = [
+        sample_repo("a-very-long-repository-name-over-35-chars", "main", "https://github.com/ewardGPT/with-a-very-long-repository-name-to-truncate-over-48", "12"),
+    ]
+    let table = render_table(infos)
+    let lines = table.lines()
+    assert lines.len() == 3
+    assert lines[0].starts_with("Path                                Branch             Remotes")
+    assert lines[0].ends_with(" Dirty  Visibility Target      GI   Size")
+    assert lines[1].starts_with("----                                ------")
+    assert lines[2].starts_with("a-very-long-repository-name-over-35-chars main")
+    assert lines[2].contains("https://github.com/ewardGPT/with-a-very-long-r")
+    assert !lines[2].contains("truncate-over-48")
+}
+
+test "audit format json escapes and commas" {
+    let one: Vec<RepoInfo> = [
+        sample_repo("repo\"x", "main", "https://github.com/ewardGPT/a", "0"),
+    ]
+    let json = render_json(one)
+    assert json.starts_with("[\n    {\n      \"path\": \"repo\\\"x\",\n")
+    assert json.contains("      \"branch\": \"main\",\n")
+    assert json.contains("      \"dirty_files\": 0,\n")
+    assert json.contains("      \"visibility_target\": \"private-owned\",\n")
+    assert json.contains("      \"has_gitignore\": \"yes\",\n")
+    assert json.ends_with("    }\n]\n")
+    let two: Vec<RepoInfo> = [
+        sample_repo("a", "main", "none", "N/A"),
+        sample_repo("b", "dev", "https://github.com/x/y", "1"),
+    ]
+    let json2 = render_json(two)
+    assert json2.contains("      \"dirty_files\": N/A,\n")
+    assert json2.contains("    }\n,\n    {\n")
+    assert render_audit(AuditArgs { mode: .Json, discover: false }, two).starts_with("[\n")
+}

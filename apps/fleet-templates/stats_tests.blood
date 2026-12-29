@@ -1,0 +1,137 @@
+namespace fleet_templates_tests
+
+test "find_template_id matches all spellings and canonicalizes underscores" {
+    assert fleet_templates.find_template_id("run seed-task now") == .Some("seed-task")
+    assert fleet_templates.find_template_id("plan_task") == .Some("plan-task")
+    assert fleet_templates.find_template_id("x review-gate y") == .Some("review-gate")
+    assert fleet_templates.find_template_id("seed_task plan-task") == .Some("seed-task")
+    assert fleet_templates.find_template_id("plan_task then seed-task") == .Some("plan-task")
+    assert fleet_templates.find_template_id("review_gate") == .Some("review-gate")
+}
+
+test "find_template_id respects word boundaries" {
+    assert fleet_templates.find_template_id("xseed-task") == .None
+    assert fleet_templates.find_template_id("seed-tasks") == .None
+    assert fleet_templates.find_template_id("aseed_task") == .None
+    assert fleet_templates.find_template_id("no template here") == .None
+    assert fleet_templates.find_template_id("seed_task_x") == .None
+}
+
+test "find_outcome is case-insensitive with whitespace and word boundaries" {
+    assert fleet_templates.find_outcome("blah OUTCOME = Partial blah") == .Some("partial")
+    assert fleet_templates.find_outcome("outcome=failure") == .Some("failure")
+    assert fleet_templates.find_outcome("xOUTCOME=pass") == .None
+    assert fleet_templates.find_outcome("OUTCOME=passed") == .None
+    assert fleet_templates.find_outcome("OUTCOME = success") == .Some("success")
+    assert fleet_templates.find_outcome("nothing") == .None
+    assert fleet_templates.outcome_passed("pass")
+    assert fleet_templates.outcome_passed("success")
+    assert fleet_templates.outcome_passed("partial")
+    assert !fleet_templates.outcome_passed("fail")
+    assert !fleet_templates.outcome_passed("failure")
+}
+
+test "parse_jsonl skips blank lines and malformed json" {
+    let rows = fleet_templates.parse_jsonl("{\"a\":1}\n\nnot json\n{\"b\":2}\n")
+    assert rows.len() == 2
+}
+
+test "extract_outcomes links rows by first template mention and keeps order" {
+    let text = """
+{"name":"seed-task run","description":"did OUTCOME=pass"}
+{"title":"plan_task work","content":"review OUTCOME = success"}
+{"description":"seed_task","content":"OUTCOME=failure"}
+{"description":"unrelated","content":"OUTCOME=pass"}
+{"description":"seed-task","content":"no outcome"}
+bad json
+"""
+    let rows = fleet_templates.parse_jsonl(text)
+    let outcomes = fleet_templates.extract_outcomes(rows)
+    match outcomes.lookup_str("seed-task") {
+        .Some(values) => {
+            assert values.len() == 2
+            assert values[0]
+            assert !values[1]
+        },
+        .None => assert false,
+    }
+    match outcomes.lookup_str("plan-task") {
+        .Some(values) => {
+            assert values.len() == 1
+            assert values[0]
+        },
+        .None => assert false,
+    }
+    assert outcomes.lookup_str("review-gate") == .None
+}
+
+test "extract_seed_durations computes closed seed durations in hours" {
+    let text = """
+{"title":"seed-task","status":"closed","createdAt":"2026-01-01T00:00:00Z","closedAt":"2026-01-01T12:00:00Z"}
+{"description":"plan-task","status":"open","createdAt":"2026-01-01T00:00:00Z","closedAt":"2026-01-01T05:00:00Z"}
+{"closeReason":"review_gate","status":"closed","createdAt":"2026-01-01T01:00:00+01:00","closedAt":"2026-01-01T02:00:00+01:00"}
+{"title":"seed-task","status":"closed","createdAt":"2026-01-02T00:00:00Z","closedAt":"2026-01-02T06:00:00Z"}
+{"title":"seed-task","status":"closed","createdAt":"not-a-date","closedAt":"2026-01-02T06:00:00Z"}
+{"title":"seed-task","status":"closed","createdAt":"2026-01-02T00:00:00Z"}
+{"title":"seed-task","status":"closed","createdAt":"2026-01-01 00:00:00","closedAt":"2026-01-01 03:30:00"}
+"""
+    let rows = fleet_templates.parse_jsonl(text)
+    let durations = fleet_templates.extract_seed_durations(rows)
+    let seed = durations.lookup_str("seed-task")
+    assert seed is .Some
+    match seed {
+        .Some(values) => {
+            assert values.len() == 3
+            assert values[0] == 12.0
+            assert values[1] == 6.0
+            assert values[2] == 3.5
+        },
+        .None => assert false,
+    }
+    let review = durations.lookup_str("review-gate")
+    assert review is .Some
+    match review {
+        .Some(values) => {
+            assert values.len() == 1
+            assert values[0] == 1.0
+        },
+        .None => assert false,
+    }
+    assert durations.lookup_str("plan-task") == .None
+}
+
+test "median handles empty odd and even lists" {
+    let empty = Vec.new<f64>()
+    assert fleet_templates.median(empty) == 0.0
+    let odd = Vec.new<f64>()
+    odd.push(3.0)
+    odd.push(1.0)
+    odd.push(2.0)
+    assert fleet_templates.median(odd) == 2.0
+    let even = Vec.new<f64>()
+    even.push(4.0)
+    even.push(1.0)
+    even.push(3.0)
+    even.push(2.0)
+    assert fleet_templates.median(even) == 2.5
+    let single = Vec.new<f64>()
+    single.push(7.5)
+    assert fleet_templates.median(single) == 7.5
+}
+
+test "render_stats formats table and unlinked count" {
+    let registry = "{\"templates\":[{\"id\":\"seed-task\",\"path\":\"templates/skills/seed-task\",\"description\":\"Seed task\"},{\"id\":\"plan-task\",\"path\":\"templates/skills/plan-task\",\"description\":\"Plan task\"}]}"
+    let task_log = """
+{"name":"seed-task","description":"OUTCOME=pass"}
+{"description":"seed_task","content":"OUTCOME=fail"}
+{"description":"seed-task","content":"no outcome"}
+{"description":"unrelated","content":"seed-task OUTCOME=pass"}
+{"description":"plan-task","content":"no outcome"}
+"""
+    let seeds = """
+{"title":"seed-task","status":"closed","createdAt":"2026-01-01T00:00:00Z","closedAt":"2026-01-01T12:00:00Z"}
+{"title":"seed-task","status":"closed","createdAt":"2026-01-01T00:00:00Z","closedAt":"2026-01-01T06:00:00Z"}
+"""
+    let expected = "template        runs  pass  fail  pass%  median hrs\nseed-task          3     2     1    67%        9.0\nplan-task          0     0     0     0%        0.0\n\n2 task-log entries not linked to a template (expected until templates are in general use)\n"
+    assert fleet_templates.render_stats(registry, task_log, seeds) == expected
+}

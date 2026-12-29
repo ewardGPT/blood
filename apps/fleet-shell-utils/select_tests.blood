@@ -1,0 +1,76 @@
+namespace fleet_shell_utils_tests
+
+priv fn has_token(tokens: Set<str>, needle: str) -> bool {
+    for item in tokens.items_view() {
+        if item == needle { return true }
+    }
+    false
+}
+
+test "tokenize lowercases applies regex shape and drops stopwords short words" {
+    let tokens = fleet_shell_utils.tokenize("Tests-for auth_2 Foo--Bar- fix x ab the write")
+    assert tokens.len() == 3
+    assert has_token(tokens, "tests-for")
+    assert has_token(tokens, "auth")
+    assert has_token(tokens, "foo--bar-")
+    assert !has_token(tokens, "the")
+    assert !has_token(tokens, "fix")
+    assert !has_token(tokens, "ab")
+}
+
+test "tokenize returns empty set for punctuation and stopword-only input" {
+    let tokens = fleet_shell_utils.tokenize("the a an add fix write; -- !!!")
+    assert tokens.len() == 0
+}
+
+priv fn sample_registry_text() -> str {
+    "{\"templates\":[{\"id\":\"seed-task\",\"kind\":\"seed\",\"path\":\"templates/skills/seed-task\",\"description\":\"Expand an issue request into a task plan\"},{\"id\":\"plan-task\",\"kind\":\"plan\",\"path\":\"templates/skills/plan-task\",\"description\":\"Write a migration plan\"},{\"id\":\"review-gate\",\"kind\":\"workflow\",\"path\":\"templates/skills/review-gate\",\"description\":\"Run a review gate\"},{\"id\":\"misc\",\"description\":\"alpha beta gamma\"}]}"
+}
+
+test "score_template counts description overlap plus matching kind keyword bonus" {
+    let registry = fleet_shell_utils.parse_registry(sample_registry_text())
+    let query = fleet_shell_utils.tokenize("please fix the migration plan issue for billing")
+    assert fleet_shell_utils.score_template(query, registry.templates[0]) == 4
+    assert fleet_shell_utils.score_template(query, registry.templates[1]) == 4
+    assert fleet_shell_utils.score_template(query, registry.templates[2]) == 0
+    assert fleet_shell_utils.score_template(query, registry.templates[3]) == 0
+}
+
+test "score_template bonus only applies to matching kind" {
+    let query = fleet_shell_utils.tokenize("issue")
+    let seed = fleet_shell_utils.TemplateEntry {
+        id: "s",
+        path: .None,
+        description: .Some("task issue ticket"),
+        version: .None,
+        kind: .Some("seed"),
+        tier: "experimental",
+        aliases: Vec.new<str>(),
+    }
+    let plan = fleet_shell_utils.TemplateEntry {
+        id: "p",
+        path: .None,
+        description: .Some("task issue ticket"),
+        version: .None,
+        kind: .Some("plan"),
+        tier: "experimental",
+        aliases: Vec.new<str>(),
+    }
+    assert fleet_shell_utils.score_template(query, seed) == 3
+    assert fleet_shell_utils.score_template(query, plan) == 1
+}
+
+test "rank_templates sorts by score descending then id descending" {
+    let registry = fleet_shell_utils.parse_registry(sample_registry_text())
+    let query = fleet_shell_utils.tokenize("please fix the migration plan issue for billing")
+    let ranked = fleet_shell_utils.rank_templates(query, registry)
+    assert ranked.len() == 4
+    assert ranked[0].id == "seed-task"
+    assert ranked[0].score == 4
+    assert ranked[1].id == "plan-task"
+    assert ranked[1].score == 4
+    assert ranked[2].id == "review-gate"
+    assert ranked[2].score == 0
+    assert ranked[3].id == "misc"
+    assert ranked[3].score == 0
+}

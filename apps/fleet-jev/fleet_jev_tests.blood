@@ -1,0 +1,690 @@
+namespace fleet_jev
+
+test "synthetic usage fixture matches reference report sections" {
+    let st = new_usage_state(24.0, parse_iso_ms("2026-01-01T12:00:00.000Z") ?? 0, parse_iso_ms("2026-01-02T12:00:00.000Z") ?? 0)
+    let raw_gate = r###"{"ts":"2026-01-02T10:00:00.000Z","kind":"cli","harness":"omp","source":"jev","meta":{"provider":"openai","latencyMs":12.5},"escalated":true,"cached":false}
+{"ts":"2026-01-02T10:01:00.000Z","kind":"decision","source":"code-rule","cached":false}
+{"ts":"2026-01-02T10:02:00.000Z","kind":"decision","cached":true,"source":"whatever"}
+{"ts":"2026-01-02T10:03:00.000Z","kind":"decision","source":"weird"}
+{"ts":"2026-01-02T10:04:00.000Z","kind":"error","error":"synthetic"}
+{"ts":"2026-01-02T10:05:00.000Z","kind":"screen","flagged":true,"meta":{"provider":"test-provider","latencyMs":3}}
+{"ts":"2026-01-02T10:06:00.000Z","kind":"cli","harness":"codex","ms":7,"source":"prescreen"}
+{bad
+{"kind":"decision"}
+{"ts":"2025-12-31T00:00:00Z","kind":"decision","source":"jev"}
+{"timestamp":"2026-01-02T10:07:00Z","kind":"decision","source":"model","meta":{"provider":"../secret","latencyMs":4}}
+"###
+    apply_source_text(mut st, "gate", "read", .Some(raw_gate))
+    let raw_reflex = r###"{"ts":"2026-01-02T09:00:00Z","kind":"decision","decisions":{"escalated":true},"meta":{"provider":"anthropic"},"latencyMs":8.5}
+{"ts":"2026-01-02T09:01:00Z","kind":"decision","provider":"openai","escalated":true,"latencyMs":2}
+{"ts":"2026-01-02T09:02:00Z","kind":"wake"}
+{"ts":"2026-01-02T09:03:00Z","kind":"would_wake"}
+{"ts":"2025-12-01T00:00:00Z","kind":"wake"}
+"###
+    apply_source_text(mut st, "reflex", "read", .Some(raw_reflex))
+    let raw_turn = r###"{"ts":"2026-01-02T08:00:00Z","kind":"route","meta":{"provider":"gemini"},"latencyMs":6}
+{"ts":"2026-01-02T08:01:00Z","kind":"compact_skip"}
+{"ts":"2026-01-02T08:02:00Z","kind":"compact_verdict","providers":{"OpenAI":{"answers":{},"reviewOnly":true,"latencyMs":4},"Bad Provider!":{"answers":{}},"skip":{"skipped":"input_bounds","latencyMs":1},"err":{"error":"boom"},"nel":null}}
+"###
+    apply_source_text(mut st, "turn", "read", .Some(raw_turn))
+    let raw_verification = r###"{"ts":"2026-01-02T07:00:00Z","event":"allow","meta":{"provider":"openai"},"latencyMs":5}
+{"ts":"2026-01-02T07:01:00Z","event":"block","provider":"anthropic","latencyMs":6}
+{"ts":"2026-01-02T07:02:00Z","event":"evidence-found"}
+{"ts":"2026-01-02T07:03:00Z","event":"error"}
+{"ts":"2026-01-02T07:04:00Z","event":"other"}
+"###
+    apply_source_text(mut st, "verification", "read", .Some(raw_verification))
+    let raw_decisionWork = r###"{"ts":"2026-01-02T06:00:00Z","event":"decision-work","kind":"rank","status":"review"}
+{"ts":"2026-01-02T06:01:00Z","event":"decision-work","kind":"weird","status":"weird"}
+{"ts":"2026-01-02T06:02:00Z","event":"other","kind":"classify","status":"ready"}
+"###
+    apply_source_text(mut st, "decisionWork", "read", .Some(raw_decisionWork))
+    let raw_observability = r###"{"ts":"2026-01-02T05:00:00Z","kind":"tool_call","tool":"functions.jev_ask","toolCallId":"c1","sessionId":"s1","source":"omp-extension","input":{},"adoption":{"version":1,"mode":"decision","decisionKind":"classify"}}
+{"ts":"2026-01-02T05:00:01Z","kind":"tool_result","tool":"functions.jev_ask","toolCallId":"c1","sessionId":"s1","source":"omp-extension","isError":false,"result":{"version":1,"kind":"classify","decisionId":"d-classify","inputDigest":"h","allowedUses":[],"identities":[],"reviewReasons":[],"payload":{},"status":"ready","needsReview":false}}
+{"ts":"2026-01-02T05:01:00Z","kind":"tool_call","tool":"task","toolCallId":"c2","sessionId":"s2","harness":"claude-code","source":"omp-extension","input":{"tasks":[{"work_kind":"implement"},{"work_kind":"synthesize"},{"work_kind":"implement"}]}}
+{"ts":"2026-01-02T05:02:00Z","kind":"tool_call","tool":"task","callID":"c3","sessionId":"s3","processId":"p1","source":"omp-extension","input":{"decision_job":"{\"kind\":\"verify\"}"}}
+{"ts":"2026-01-02T05:02:01Z","kind":"tool_result","tool":"task","callID":"c3","sessionId":"s3","processId":"p1","source":"omp-extension","isError":true,"decisionStatus":"error"}
+{"ts":"2026-01-02T05:03:00Z","kind":"tool_call","tool":"write","subject":"xd://jev_verify","toolCallId":"c4","sessionId":"s4","source":"omp-extension","input":{"path":"xd://jev_verify"}}
+{"ts":"2026-01-02T05:03:01Z","kind":"tool_result","tool":"write","subject":"xd://jev_verify","toolCallId":"c4","sessionId":"s4","source":"omp-extension","isError":false,"result":{"version":1,"kind":"verify","decisionId":"d-verify","inputDigest":"h","allowedUses":[],"identities":[],"reviewReasons":[],"payload":{},"status":"review","needsReview":true}}
+{"ts":"2026-01-02T05:04:00Z","kind":"tool_call","tool":"jev_ask","toolCallId":"c5","sessionId":"s5","source":"omp-extension","input":{},"adoption":{"version":1,"mode":"decision","decisionKind":"classify"}}
+{"ts":"2026-01-02T05:04:01Z","kind":"tool_call","tool":"jev_verify","toolCallId":"c5","sessionId":"s5","source":"omp-extension","input":{}}
+{"ts":"2026-01-02T05:04:02Z","kind":"tool_result","tool":"jev_ask","toolCallId":"c5","sessionId":"s5","source":"omp-extension","isError":false,"result":{"version":1,"kind":"classify","decisionId":"d-classify","inputDigest":"h","allowedUses":[],"identities":[],"reviewReasons":[],"payload":{},"status":"ready","needsReview":false}}
+{"ts":"2026-01-02T05:05:00Z","kind":"tool_call","tool":"jev_batch","toolCallId":"c6","sessionId":"s6","source":"omp-extension","input":{},"adoption":{"version":1,"mode":"generative","workKinds":["implement"],"itemCount":1}}
+{"ts":"2026-01-02T05:06:00Z","kind":"tool_call","tool":"jev_ask","source":"omp-extension","input":{}}
+{"ts":"2026-01-02T05:07:00Z","kind":"tool_result","tool":"write","sessionId":"s8","source":"omp-extension","isError":false}
+{"ts":"2026-01-02T05:08:00Z","kind":"session_shutdown","source":"omp-extension","processId":"p1","dropped":3}
+{"ts":"2026-01-02T05:08:01Z","kind":"session_shutdown","source":"omp-extension","processId":"p1","dropped":5}
+{"ts":"2026-01-02T05:08:02Z","kind":"session_shutdown","source":"omp-extension","dropped":2}
+{"ts":"2026-01-02T05:09:00Z","kind":"model_usage","source":"session-file","provider":"openai","model":"gpt-x","purpose":"auto thinking","cost":0.25,"input":100,"output":20,"cacheRead":30,"durationMs":50}
+{"ts":"2026-01-02T05:09:01Z","kind":"model_usage","source":"session-file","provider":"anthropic","model":"claude-y","purpose":"find","cost":0.1,"input":10,"output":2,"durationMs":15}
+{"ts":"2026-01-02T05:09:02Z","kind":"model_usage","source":"hook","input":5}
+{"ts":"2026-01-02T05:09:03Z","kind":"model_usage","source":"hook"}
+{"ts":"2026-01-02T05:10:00Z","kind":"tool_call","tool":"jev_audit","toolCallId":"c7","sessionId":"s7","source":"omp-extension","input":{}}
+{"ts":"2026-01-02T05:11:00Z","kind":"tool_result","tool":"jev_ask","toolCallId":"c999","sessionId":"s9","source":"omp-extension","isError":false}
+"###
+    apply_source_text(mut st, "observability", "read", .Some(raw_observability))
+    let raw_ledger = r###"{"ts":"2026-01-02T11:00:00Z","question":"q1","outcomeSource":"human","outcomeEvidence":"checked"}
+{"ts":"2026-01-02T11:01:00Z","question":"q2","outcome":0,"outcomeSource":"proxy","outcomeEvidence":"e"}
+{"ts":"2026-01-02T11:02:00Z","question":"q3","outcomeSource":"human","outcomeEvidence":""}
+{"ts":"2026-01-02T11:03:00Z","question":"q4","outcome":true,"outcomeSource":"other","outcomeEvidence":null}
+{"ts":"2026-01-02T11:03:00Z","question":"q4","outcome":true,"outcomeSource":"other","outcomeEvidence":null}
+{"ts":"2025-12-01T11:00:00Z","question":"q5","outcome":true,"outcomeSource":"human","outcomeEvidence":"x"}
+"###
+    apply_source_text(mut st, "ledger", "read", .Some(raw_ledger))
+    let raw_labels = r###"{"ts":"2026-01-02T11:00:00Z","question":"q1","labeledAt":"2025-12-01T00:00:00Z","outcome":false,"outcomeSource":"proxy","evidence":""}
+{"ts":"2026-01-02T11:00:00Z","question":"q1","labeledAt":"2026-01-02T10:00:00Z","outcome":true,"outcomeSource":"human","evidence":"checked"}
+{"ts":"2026-01-02T11:03:00Z","question":"q4","labeledAt":"2026-01-02T10:00:00Z","outcome":true,"outcomeSource":"human","evidence":"ok"}
+{"ts":"2026-01-02T11:00:00Z","question":"q1","labeledAt":"2027-01-02T10:00:00Z","outcome":false,"outcomeSource":"proxy","evidence":"future"}
+"###
+    apply_source_text(mut st, "labels", "read", .Some(raw_labels))
+    let report = build_usage_json(mut st)
+    assert json_compact(json_obj_child(report, "window")) == r###"{"hours":24,"start":"2026-01-01T12:00:00.000Z","end":"2026-01-02T12:00:00.000Z","inclusive":true,"observedFirst":"2026-01-02T05:00:00.000Z","observedLast":"2026-01-02T11:03:00.000Z"}"###
+    assert json_compact(json_obj_child(report, "sources")) == r###"{"gate":{"status":"read","lines":11,"malformed":1,"invalidTimestamp":1,"inWindow":8,"observedFirst":"2025-12-31T00:00:00.000Z","observedLast":"2026-01-02T10:07:00.000Z"},"reflex":{"status":"read","lines":5,"malformed":0,"invalidTimestamp":0,"inWindow":4,"observedFirst":"2025-12-01T00:00:00.000Z","observedLast":"2026-01-02T09:03:00.000Z"},"turn":{"status":"read","lines":3,"malformed":0,"invalidTimestamp":0,"inWindow":3,"observedFirst":"2026-01-02T08:00:00.000Z","observedLast":"2026-01-02T08:02:00.000Z"},"verification":{"status":"read","lines":5,"malformed":0,"invalidTimestamp":0,"inWindow":5,"observedFirst":"2026-01-02T07:00:00.000Z","observedLast":"2026-01-02T07:04:00.000Z"},"decisionWork":{"status":"read","lines":3,"malformed":0,"invalidTimestamp":0,"inWindow":3,"observedFirst":"2026-01-02T06:00:00.000Z","observedLast":"2026-01-02T06:02:00.000Z"},"observability":{"status":"read","lines":22,"malformed":0,"invalidTimestamp":0,"inWindow":22,"observedFirst":"2026-01-02T05:00:00.000Z","observedLast":"2026-01-02T05:11:00.000Z"},"ledger":{"status":"read","lines":6,"malformed":0,"invalidTimestamp":0,"inWindow":5,"observedFirst":"2025-12-01T11:00:00.000Z","observedLast":"2026-01-02T11:03:00.000Z"},"labels":{"status":"read","lines":4,"malformed":0,"invalidTimestamp":0,"inWindow":2,"observedFirst":"2025-12-01T00:00:00.000Z","observedLast":"2027-01-02T10:00:00.000Z"}}"###
+    assert json_compact(json_obj_child(report, "adoption")) == r###"{"version":1,"cohort":"captured declared requests, not exhaustive eligibility","calls":{"observed":8,"identified":7,"unidentified":1,"decision":5,"decisionKinds":{"classify":1,"rank":0,"verify":2,"unspecified":2},"generative":1,"generativeItems":3,"generativeCategoryCalls":{"investigate":0,"implement":1,"synthesize":1},"unknown":2,"byHarness":{"omp":{"decision":5,"generative":0,"unknown":2},"claude-code":{"decision":0,"generative":1,"unknown":0}}},"results":{"matched":4,"unmatched":1,"unidentified":0,"transport":{"successes":2,"errors":1,"unknown":1},"decisions":{"ready":1,"review":1,"error":1,"unknown":2},"decisionTransportErrors":1},"diagnostics":{"duplicateCalls":1,"duplicateResults":0,"overlappingAliasCalls":0,"conflictingCalls":1,"conflictingResults":0,"missingResultCalls":4,"invalidMetadata":1,"missingCallIds":2,"missingScopes":1,"unattributedWriteResults":1,"deliverySummaries":3,"unidentifiedDeliverySummaries":1,"reportedDroppedPosts":5},"exhaustiveOpportunityCount":null,"adoptionRate":null}"###
+    assert json_compact(json_obj_child(report, "explicitTools")) == r###"{"resolved":{"jev_ask":2,"jev_verify":1,"jev_batch":1,"jev_audit":1},"xdWriteDispatches":{"jev_verify":1},"results":{"jev_ask":{"successes":2,"errors":0,"unknown":0}},"resolvedTotal":5,"xdWriteDispatchTotal":1,"canOverlap":true,"combinedInvocations":null}"###
+    assert json_compact(json_obj_child(report, "native")) == r###"{"authoritativeRecords":2,"ignoredHookRecords":2,"blankHookRecords":1,"byProviderModelPurpose":[{"provider":"anthropic","model":"claude-y","purpose":"find","records":1,"knownCostRecords":1,"unknownCostRecords":0,"knownCostUsd":0.1,"inputTokens":10,"inputTokenRecords":1,"outputTokens":2,"outputTokenRecords":1,"cacheReadTokens":0,"cacheReadTokenRecords":0},{"provider":"openai","model":"gpt-x","purpose":"auto thinking","records":1,"knownCostRecords":1,"unknownCostRecords":0,"knownCostUsd":0.25,"inputTokens":100,"inputTokenRecords":1,"outputTokens":20,"outputTokenRecords":1,"cacheReadTokens":30,"cacheReadTokenRecords":1}],"decisionRecords":{"find":1,"autoThinking":1,"ttsr":0}}"###
+    assert json_compact(json_obj_child(report, "latency")) == r###"{"gate/openai":{"samples":1,"meanMs":12.5,"minMs":12.5,"maxMs":12.5},"outputScreen/test-provider":{"samples":1,"meanMs":3,"minMs":3,"maxMs":3},"cliGate/codex":{"samples":1,"meanMs":7,"minMs":7,"maxMs":7},"gate/unknown":{"samples":1,"meanMs":4,"minMs":4,"maxMs":4},"reflex/anthropic":{"samples":1,"meanMs":8.5,"minMs":8.5,"maxMs":8.5},"reflex/openai":{"samples":1,"meanMs":2,"minMs":2,"maxMs":2},"advisoryRoute/gemini":{"samples":1,"meanMs":6,"minMs":6,"maxMs":6},"compaction/OpenAI":{"samples":1,"meanMs":4,"minMs":4,"maxMs":4},"compaction/skip":{"samples":1,"meanMs":1,"minMs":1,"maxMs":1},"verification/openai":{"samples":1,"meanMs":5,"minMs":5,"maxMs":5},"verification/anthropic":{"samples":1,"meanMs":6,"minMs":6,"maxMs":6},"native/openai":{"samples":1,"meanMs":50,"minMs":50,"maxMs":50},"native/anthropic":{"samples":1,"meanMs":15,"minMs":15,"maxMs":15}}"###
+    assert json_compact(json_obj_child(report, "calibration")) == r###"{"decisions":5,"labeled":4,"trustedOutcomes":1,"proxyOutcomes":1,"untrustedOutcomes":2,"unknownOutcomes":1,"ambiguousLabelTargets":2,"accuracy":null}"###
+    assert json_compact(json_obj_child(report, "limitations")) == r###"["Partial captured cohort on this agent, not all fleet sessions. Missing files and malformed or undated records can hide activity; diagnostics cover the complete files scanned.","Workflow checks, provider answers/errors, ledger decisions and tool dispatches are distinct observations, not a deduplicated API-request or billing total. Retries and multi-segment judgments may create multiple requests; only explicitly logged escalations are counted.","Resolved jev_* calls and xd write dispatches can describe the same invocation; they must not be summed. Reading xd documentation is not invocation.","Adoption counts are declared requests, not accepted jobs, provider successes, exhaustive opportunities or a substitution rate. Category labels are self-reported; unknown declarations stay unknown.","Only explicit harness/source metadata identifies OMP tool observations; gate files mix harnesses. Scoped call IDs deduplicate adoption call/result events and direct/xd aliases; unidentified events are never deduplicated. Legacy usage fields remain raw overlapping observations.","Semantic ready/review/error outcomes require an actual shared decision envelope. Transport successes do not establish semantic completion or correctness. Dropped events and window boundaries can leave calls/results unmatched.","Native usage includes only authoritative source=session-file records; hook records are excluded even when populated. Session-file tailer replays cannot be deduplicated reliably without request IDs.","Known native cost is a subtotal; missing charges are unknown, not zero. No counterfactual expensive-model calls avoided or dollar savings can be inferred.","Gate cache reuse avoids repeated gate judgments, not expensive-model calls. Historical cached records do not identify the original judgment source.","Latency includes measured fields only, per workflow/provider; unknown provider stays unknown. No duration is inferred from timestamps.","Outcome totals describe annotation provenance, not deduplicated independent incidents or promotion-ready populations. Use jev_tune for policy-specific calibration; scores, proxies and provider agreement are not correctness probabilities. Accuracy remains unknown."]"###
+    assert json_compact(json_obj_child(json_obj_child(report, "workflows"), "gate")) == r###"{"checks":6,"cliChecks":2,"cliByHarness":{"omp":1,"codex":1},"uncachedModelJudgments":2,"cachedVerdicts":1,"deterministicSkips":2,"deterministicBySource":{"code-rule":1,"prescreen":1},"unclassified":1,"errors":1,"explicitEscalations":1,"avoidedRepeatedGateJudgments":1}"###
+    assert json_compact(json_obj_child(json_obj_child(report, "workflows"), "outputScreens")) == r###"{"checks":1,"flagged":1}"###
+    assert json_compact(json_obj_child(json_obj_child(report, "workflows"), "reflex")) == r###"{"checks":2,"explicitEscalations":2,"wakes":1,"shadowWakes":1}"###
+    assert json_compact(json_obj_child(json_obj_child(report, "workflows"), "advisoryRoute")) == r###"{"checks":1}"###
+    assert json_compact(json_obj_child(json_obj_child(report, "workflows"), "compaction")) == r###"{"checks":1,"deterministicSkips":1,"providers":{"OpenAI":{"answers":1,"reviewOnlyAnswers":1,"errors":0,"skipped":0,"unclassified":0},"unknown":{"answers":1,"reviewOnlyAnswers":0,"errors":0,"skipped":0,"unclassified":0},"skip":{"answers":0,"reviewOnlyAnswers":0,"errors":0,"skipped":1,"unclassified":0},"err":{"answers":0,"reviewOnlyAnswers":0,"errors":1,"skipped":0,"unclassified":0},"nel":{"answers":0,"reviewOnlyAnswers":0,"errors":0,"skipped":0,"unclassified":1}}}"###
+    assert json_compact(json_obj_child(json_obj_child(report, "workflows"), "verification")) == r###"{"checks":4,"modelJudgments":2,"deterministicEvidenceFound":1,"errors":1}"###
+    assert json_compact(json_obj_child(json_obj_child(report, "workflows"), "decisionJobs")) == r###"{"jobs":2,"byKind":{"classify":0,"rank":1,"verify":0,"unknown":1},"byStatus":{"ready":0,"review":1,"error":0,"unknown":1}}"###
+}
+
+test "synthetic usage fixture text matches reference lines" {
+    let st = new_usage_state(24.0, parse_iso_ms("2026-01-01T12:00:00.000Z") ?? 0, parse_iso_ms("2026-01-02T12:00:00.000Z") ?? 0)
+    let raw2_gate = r###"{"ts":"2026-01-02T10:00:00.000Z","kind":"cli","harness":"omp","source":"jev","meta":{"provider":"openai","latencyMs":12.5},"escalated":true,"cached":false}
+{"ts":"2026-01-02T10:01:00.000Z","kind":"decision","source":"code-rule","cached":false}
+{"ts":"2026-01-02T10:02:00.000Z","kind":"decision","cached":true,"source":"whatever"}
+{"ts":"2026-01-02T10:03:00.000Z","kind":"decision","source":"weird"}
+{"ts":"2026-01-02T10:04:00.000Z","kind":"error","error":"synthetic"}
+{"ts":"2026-01-02T10:05:00.000Z","kind":"screen","flagged":true,"meta":{"provider":"test-provider","latencyMs":3}}
+{"ts":"2026-01-02T10:06:00.000Z","kind":"cli","harness":"codex","ms":7,"source":"prescreen"}
+{bad
+{"kind":"decision"}
+{"ts":"2025-12-31T00:00:00Z","kind":"decision","source":"jev"}
+{"timestamp":"2026-01-02T10:07:00Z","kind":"decision","source":"model","meta":{"provider":"../secret","latencyMs":4}}
+"###
+    apply_source_text(mut st, "gate", "read", .Some(raw2_gate))
+    let raw2_reflex = r###"{"ts":"2026-01-02T09:00:00Z","kind":"decision","decisions":{"escalated":true},"meta":{"provider":"anthropic"},"latencyMs":8.5}
+{"ts":"2026-01-02T09:01:00Z","kind":"decision","provider":"openai","escalated":true,"latencyMs":2}
+{"ts":"2026-01-02T09:02:00Z","kind":"wake"}
+{"ts":"2026-01-02T09:03:00Z","kind":"would_wake"}
+{"ts":"2025-12-01T00:00:00Z","kind":"wake"}
+"###
+    apply_source_text(mut st, "reflex", "read", .Some(raw2_reflex))
+    let raw2_turn = r###"{"ts":"2026-01-02T08:00:00Z","kind":"route","meta":{"provider":"gemini"},"latencyMs":6}
+{"ts":"2026-01-02T08:01:00Z","kind":"compact_skip"}
+{"ts":"2026-01-02T08:02:00Z","kind":"compact_verdict","providers":{"OpenAI":{"answers":{},"reviewOnly":true,"latencyMs":4},"Bad Provider!":{"answers":{}},"skip":{"skipped":"input_bounds","latencyMs":1},"err":{"error":"boom"},"nel":null}}
+"###
+    apply_source_text(mut st, "turn", "read", .Some(raw2_turn))
+    let raw2_verification = r###"{"ts":"2026-01-02T07:00:00Z","event":"allow","meta":{"provider":"openai"},"latencyMs":5}
+{"ts":"2026-01-02T07:01:00Z","event":"block","provider":"anthropic","latencyMs":6}
+{"ts":"2026-01-02T07:02:00Z","event":"evidence-found"}
+{"ts":"2026-01-02T07:03:00Z","event":"error"}
+{"ts":"2026-01-02T07:04:00Z","event":"other"}
+"###
+    apply_source_text(mut st, "verification", "read", .Some(raw2_verification))
+    let raw2_decisionWork = r###"{"ts":"2026-01-02T06:00:00Z","event":"decision-work","kind":"rank","status":"review"}
+{"ts":"2026-01-02T06:01:00Z","event":"decision-work","kind":"weird","status":"weird"}
+{"ts":"2026-01-02T06:02:00Z","event":"other","kind":"classify","status":"ready"}
+"###
+    apply_source_text(mut st, "decisionWork", "read", .Some(raw2_decisionWork))
+    let raw2_observability = r###"{"ts":"2026-01-02T05:00:00Z","kind":"tool_call","tool":"functions.jev_ask","toolCallId":"c1","sessionId":"s1","source":"omp-extension","input":{},"adoption":{"version":1,"mode":"decision","decisionKind":"classify"}}
+{"ts":"2026-01-02T05:00:01Z","kind":"tool_result","tool":"functions.jev_ask","toolCallId":"c1","sessionId":"s1","source":"omp-extension","isError":false,"result":{"version":1,"kind":"classify","decisionId":"d-classify","inputDigest":"h","allowedUses":[],"identities":[],"reviewReasons":[],"payload":{},"status":"ready","needsReview":false}}
+{"ts":"2026-01-02T05:01:00Z","kind":"tool_call","tool":"task","toolCallId":"c2","sessionId":"s2","harness":"claude-code","source":"omp-extension","input":{"tasks":[{"work_kind":"implement"},{"work_kind":"synthesize"},{"work_kind":"implement"}]}}
+{"ts":"2026-01-02T05:02:00Z","kind":"tool_call","tool":"task","callID":"c3","sessionId":"s3","processId":"p1","source":"omp-extension","input":{"decision_job":"{\"kind\":\"verify\"}"}}
+{"ts":"2026-01-02T05:02:01Z","kind":"tool_result","tool":"task","callID":"c3","sessionId":"s3","processId":"p1","source":"omp-extension","isError":true,"decisionStatus":"error"}
+{"ts":"2026-01-02T05:03:00Z","kind":"tool_call","tool":"write","subject":"xd://jev_verify","toolCallId":"c4","sessionId":"s4","source":"omp-extension","input":{"path":"xd://jev_verify"}}
+{"ts":"2026-01-02T05:03:01Z","kind":"tool_result","tool":"write","subject":"xd://jev_verify","toolCallId":"c4","sessionId":"s4","source":"omp-extension","isError":false,"result":{"version":1,"kind":"verify","decisionId":"d-verify","inputDigest":"h","allowedUses":[],"identities":[],"reviewReasons":[],"payload":{},"status":"review","needsReview":true}}
+{"ts":"2026-01-02T05:04:00Z","kind":"tool_call","tool":"jev_ask","toolCallId":"c5","sessionId":"s5","source":"omp-extension","input":{},"adoption":{"version":1,"mode":"decision","decisionKind":"classify"}}
+{"ts":"2026-01-02T05:04:01Z","kind":"tool_call","tool":"jev_verify","toolCallId":"c5","sessionId":"s5","source":"omp-extension","input":{}}
+{"ts":"2026-01-02T05:04:02Z","kind":"tool_result","tool":"jev_ask","toolCallId":"c5","sessionId":"s5","source":"omp-extension","isError":false,"result":{"version":1,"kind":"classify","decisionId":"d-classify","inputDigest":"h","allowedUses":[],"identities":[],"reviewReasons":[],"payload":{},"status":"ready","needsReview":false}}
+{"ts":"2026-01-02T05:05:00Z","kind":"tool_call","tool":"jev_batch","toolCallId":"c6","sessionId":"s6","source":"omp-extension","input":{},"adoption":{"version":1,"mode":"generative","workKinds":["implement"],"itemCount":1}}
+{"ts":"2026-01-02T05:06:00Z","kind":"tool_call","tool":"jev_ask","source":"omp-extension","input":{}}
+{"ts":"2026-01-02T05:07:00Z","kind":"tool_result","tool":"write","sessionId":"s8","source":"omp-extension","isError":false}
+{"ts":"2026-01-02T05:08:00Z","kind":"session_shutdown","source":"omp-extension","processId":"p1","dropped":3}
+{"ts":"2026-01-02T05:08:01Z","kind":"session_shutdown","source":"omp-extension","processId":"p1","dropped":5}
+{"ts":"2026-01-02T05:08:02Z","kind":"session_shutdown","source":"omp-extension","dropped":2}
+{"ts":"2026-01-02T05:09:00Z","kind":"model_usage","source":"session-file","provider":"openai","model":"gpt-x","purpose":"auto thinking","cost":0.25,"input":100,"output":20,"cacheRead":30,"durationMs":50}
+{"ts":"2026-01-02T05:09:01Z","kind":"model_usage","source":"session-file","provider":"anthropic","model":"claude-y","purpose":"find","cost":0.1,"input":10,"output":2,"durationMs":15}
+{"ts":"2026-01-02T05:09:02Z","kind":"model_usage","source":"hook","input":5}
+{"ts":"2026-01-02T05:09:03Z","kind":"model_usage","source":"hook"}
+{"ts":"2026-01-02T05:10:00Z","kind":"tool_call","tool":"jev_audit","toolCallId":"c7","sessionId":"s7","source":"omp-extension","input":{}}
+{"ts":"2026-01-02T05:11:00Z","kind":"tool_result","tool":"jev_ask","toolCallId":"c999","sessionId":"s9","source":"omp-extension","isError":false}
+"###
+    apply_source_text(mut st, "observability", "read", .Some(raw2_observability))
+    let raw2_ledger = r###"{"ts":"2026-01-02T11:00:00Z","question":"q1","outcomeSource":"human","outcomeEvidence":"checked"}
+{"ts":"2026-01-02T11:01:00Z","question":"q2","outcome":0,"outcomeSource":"proxy","outcomeEvidence":"e"}
+{"ts":"2026-01-02T11:02:00Z","question":"q3","outcomeSource":"human","outcomeEvidence":""}
+{"ts":"2026-01-02T11:03:00Z","question":"q4","outcome":true,"outcomeSource":"other","outcomeEvidence":null}
+{"ts":"2026-01-02T11:03:00Z","question":"q4","outcome":true,"outcomeSource":"other","outcomeEvidence":null}
+{"ts":"2025-12-01T11:00:00Z","question":"q5","outcome":true,"outcomeSource":"human","outcomeEvidence":"x"}
+"###
+    apply_source_text(mut st, "ledger", "read", .Some(raw2_ledger))
+    let raw2_labels = r###"{"ts":"2026-01-02T11:00:00Z","question":"q1","labeledAt":"2025-12-01T00:00:00Z","outcome":false,"outcomeSource":"proxy","evidence":""}
+{"ts":"2026-01-02T11:00:00Z","question":"q1","labeledAt":"2026-01-02T10:00:00Z","outcome":true,"outcomeSource":"human","evidence":"checked"}
+{"ts":"2026-01-02T11:03:00Z","question":"q4","labeledAt":"2026-01-02T10:00:00Z","outcome":true,"outcomeSource":"human","evidence":"ok"}
+{"ts":"2026-01-02T11:00:00Z","question":"q1","labeledAt":"2027-01-02T10:00:00Z","outcome":false,"outcomeSource":"proxy","evidence":"future"}
+"###
+    apply_source_text(mut st, "labels", "read", .Some(raw2_labels))
+    let got = format_usage_text(mut st)
+    let exp = r###"Jev usage: 2026-01-01T12:00:00.000Z through 2026-01-02T12:00:00.000Z (24h, inclusive)
+Observed in window: 2026-01-02T05:00:00.000Z through 2026-01-02T11:03:00.000Z
+Gate checks 6: uncached model judgments 2, cached verdicts 1, deterministic skips 2, unclassified 1, errors 1, explicit escalations 1
+CLI gate subset: 2 checks by harness {"omp":1,"codex":1}; unspecified sources remain unclassified
+Cache reuse: 1 avoided repeated gate judgments (not expensive-model calls)
+Output screens 1 (1 flagged); reflex checks 2 (2 explicit escalations); advisory routes 1
+Compaction checks 1; deterministic skips 1; provider answers/errors: {"OpenAI":{"answers":1,"reviewOnlyAnswers":1,"errors":0,"skipped":0,"unclassified":0},"unknown":{"answers":1,"reviewOnlyAnswers":0,"errors":0,"skipped":0,"unclassified":0},"skip":{"answers":0,"reviewOnlyAnswers":0,"errors":0,"skipped":1,"unclassified":0},"err":{"answers":0,"reviewOnlyAnswers":0,"errors":1,"skipped":0,"unclassified":0},"nel":{"answers":0,"reviewOnlyAnswers":0,"errors":0,"skipped":0,"unclassified":1}}
+Verification: {"checks":4,"modelJudgments":2,"deterministicEvidenceFound":1,"errors":1}
+Direct decision jobs 2: by kind {"classify":0,"rank":1,"verify":0,"unknown":1}; by result status {"ready":0,"review":1,"error":0,"unknown":1}
+Explicit resolved Jev tools: {"jev_ask":2,"jev_verify":1,"jev_batch":1,"jev_audit":1}; xd write dispatches: {"jev_verify":1} (can overlap; never summed)
+Resolved tool results: {"jev_ask":{"successes":2,"errors":0,"unknown":0}}; result-window counts are not request IDs or correctness labels
+Adoption declared requests (not exhaustive eligibility): {"observed":8,"identified":7,"unidentified":1,"decision":5,"decisionKinds":{"classify":1,"rank":0,"verify":2,"unspecified":2},"generative":1,"generativeItems":3,"generativeCategoryCalls":{"investigate":0,"implement":1,"synthesize":1},"unknown":2,"byHarness":{"omp":{"decision":5,"generative":0,"unknown":2},"claude-code":{"decision":0,"generative":1,"unknown":0}}}
+Adoption correlated results: {"matched":4,"unmatched":1,"unidentified":0,"transport":{"successes":2,"errors":1,"unknown":1},"decisions":{"ready":1,"review":1,"error":1,"unknown":2},"decisionTransportErrors":1}; diagnostics: {"duplicateCalls":1,"duplicateResults":0,"overlappingAliasCalls":0,"conflictingCalls":1,"conflictingResults":0,"missingResultCalls":4,"invalidMetadata":1,"missingCallIds":2,"missingScopes":1,"unattributedWriteResults":1,"deliverySummaries":3,"unidentifiedDeliverySummaries":1,"reportedDroppedPosts":5}
+Adoption scopes: OMP only when explicitly identified; gate traffic is mixed-harness. Category counts are calls declaring each kind, not per-kind item counts. Exhaustive opportunities and adoption rate: unknown.
+Native authoritative records 2; excluded hook records 2 (1 blank); decision usage {"find":1,"autoThinking":1,"ttsr":0}
+Native anthropic/claude-y purpose=find: 1 records; $0.1 known across 1, 0 unknown charges; input=10 (1 records), output=2 (1 records), cacheRead=0 (0 records)
+Native openai/gpt-x purpose=auto thinking: 1 records; $0.25 known across 1, 0 unknown charges; input=100 (1 records), output=20 (1 records), cacheRead=30 (1 records)
+Measured latency ms: {"gate/openai":{"samples":1,"meanMs":12.5,"minMs":12.5,"maxMs":12.5},"outputScreen/test-provider":{"samples":1,"meanMs":3,"minMs":3,"maxMs":3},"cliGate/codex":{"samples":1,"meanMs":7,"minMs":7,"maxMs":7},"gate/unknown":{"samples":1,"meanMs":4,"minMs":4,"maxMs":4},"reflex/anthropic":{"samples":1,"meanMs":8.5,"minMs":8.5,"maxMs":8.5},"reflex/openai":{"samples":1,"meanMs":2,"minMs":2,"maxMs":2},"advisoryRoute/gemini":{"samples":1,"meanMs":6,"minMs":6,"maxMs":6},"compaction/OpenAI":{"samples":1,"meanMs":4,"minMs":4,"maxMs":4},"compaction/skip":{"samples":1,"meanMs":1,"minMs":1,"maxMs":1},"verification/openai":{"samples":1,"meanMs":5,"minMs":5,"maxMs":5},"verification/anthropic":{"samples":1,"meanMs":6,"minMs":6,"maxMs":6},"native/openai":{"samples":1,"meanMs":50,"minMs":50,"maxMs":50},"native/anthropic":{"samples":1,"meanMs":15,"minMs":15,"maxMs":15}}
+Calibration: {"decisions":5,"labeled":4,"trustedOutcomes":1,"proxyOutcomes":1,"untrustedOutcomes":2,"unknownOutcomes":1,"ambiguousLabelTargets":2,"accuracy":null}
+API requests / expensive calls avoided / savings / accuracy: unknown
+Source gate: read; 11 lines, 8 in window, 1 malformed, 1 undated; observed 2025-12-31T00:00:00.000Z through 2026-01-02T10:07:00.000Z
+Source reflex: read; 5 lines, 4 in window, 0 malformed, 0 undated; observed 2025-12-01T00:00:00.000Z through 2026-01-02T09:03:00.000Z
+Source turn: read; 3 lines, 3 in window, 0 malformed, 0 undated; observed 2026-01-02T08:00:00.000Z through 2026-01-02T08:02:00.000Z
+Source verification: read; 5 lines, 5 in window, 0 malformed, 0 undated; observed 2026-01-02T07:00:00.000Z through 2026-01-02T07:04:00.000Z
+Source decisionWork: read; 3 lines, 3 in window, 0 malformed, 0 undated; observed 2026-01-02T06:00:00.000Z through 2026-01-02T06:02:00.000Z
+Source observability: read; 22 lines, 22 in window, 0 malformed, 0 undated; observed 2026-01-02T05:00:00.000Z through 2026-01-02T05:11:00.000Z
+Source ledger: read; 6 lines, 5 in window, 0 malformed, 0 undated; observed 2025-12-01T11:00:00.000Z through 2026-01-02T11:03:00.000Z
+Source labels: read; 4 lines, 2 in window, 0 malformed, 0 undated; observed 2025-12-01T00:00:00.000Z through 2027-01-02T10:00:00.000Z
+Limit: Partial captured cohort on this agent, not all fleet sessions. Missing files and malformed or undated records can hide activity; diagnostics cover the complete files scanned.
+Limit: Workflow checks, provider answers/errors, ledger decisions and tool dispatches are distinct observations, not a deduplicated API-request or billing total. Retries and multi-segment judgments may create multiple requests; only explicitly logged escalations are counted.
+Limit: Resolved jev_* calls and xd write dispatches can describe the same invocation; they must not be summed. Reading xd documentation is not invocation.
+Limit: Adoption counts are declared requests, not accepted jobs, provider successes, exhaustive opportunities or a substitution rate. Category labels are self-reported; unknown declarations stay unknown.
+Limit: Only explicit harness/source metadata identifies OMP tool observations; gate files mix harnesses. Scoped call IDs deduplicate adoption call/result events and direct/xd aliases; unidentified events are never deduplicated. Legacy usage fields remain raw overlapping observations.
+Limit: Semantic ready/review/error outcomes require an actual shared decision envelope. Transport successes do not establish semantic completion or correctness. Dropped events and window boundaries can leave calls/results unmatched.
+Limit: Native usage includes only authoritative source=session-file records; hook records are excluded even when populated. Session-file tailer replays cannot be deduplicated reliably without request IDs.
+Limit: Known native cost is a subtotal; missing charges are unknown, not zero. No counterfactual expensive-model calls avoided or dollar savings can be inferred.
+Limit: Gate cache reuse avoids repeated gate judgments, not expensive-model calls. Historical cached records do not identify the original judgment source.
+Limit: Latency includes measured fields only, per workflow/provider; unknown provider stays unknown. No duration is inferred from timestamps.
+Limit: Outcome totals describe annotation provenance, not deduplicated independent incidents or promotion-ready populations. Use jev_tune for policy-specific calibration; scores, proxies and provider agreement are not correctness probabilities. Accuracy remains unknown."###
+    let gl = got.lines()
+    let el = exp.lines()
+    assert gl.len() == el.len()
+    for i in 0..gl.len() {
+        assert gl[i] == el[i]
+    }
+}
+
+test "synthetic failure scan matches reference json and text" {
+    let st = new_failure_scan_state()
+    let since = parse_iso_ms("2026-01-02T00:00:00Z")
+    let s0 = r###"{"type":"session","id":"","cwd":"/synthetic"}
+{"type":"message","timestamp":"2026-01-02T11:30:00.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"exit code 9\ncommand not found: foo"}],"isError":true}}
+{"type":"message","timestamp":"2026-01-02T11:31:00.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"error: old"}],"isError":true}}
+"###
+    let d0 = session_doc_from_text("/x/sess-c.jsonl", s0)
+    scan_add_doc(mut st, "/x/sess-c.jsonl", d0, since)
+    let s1 = r###"{"type":"session","id":"sess-a","cwd":"/synthetic"}
+{"type":"message","timestamp":"2026-01-02T10:00:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"false"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:00:01.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"exit code 7\ncommand not found: foo"}],"isError":false}}
+{"type":"message","timestamp":"2026-01-02T10:01:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","arguments":{"path":"/x"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:01:01.000Z","message":{"role":"toolResult","toolName":"read","content":[{"type":"text","text":"permission denied"}],"isError":false}}
+{"type":"message","timestamp":"2026-01-02T10:02:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"x"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:02:01.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"plain output"}],"isError":true}}
+{"type":"message","timestamp":"2026-01-02T10:03:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"t"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:03:01.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"3 tests failed"}],"isError":false}}
+{"type":"message","timestamp":"2026-01-02T10:04:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"python","arguments":{"command":"x"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:04:01.000Z","message":{"role":"toolResult","toolName":"python","content":[{"type":"text","text":"ModuleNotFoundError: No module named x"}],"isError":false}}
+{"type":"message","timestamp":"2026-01-02T10:05:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"x"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:05:01.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"Error:\n  boom   happened"}],"isError":false}}
+{"type":"message","timestamp":"2026-01-02T10:06:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"x"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:06:01.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"connection refused while reaching http://localhost:1"}],"isError":true}}
+{"type":"message","timestamp":"2026-01-02T10:07:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"x"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:07:01.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"jev-gate blocked this command"}],"isError":true}}
+{"type":"message","timestamp":"2026-01-02T10:08:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"x"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:08:01.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"quota exceeded"}],"isError":true}}
+{"type":"message","timestamp":"2026-01-02T10:09:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"x"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:09:01.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"parse error: unexpected token"}],"isError":true}}
+{"type":"message","timestamp":"2026-01-02T10:10:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"x"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:10:01.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"timed out after 5s"}],"isError":true}}
+{"type":"message","timestamp":"2026-01-02T10:11:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"x"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:11:01.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"404 not found"}],"isError":true}}
+{not valid json
+{"type":"message","timestamp":"2026-01-02T10:12:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"x"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:12:01.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"assertion failed"}],"isError":true}}
+{"type":"message","timestamp":"2026-01-02T10:13:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"x"}}]}}
+{"type":"message","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"no timestamp failure"}],"isError":true}}
+"###
+    let d1 = session_doc_from_text("/x/sess-a.jsonl", s1)
+    scan_add_doc(mut st, "/x/sess-a.jsonl", d1, since)
+    let s2 = r###"{"type":"session","id":"sess-b","cwd":"/synthetic"}
+{"type":"message","timestamp":"2026-01-02T11:00:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"x"}}]}}
+{"type":"message","timestamp":"2026-01-02T11:00:01.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"exit code 8\ncommand not found: foo"}],"isError":false}}
+{"type":"message","timestamp":"2026-01-01T23:59:00.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"permission denied"}],"isError":true}}
+"###
+    let d2 = session_doc_from_text("/x/sess-b.jsonl", s2)
+    scan_add_doc(mut st, "/x/sess-b.jsonl", d2, since)
+    assert scan_json_output(st, 12) == r###"{
+  "scanned": 3,
+  "failures": 16,
+  "distinct": 14,
+  "repeated": 1,
+  "byKind": {
+    "missing_command": 3,
+    "unknown": 4,
+    "test_failure": 1,
+    "missing_dependency": 1,
+    "network": 1,
+    "blocked": 1,
+    "quota": 1,
+    "syntax": 1,
+    "timeout": 1,
+    "not_found": 1,
+    "assertion": 1
+  },
+  "top": [
+    {
+      "signature": "dc7f1bd307d85e3b",
+      "kind": "missing_command",
+      "count": 3,
+      "sessions": {},
+      "sample": "exit code 9 command not found: foo",
+      "sessionCount": 3
+    }
+  ]
+}"###
+    assert scan_text_output(st, .Some("2026-01-02T00:00:00Z"), 12, true, 0, "/synthetic/store.jsonl") == r###"3 transcripts scanned since 2026-01-02T00:00:00Z · 16 failures · 14 distinct signatures
+  by kind: unknown 4 · missing_command 3 · test_failure 1 · missing_dependency 1 · network 1 · blocked 1 · quota 1 · syntax 1 · timeout 1 · not_found 1 · assertion 1
+  1 signatures appeared in more than one session (dry run: nothing written)
+
+  the ones worth fixing, by how many sessions they have cost:
+      3 sessions ·    3 times · missing_command      exit code 9 command not found: foo
+        find the binary's real path (which/type) and use it, or install it
+
+  what a wake would now say: This exact failure has now happened 3 time(s) across 3 sessions since  (kind: missing_command). What has worked or is worth trying: find the binary's real path (which/type) and use it, or install it; check PATH in the shell the command actually ran in.
+"###
+    let recs = ""
+    for i in 0..st.records.len() {
+        recs.push(failure_record_json(st.records[i].clone()))
+        recs.push("\n")
+    }
+    assert recs == r###"{"signature":"dc7f1bd307d85e3b","kind":"missing_command","ts":"2026-01-02T11:30:00.000Z","session":"sess-c.jsonl"}
+{"signature":"9ebb34c4a22ff8aa","kind":"unknown","ts":"2026-01-02T11:31:00.000Z","session":"sess-c.jsonl"}
+{"signature":"dc7f1bd307d85e3b","kind":"missing_command","ts":"2026-01-02T10:00:01.000Z","session":"sess-a"}
+{"signature":"12aab7f1421e8320","kind":"unknown","ts":"2026-01-02T10:02:01.000Z","session":"sess-a"}
+{"signature":"2d197c1a885582d6","kind":"test_failure","ts":"2026-01-02T10:03:01.000Z","session":"sess-a"}
+{"signature":"3c7346bc57068fba","kind":"missing_dependency","ts":"2026-01-02T10:04:01.000Z","session":"sess-a"}
+{"signature":"fd6ec8a19451d68c","kind":"unknown","ts":"2026-01-02T10:05:01.000Z","session":"sess-a"}
+{"signature":"28e8d5b6d829c25f","kind":"network","ts":"2026-01-02T10:06:01.000Z","session":"sess-a"}
+{"signature":"b22782b6de3a61d1","kind":"blocked","ts":"2026-01-02T10:07:01.000Z","session":"sess-a"}
+{"signature":"7092e0687c721eaa","kind":"quota","ts":"2026-01-02T10:08:01.000Z","session":"sess-a"}
+{"signature":"ce332c9906853f82","kind":"syntax","ts":"2026-01-02T10:09:01.000Z","session":"sess-a"}
+{"signature":"f0481ed71a41a60c","kind":"timeout","ts":"2026-01-02T10:10:01.000Z","session":"sess-a"}
+{"signature":"77caec1c0d039202","kind":"not_found","ts":"2026-01-02T10:11:01.000Z","session":"sess-a"}
+{"signature":"57d095433eddb0c4","kind":"assertion","ts":"2026-01-02T10:12:01.000Z","session":"sess-a"}
+{"signature":"1d62cfd5320ceb2f","kind":"unknown","ts":"1970-01-01T00:00:00.000Z","session":"sess-a"}
+{"signature":"dc7f1bd307d85e3b","kind":"missing_command","ts":"2026-01-02T11:00:01.000Z","session":"sess-b"}
+"###
+}
+
+test "json serializer compact and pretty shapes" {
+    let pairs = Vec.new<(str, Json)>()
+    pairs.push(("a", jnum(1)))
+    let arr = Vec.new<Json>()
+    arr.push(Json.Str("x"))
+    arr.push(Json.Float(0.25))
+    arr.push(Json.Obj(Vec.new<(str, Json)>()))
+    pairs.push(("b", jarr(arr)))
+    pairs.push(("c", Json.Null))
+    let obj = jobj(pairs)
+    assert json_compact(obj) == "{\"a\":1,\"b\":[\"x\",0.25,{}],\"c\":null}"
+    assert json_pretty(obj) == "{\n  \"a\": 1,\n  \"b\": [\n    \"x\",\n    0.25,\n    {}\n  ],\n  \"c\": null\n}"
+    assert json_compact(Json.Float(24.0)) == "24"
+    assert json_compact(Json.Bool(true)) == "true"
+    assert json_compact(Json.Int(-7)) == "-7"
+    assert json_escape_text("a\"b\n\t\u{1}") == "\"a\\\"b\\n\\t\\u0001\""
+    assert json_escape_text("ünïcode") == "\"ünïcode\""
+}
+
+test "iso timestamp parsing and formatting" {
+    let ms = parse_iso_ms("2026-01-02T03:04:05.678Z") ?? 0
+    assert format_iso_ms(ms) == "2026-01-02T03:04:05.678Z"
+    assert format_iso_ms(parse_iso_ms("2026-01-02T03:04:05Z") ?? 0) == "2026-01-02T03:04:05.000Z"
+    assert format_iso_ms(parse_iso_ms("2026-01-02T03:04:05.100Z") ?? 0) == "2026-01-02T03:04:05.100Z"
+    assert parse_iso_ms("not-a-date") is .None
+    assert parse_iso_ms("2026-01-02") is .None
+    let num = std.json.Value.parse("1767323045678") ?? .Null
+    assert parse_timestamp_value(num) is .Some(1767323045678)
+    assert format_iso_ms(1767323045678) == "2026-01-02T03:04:05.678Z"
+    let strv = std.json.Value.parse("\"2026-01-02T03:04:05.678Z\"") ?? .Null
+    assert parse_timestamp_value(strv) is .Some(1767323045678)
+    let bad = std.json.Value.parse("9007199254740992") ?? .Null
+    assert parse_timestamp_value(bad) is .None
+}
+
+test "usage argument defaults and variants" {
+    let def = parse_usage_arguments([], "agent", "/work")
+    assert def.error is .None && !def.args.help && !def.args.json
+    assert def.args.hours == 24.0
+    assert def.args.agent_dir == "/work/agent"
+    let def2 = parse_usage_arguments([], "../agent", "/work/sub")
+    assert def2.args.agent_dir == "/work/agent"
+    let a = parse_usage_arguments(["--hours", "12.5", "--json", "--agent-dir", "logs"], "/def", "/work")
+    assert a.error is .None && a.args.hours == 12.5 && a.args.json && a.args.agent_dir == "/work/logs"
+    let b = parse_usage_arguments(["--hours24"], "/def", "/work")
+    assert b.error is .None && b.args.hours == 24.0
+    let c = parse_usage_arguments(["--hours=6"], "/def", "/work")
+    assert c.error is .None && c.args.hours == 6.0
+    let d = parse_usage_arguments(["--hours=.5"], "/def", "/work")
+    assert d.error is .None && d.args.hours == 0.5
+    let e = parse_usage_arguments(["--agent-dir=/abs/dir"], "/def", "/work")
+    assert e.error is .None && e.args.agent_dir == "/abs/dir"
+    let h = parse_usage_arguments(["--help"], "/def", "/work")
+    assert h.error is .None && h.args.help
+}
+
+test "usage argument errors are exact and secret safe" {
+    let missing_h = parse_usage_arguments(["--hours"], "/def", "/work")
+    assert missing_h.error is .Some("--hours requires a positive number")
+    let zero = parse_usage_arguments(["--hours", "0"], "/def", "/work")
+    assert zero.error is .Some("--hours requires a positive number")
+    let neg = parse_usage_arguments(["--hours", "-1"], "/def", "/work")
+    assert neg.error is .Some("--hours requires a positive number")
+    let exp = parse_usage_arguments(["--hours", "1e2"], "/def", "/work")
+    assert exp.error is .Some("--hours requires a positive number")
+    let dot = parse_usage_arguments(["--hours", "."], "/def", "/work")
+    assert dot.error is .Some("--hours requires a positive number")
+    let no_dir = parse_usage_arguments(["--agent-dir"], "/def", "/work")
+    assert no_dir.error is .Some("--agent-dir requires a path")
+    let flag_dir = parse_usage_arguments(["--agent-dir", "--json"], "/def", "/work")
+    assert flag_dir.error is .Some("--agent-dir requires a path")
+    let unk = parse_usage_arguments(["--bogus"], "/def", "/work")
+    assert unk.error is .Some("unknown argument; use --help for usage")
+    assert usage_help_text().starts_with("Usage: jev-usage-cli.ts [--hours 24 | --hours24] [--json] [--agent-dir PATH]\n\n")
+    assert usage_help_text().ends_with("without independent evidence.\n")
+}
+
+test "category sanitizes untrusted labels" {
+    assert category(.None) == "unknown"
+    assert category(.Some("openai")) == "openai"
+    assert category(.Some("My Model-1.0 / x_y")) == "My Model-1.0 / x_y"
+    assert category(.Some("Bad!")) == "unknown"
+    assert category(.Some("-leading")) == "unknown"
+    assert category(.Some("has..dots")) == "unknown"
+    assert category(.Some("path /home/user")) == "unknown"
+    assert category(.Some("path /tmp/x")) == "unknown"
+    assert category(.Some("sk-key")) == "unknown"
+    assert category(.Some("AKIAKEY")) == "unknown"
+    assert category(.Some("my token")) == "unknown"
+    let long = ""
+    for _ in 0..101 {
+        long.push("a")
+    }
+    assert category(.Some(long)) == "unknown"
+}
+
+test "failure classification covers all kinds in order" {
+    assert classify_failure("jev-gate refused this command") == "blocked"
+    assert classify_failure("This block is final") == "blocked"
+    assert classify_failure("insufficient quota for provider") == "quota"
+    assert classify_failure("ModuleNotFoundError: No module named x") == "missing_dependency"
+    assert classify_failure("package foo not found") == "missing_dependency"
+    assert classify_failure("command not found: foo") == "missing_command"
+    assert classify_failure("no such file or directory: /usr/bin/foo") == "missing_command"
+    assert classify_failure("EACCES reading file") == "permission"
+    assert classify_failure("ECONNREFUSED to localhost") == "network"
+    assert classify_failure("deadline exceeded while waiting") == "timeout"
+    assert classify_failure("SyntaxError: unexpected token") == "syntax"
+    assert classify_failure("AssertionError: expected 1 got 2") == "assertion"
+    assert classify_failure("expected 1 received 2") == "assertion"
+    assert classify_failure("not ok 7 - example") == "assertion"
+    assert classify_failure("3 tests failed") == "test_failure"
+    assert classify_failure("failing tests in suite") == "test_failure"
+    assert classify_failure("404 not found") == "not_found"
+    assert classify_failure("no such table: users") == "not_found"
+    assert classify_failure("everything is mysteriously broken") == "unknown"
+}
+
+test "recovery hints and pattern note" {
+    assert recovery_hints("quota").len() == 1
+    assert recovery_hints("unknown").len() == 2
+    assert recovery_hints("network")[0] == "check the service is up before retrying (curl the health endpoint)"
+    assert pattern_note(.None, 3) == ""
+    let p2 = FailurePattern {
+        signature: "s", kind: "permission", first_seen: "2026-01-02T01:00:00Z",
+        last_seen: "2026-01-03T01:00:00Z", count: 2, sessions: 2, last_session: "x",
+    }
+    assert pattern_note(.Some(p2), 3) == ""
+    let p3 = FailurePattern {
+        signature: "s", kind: "permission", first_seen: "2026-01-02T01:00:00Z",
+        last_seen: "2026-01-03T01:00:00Z", count: 4, sessions: 3, last_session: "x",
+    }
+    assert pattern_note(.Some(p3), 3) == "This exact failure has now happened 4 time(s) across 3 sessions since 2026-01-02 (kind: permission). What has worked or is worth trying: run the read with the right user or fix the file mode; never chmod -R 777; check whether the path is read-only by design (a mount, a generated file)."
+    let p4 = FailurePattern {
+        signature: "s", kind: "quota", first_seen: "", last_seen: "",
+        count: 3, sessions: 3, last_session: "",
+    }
+    assert pattern_note(.Some(p4), 3) == "This exact failure has now happened 3 time(s) across 3 sessions since  (kind: quota). What has worked or is worth trying: this is an account or provider limit: stop and report it, retries cannot fix it."
+}
+
+test "failure normalization and signatures" {
+    assert normalize_failure("Error   123 at abcdef012345\nline") == "Error # at abcdef# line"
+    assert normalize_failure("deadbeefcafe") == "#"
+    assert normalize_failure("  a   b  ") == "a b"
+    assert failure_signature("same 12") == failure_signature("same 34")
+    assert failure_signature("command not found") == "904434f799a130f1"
+    assert failure_signature("exit code 7\ncommand not found: foo").len() == 16
+}
+
+test "failure markers accept symptoms and reject prose" {
+    assert is_failure_text("exit code 1")
+    assert is_failure_text("exited with status: 2")
+    assert is_failure_text("3 tests failed")
+    assert is_failure_text("AssertionError: x")
+    assert is_failure_text("Traceback (most recent call last):")
+    assert is_failure_text("panic: boom")
+    assert is_failure_text("  error: bad")
+    assert is_failure_text("FATAL issue")
+    assert is_failure_text("command not found")
+    assert is_failure_text("ECONNREFUSED")
+    assert is_failure_text("line one\nnot ok 5")
+    assert !is_failure_text("✓ Recorded failure in patterns")
+    assert !is_failure_text("all good")
+    assert !is_failure_text("exit code 0")
+    assert !is_failure_text("read of changelog fixed a failure")
+}
+
+test "session parsing extracts typed events and scopes failures" {
+    let raw = r###"{"type":"session","id":"sess-z","cwd":"/x"}
+{"type":"message","timestamp":"2026-01-02T10:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}
+{"type":"message","timestamp":"2026-01-02T10:00:01.000Z","message":{"role":"assistant","content":[{"type":"thinking"},{"type":"text","text":"answer"},{"type":"toolCall","name":"bash","arguments":{"command":"false"}}]}}
+{"type":"message","timestamp":"2026-01-02T10:00:02.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"all good"}],"isError":false}}
+{"type":"message","timestamp":"2026-01-02T10:00:03.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"plain"}],"isError":true}}
+{"type":"message","timestamp":"2026-01-02T10:00:04.000Z","message":{"role":"toolResult","toolName":"read","content":[{"type":"text","text":"permission denied"}],"isError":false}}
+{"type":"message","timestamp":"2026-01-02T10:00:05.000Z","message":{"role":"toolResult","toolName":"python","content":[{"type":"text","text":"error: boom"}],"isError":false}}
+{"type":"message","timestamp":"2026-01-02T10:00:06.000Z","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"permission denied"}],"isError":false}}
+{"type":"custom","customType":"session_compact"}
+{broken
+"###
+    let doc = session_doc_from_text("/tmp/s.jsonl", raw)
+    assert doc.id == "sess-z"
+    assert doc.events.len() == 10
+    assert doc.events[0].kind == "user" && doc.events[0].text == "hello"
+    assert doc.events[1].kind == "thinking"
+    assert doc.events[2].kind == "assistant" && doc.events[2].text == "answer"
+    assert doc.events[3].kind == "toolCall" && doc.events[3].tool == .Some("bash")
+    assert doc.events[9].kind == "compaction"
+    let failures = failure_events(doc)
+    assert failures.len() == 3
+    assert failures[0].ts > 0 && failures[0].is_error
+    assert failures[1].tool is .Some("python")
+    assert failures[2].text == "permission denied"
+    assert is_execution_tool(.Some("bash")) && !is_execution_tool(.Some("read")) && !is_execution_tool(.None)
+}
+
+test "failure scan edge cases and store line" {
+    let st = new_failure_scan_state()
+    let s1 = SessionEvent { index: 0, ts: 100, iso: "x", kind: "toolResult", tool: .Some("bash"), text: "command 12 not found\nwith\t space", is_error: false }
+    scan_add_event(mut st, "s1", s1, .None)
+    let s2 = SessionEvent { index: 1, ts: 0, iso: "", kind: "toolResult", tool: .Some("bash"), text: "command 34 not found\nwith\t space", is_error: true }
+    scan_add_event(mut st, "s1", s2, .Some(500))
+    assert st.observed.len() == 1
+    assert st.observed[0].count == 2
+    assert st.observed[0].sessions.len() == 1
+    assert st.observed[0].sample == "command 12 not found with space"
+    assert st.observed[0].kind == "not_found"
+    let s3 = SessionEvent { index: 2, ts: 600, iso: "x", kind: "toolResult", tool: .Some("bash"), text: "timed out after 1", is_error: true }
+    scan_add_event(mut st, "s2", s3, .Some(500))
+    assert st.observed.len() == 2
+    let repeated = repeated_failures(st.observed)
+    assert repeated.len() == 0
+    let text = scan_text_output(st, .None, 12, true, 0, "/x")
+    assert text.starts_with("0 transcripts scanned · 3 failures · 2 distinct signatures")
+    assert text.contains("0 signatures appeared in more than one session (dry run: nothing written)")
+    let st2 = new_failure_scan_state()
+    let s4 = SessionEvent { index: 0, ts: 100, iso: "x", kind: "toolResult", tool: .Some("bash"), text: "x", is_error: true }
+    scan_add_event(mut st2, "s1", s4, .None)
+    assert scan_text_output(st2, .None, 12, false, 4, "/synthetic/patterns.jsonl").contains("(store: 4 patterns in /synthetic/patterns.jsonl)")
+    assert scan_text_output(st2, .Some("2026-01-02T00:00:00Z"), 12, true, 0, "/x").starts_with("0 transcripts scanned since 2026-01-02T00:00:00Z · 1 failures · 1 distinct signatures")
+}
+
+test "failure pattern store parsing folds rows" {
+    let raw = r###"{"signature":"s1","kind":"network","ts":"2026-01-02T00:00:00Z","session":"a"}
+{"signature":"s1","kind":"timeout","ts":"2026-01-03T00:00:00Z","session":"b"}
+{"signature":"s1","kind":"timeout","ts":"2026-01-01T00:00:00Z","session":"b"}
+{"signature":"s2","ts":"","session":""}
+not json
+{"kind":"missing"}
+
+"###
+    let patterns = patterns_from_text(raw)
+    assert patterns.len() == 2
+    assert patterns[0].signature == "s1"
+    assert patterns[0].count == 3
+    assert patterns[0].sessions == 2
+    assert patterns[0].first_seen == "2026-01-01T00:00:00Z"
+    assert patterns[0].last_seen == "2026-01-03T00:00:00Z"
+    assert patterns[0].last_session == "b"
+    assert patterns[0].kind == "timeout"
+    assert patterns[1].signature == "s2" && patterns[1].kind == "unknown"
+    assert patterns[1].sessions == 1
+}
+
+test "failure record json and scan arguments" {
+    let rec = FailureRecord { signature: "sig", kind: "network", ts_ms: 1767323045678, session: "sess" }
+    assert failure_record_json(rec) == "{\"signature\":\"sig\",\"kind\":\"network\",\"ts\":\"2026-01-02T03:04:05.678Z\",\"session\":\"sess\"}"
+    let def = parse_scan_arguments([], "agent", "/work")
+    assert !def.dry_run && !def.json && !def.help
+    assert def.limit_sessions == 200 && def.top == 12
+    assert def.agent_dir == "/work/agent"
+    assert def.since_raw is .None && def.since_ts is .None
+    let a = parse_scan_arguments(["--dry-run", "--json", "--since", "2026-01-02T00:00:00Z", "--limit-sessions", "5", "--top", "3", "--agent-dir", "logs"], "/def", "/work")
+    assert a.dry_run && a.json && !a.help
+    assert a.limit_sessions == 5 && a.top == 3
+    assert a.agent_dir == "/work/logs"
+    assert a.since_raw is .Some("2026-01-02T00:00:00Z")
+    assert a.since_ts is .Some(1767312000000)
+    let b = parse_scan_arguments(["--since=bad", "--top=0", "--limit-sessions=abc", "--help"], "/def", "/work")
+    assert b.help && b.since_raw is .Some("bad") && b.since_ts is .None
+    assert b.top == 0 && b.limit_sessions == 0
+    assert scan_usage_text() == "usage: failure-patterns-scan.ts [--dry-run] [--since <ISO>] [--limit-sessions N] [--top N] [--json]\n"
+    assert wrapper_help_text().contains("failure-scan")
+}
+
+test "adoption metadata validation and observation" {
+    let valid_task = std.json.Value.parse("{\"tasks\":[{\"work_kind\":\"implement\"},{\"work_kind\":\"implement\"},{\"work_kind\":\"synthesize\"}]}") ?? .Null
+    match observe_adoption(.Some("task"), valid_task) {
+        .Some(m) => {
+            assert m.mode == "generative"
+            assert m.item_count == 3 && m.work_kinds.len() == 2
+            assert m.work_kinds[0] == "implement" && m.work_kinds[1] == "synthesize"
+        },
+        .None => assert false,
+    }
+    let mixed_task = std.json.Value.parse("{\"tasks\":[{\"work_kind\":\"implement\"}],\"work_kind\":\"implement\"}") ?? .Null
+    match observe_adoption(.Some("task"), mixed_task) {
+        .Some(m) => assert m.mode == "unknown",
+        .None => assert false,
+    }
+    let decision_job = std.json.Value.parse("{\"decision_job\":\"{\\\"kind\\\":\\\"rank\\\"}\"}") ?? .Null
+    match observe_adoption(.Some("task"), decision_job) {
+        .Some(m) => assert m.mode == "decision" && m.decision_kind is .Some("rank"),
+        .None => assert false,
+    }
+    let bad_job = std.json.Value.parse("{\"decision_job\":\"{\\\"kind\\\":\\\"nope\\\"}\",\"extra\":1}") ?? .Null
+    match observe_adoption(.Some("task"), bad_job) {
+        .Some(m) => assert m.mode == "unknown",
+        .None => assert false,
+    }
+    let work_write = std.json.Value.parse("{\"content\":\"{\\\"job_json\\\":\\\"{\\\\\\\"kind\\\\\\\":\\\\\\\"verify\\\\\\\"}\\\"}\"}") ?? .Null
+    match observe_adoption(.Some("write"), work_write) {
+        .Some(m) => assert m.mode == "unknown",
+        .None => assert true,
+    }
+    let batch = std.json.Value.parse("{}") ?? .Null
+    match observe_adoption(.Some("jev_batch"), batch) {
+        .Some(m) => assert m.mode == "decision" && m.decision_kind is .Some("classify"),
+        .None => assert false,
+    }
+    match observe_adoption(.Some("jev_ask"), batch) {
+        .Some(m) => assert m.mode == "decision" && m.decision_kind is .None,
+        .None => assert false,
+    }
+    assert observe_adoption(.Some("read"), batch) is .None
+    let xd = std.json.Value.parse("{\"path\":\"xd://jev_verify\"}") ?? .Null
+    assert adoption_target(.Some("write"), xd) is .Some("jev_verify")
+    assert adoption_target(.Some("write"), std.json.Value.parse("{\"path\":\"xd://other\"}") ?? .Null) is .None
+    assert adoption_tool_name(.Some("functions.jev_ask")) is .Some("jev_ask")
+    assert adoption_tool_name(.Some("functions.bad")) is .None
+}
+
+test "adoption metadata reader rejects malformed declarations" {
+    let ok_unknown = read_adoption(std.json.Value.parse("{\"version\":1,\"mode\":\"unknown\"}") ?? .Null)
+    assert ok_unknown is .Some(_)
+    assert read_adoption(std.json.Value.parse("{\"version\":1,\"mode\":\"unknown\",\"x\":1}") ?? .Null) is .None
+    assert read_adoption(std.json.Value.parse("{\"version\":2,\"mode\":\"unknown\"}") ?? .Null) is .None
+    assert read_adoption(std.json.Value.parse("{\"version\":1,\"mode\":\"decision\"}") ?? .Null) is .Some(_)
+    assert read_adoption(std.json.Value.parse("{\"version\":1,\"mode\":\"decision\",\"decisionKind\":\"rank\"}") ?? .Null) is .Some(_)
+    assert read_adoption(std.json.Value.parse("{\"version\":1,\"mode\":\"decision\",\"decisionKind\":\"bad\"}") ?? .Null) is .None
+    assert read_adoption(std.json.Value.parse("{\"version\":1,\"mode\":\"decision\",\"workKinds\":[\"implement\"]}") ?? .Null) is .None
+    let g1 = read_adoption(std.json.Value.parse("{\"version\":1,\"mode\":\"generative\",\"workKinds\":[\"implement\",\"synthesize\"],\"itemCount\":3}") ?? .Null)
+    assert g1 is .Some(_)
+    assert read_adoption(std.json.Value.parse("{\"version\":1,\"mode\":\"generative\",\"workKinds\":[\"implement\",\"implement\"],\"itemCount\":3}") ?? .Null) is .None
+    assert read_adoption(std.json.Value.parse("{\"version\":1,\"mode\":\"generative\",\"workKinds\":[\"implement\"],\"itemCount\":0}") ?? .Null) is .None
+    assert read_adoption(std.json.Value.parse("{\"version\":1,\"mode\":\"generative\",\"workKinds\":[],\"itemCount\":1}") ?? .Null) is .None
+    assert read_adoption(std.json.Value.parse("{\"version\":1,\"mode\":\"generative\",\"workKinds\":[\"implement\"],\"itemCount\":1.5}") ?? .Null) is .None
+}
+
+test "decision envelope status observation" {
+    let ready = "{\"kind\":\"classify\",\"decisionId\":\"d\",\"inputDigest\":\"h\",\"allowedUses\":[],\"identities\":[],\"reviewReasons\":[],\"payload\":{},\"status\":\"ready\",\"needsReview\":false}"
+    let p = std.json.Value.parse(ready) ?? .Null
+    assert observe_decision_status(p) is .Some("ready")
+    let mismatch = std.json.Value.parse("{\"kind\":\"classify\",\"decisionId\":\"d\",\"inputDigest\":\"h\",\"allowedUses\":[],\"identities\":[],\"reviewReasons\":[],\"payload\":{},\"status\":\"ready\",\"needsReview\":true}") ?? .Null
+    assert observe_decision_status(mismatch) is .None
+    let wrapped = std.json.Value.parse("{\"details\":{\"kind\":\"verify\",\"decisionId\":\"d\",\"inputDigest\":\"h\",\"allowedUses\":[],\"identities\":[],\"reviewReasons\":[],\"payload\":{},\"status\":\"review\",\"needsReview\":true}}") ?? .Null
+    assert observe_decision_status(wrapped) is .Some("review")
+    let text_wrapped = std.json.Value.parse("{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"kind\\\":\\\"rank\\\",\\\"decisionId\\\":\\\"d\\\",\\\"inputDigest\\\":\\\"h\\\",\\\"allowedUses\\\":[],\\\"identities\\\":[],\\\"reviewReasons\\\":[],\\\"payload\\\":{},\\\"status\\\":\\\"error\\\",\\\"needsReview\\\":true}\"}]}") ?? .Null
+    assert observe_decision_status(text_wrapped) is .Some("error")
+}
+
+test "empty usage report shape and missing sources" {
+    let st = new_usage_state(24.0, parse_iso_ms("2026-01-01T00:00:00Z") ?? 0, parse_iso_ms("2026-01-02T00:00:00Z") ?? 0)
+    for name in SOURCE_ORDER {
+        apply_source_text(mut st, name, "missing", .None)
+    }
+    let report = build_usage_json(mut st)
+    assert json_compact(json_obj_child(report, "window")) == "{\"hours\":24,\"start\":\"2026-01-01T00:00:00.000Z\",\"end\":\"2026-01-02T00:00:00.000Z\",\"inclusive\":true,\"observedFirst\":null,\"observedLast\":null}"
+    assert json_compact(json_obj_child(report, "sources")) == "{\"gate\":{\"status\":\"missing\",\"lines\":0,\"malformed\":0,\"invalidTimestamp\":0,\"inWindow\":0,\"observedFirst\":null,\"observedLast\":null},\"reflex\":{\"status\":\"missing\",\"lines\":0,\"malformed\":0,\"invalidTimestamp\":0,\"inWindow\":0,\"observedFirst\":null,\"observedLast\":null},\"turn\":{\"status\":\"missing\",\"lines\":0,\"malformed\":0,\"invalidTimestamp\":0,\"inWindow\":0,\"observedFirst\":null,\"observedLast\":null},\"verification\":{\"status\":\"missing\",\"lines\":0,\"malformed\":0,\"invalidTimestamp\":0,\"inWindow\":0,\"observedFirst\":null,\"observedLast\":null},\"decisionWork\":{\"status\":\"missing\",\"lines\":0,\"malformed\":0,\"invalidTimestamp\":0,\"inWindow\":0,\"observedFirst\":null,\"observedLast\":null},\"observability\":{\"status\":\"missing\",\"lines\":0,\"malformed\":0,\"invalidTimestamp\":0,\"inWindow\":0,\"observedFirst\":null,\"observedLast\":null},\"ledger\":{\"status\":\"missing\",\"lines\":0,\"malformed\":0,\"invalidTimestamp\":0,\"inWindow\":0,\"observedFirst\":null,\"observedLast\":null},\"labels\":{\"status\":\"missing\",\"lines\":0,\"malformed\":0,\"invalidTimestamp\":0,\"inWindow\":0,\"observedFirst\":null,\"observedLast\":null}}"
+    assert json_compact(json_obj_child(report, "adoption")) == "{\"version\":1,\"cohort\":\"captured declared requests, not exhaustive eligibility\",\"calls\":{\"observed\":0,\"identified\":0,\"unidentified\":0,\"decision\":0,\"decisionKinds\":{\"classify\":0,\"rank\":0,\"verify\":0,\"unspecified\":0},\"generative\":0,\"generativeItems\":0,\"generativeCategoryCalls\":{\"investigate\":0,\"implement\":0,\"synthesize\":0},\"unknown\":0,\"byHarness\":{}},\"results\":{\"matched\":0,\"unmatched\":0,\"unidentified\":0,\"transport\":{\"successes\":0,\"errors\":0,\"unknown\":0},\"decisions\":{\"ready\":0,\"review\":0,\"error\":0,\"unknown\":0},\"decisionTransportErrors\":0},\"diagnostics\":{\"duplicateCalls\":0,\"duplicateResults\":0,\"overlappingAliasCalls\":0,\"conflictingCalls\":0,\"conflictingResults\":0,\"missingResultCalls\":0,\"invalidMetadata\":0,\"missingCallIds\":0,\"missingScopes\":0,\"unattributedWriteResults\":0,\"deliverySummaries\":0,\"unidentifiedDeliverySummaries\":0,\"reportedDroppedPosts\":0},\"exhaustiveOpportunityCount\":null,\"adoptionRate\":null}"
+}
+
+test "pattern store path override trims and falls back" {
+    assert patterns_path_from(.None, "/agent") == "/agent/jev-reflex/failure-patterns.jsonl"
+    assert patterns_path_from(.Some("   "), "/agent") == "/agent/jev-reflex/failure-patterns.jsonl"
+    assert patterns_path_from(.Some(" /custom/store.jsonl "), "/agent") == "/custom/store.jsonl"
+}

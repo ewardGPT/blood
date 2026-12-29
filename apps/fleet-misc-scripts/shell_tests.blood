@@ -1,0 +1,103 @@
+namespace fleet_misc_scripts_tests
+
+priv fn split_ok(input: str) -> Vec<str> {
+    match fleet_misc_scripts.shlex_split(input) {
+        .Ok(parts) => parts,
+        .Err(_) => Vec.new<str>(),
+    }
+}
+
+test "shlex_split matches Python posix quoting and escapes" {
+    assert split_ok("").len() == 0
+    assert split_ok("   ").len() == 0
+    let basic = split_ok("a  b\tc")
+    assert basic.len() == 3
+    assert basic[0] == "a"
+    assert basic[1] == "b"
+    assert basic[2] == "c"
+    let quoted = split_ok("\"a b\" 'c d' e")
+    assert quoted.len() == 3
+    assert quoted[0] == "a b"
+    assert quoted[1] == "c d"
+    assert quoted[2] == "e"
+    let joined = split_ok("a\"b\"c")
+    assert joined.len() == 1
+    assert joined[0] == "abc"
+    let escaped = split_ok("a\\ b '\"x\"'")
+    assert escaped.len() == 2
+    assert escaped[0] == "a b"
+    assert escaped[1] == "\"x\""
+    let empty = split_ok("\"\" ''")
+    assert empty.len() == 2
+    assert empty[0] == ""
+    assert empty[1] == ""
+    let double_escape = split_ok("\"a\\\"b\" \"a\\b\"")
+    assert double_escape[0] == "a\"b"
+    assert double_escape[1] == "a\\b"
+    let special = split_ok("k=\"hello world\" x=1")
+    assert special[0] == "k=hello world"
+    assert special[1] == "x=1"
+}
+
+test "shlex_split returns errors like Python shlex" {
+    match fleet_misc_scripts.shlex_split("\"unclosed") {
+        .Ok(_) => assert false,
+        .Err(message) => assert message == "No closing quotation",
+    }
+    match fleet_misc_scripts.shlex_split("trailing\\") {
+        .Ok(_) => assert false,
+        .Err(message) => assert message == "No escaped character",
+    }
+}
+
+test "shlex_quote quotes only unsafe values" {
+    assert fleet_misc_scripts.shlex_quote("abc-1_2/3.4:5,6+7=8%9@0") == "abc-1_2/3.4:5,6+7=8%9@0"
+    assert fleet_misc_scripts.shlex_quote("") == "''"
+    assert fleet_misc_scripts.shlex_quote("hello world") == "'hello world'"
+    assert fleet_misc_scripts.shlex_quote("a'b") == "'a'\"'\"'b'"
+    assert fleet_misc_scripts.shlex_quote("$$HOME") == "'$$HOME'"
+}
+
+test "split_lines_py drops trailing final newline and handles CRLF" {
+    let a = fleet_misc_scripts.split_lines_py("a\nb\n")
+    assert a.len() == 2
+    assert a[0] == "a"
+    assert a[1] == "b"
+    let b = fleet_misc_scripts.split_lines_py("a\r\nb\rc\n")
+    assert b.len() == 3
+    assert b[0] == "a"
+    assert b[1] == "b"
+    assert b[2] == "c"
+    assert fleet_misc_scripts.split_lines_py("").len() == 0
+    let blanks = fleet_misc_scripts.split_lines_py("\n\n")
+    assert blanks.len() == 2
+    assert blanks[0] == ""
+}
+
+test "csv_field matches Python csv writer quoting" {
+    assert fleet_misc_scripts.csv_field("plain") == "plain"
+    assert fleet_misc_scripts.csv_field("a,b") == "\"a,b\""
+    assert fleet_misc_scripts.csv_field("say \"hi\"") == "\"say \"\"hi\"\"\""
+    assert fleet_misc_scripts.csv_field("line\nbreak") == "\"line\nbreak\""
+}
+
+test "env store preserves first insertion position and updates values" {
+    let store = fleet_misc_scripts.env_store_new()
+    fleet_misc_scripts.env_set(mut store, "B", "2")
+    fleet_misc_scripts.env_set(mut store, "A", "1")
+    fleet_misc_scripts.env_set(mut store, "B", "3")
+    assert fleet_misc_scripts.env_len(store) == 2
+    assert fleet_misc_scripts.env_get(store, "A") == .Some("1")
+    assert fleet_misc_scripts.env_get(store, "B") == .Some("3")
+    fleet_misc_scripts.env_set_default(mut store, "A", "9")
+    assert fleet_misc_scripts.env_get(store, "A") == .Some("1")
+    let sorted = fleet_misc_scripts.env_sorted_pairs(store)
+    assert sorted[0].name == "A"
+    assert sorted[1].name == "B"
+}
+
+test "numeric formatting helpers mirror Python padding and signs" {
+    assert fleet_misc_scripts.fmt_signed_fixed1(-13.333) == "-13.3"
+    assert fleet_misc_scripts.fmt_signed_fixed1(0.0) == "+0.0"
+    assert fleet_misc_scripts.pad_left_spaces("7", 3) == "  7"
+}

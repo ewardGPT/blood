@@ -1,0 +1,181 @@
+namespace fleet_jev_policy
+
+// Small JSON tree used for exact 2-space and compact rendering of report output.
+pub enum Json {
+    Null
+    Bool(bool)
+    UInt(u64)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Arr(Vec<Json>)
+    Obj(Vec<(str, Json)>)
+}
+
+pub fn json_escape_text(s: str) -> str {
+    let out = "\""
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' || b < 0x20 {
+            if i > run_start {
+                out.push(s[run_start..i])
+            }
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == 0x08 {
+                out.push("\\b")
+            } else if b == 0x0c {
+                out.push("\\f")
+            } else if b == 0x0a {
+                out.push("\\n")
+            } else if b == 0x0d {
+                out.push("\\r")
+            } else if b == 0x09 {
+                out.push("\\t")
+            } else {
+                let hex = "0123456789abcdef"
+                let hi: u64 = (b >> 4).to_u64()
+                let lo: u64 = (b & 0x0f).to_u64()
+                out.push("\\u00")
+                out.push(hex[hi..hi + 1])
+                out.push(hex[lo..lo + 1])
+            }
+            run_start = i + 1
+        }
+        i += 1
+    }
+    if run_start < s.len() {
+        out.push(s[run_start..])
+    }
+    out.push("\"")
+    out
+}
+
+pub fn json_float_text(x: f64) -> str {
+    if x != x {
+        return "null"
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, x)
+    out
+}
+
+priv fn json_push_indent(mut out: str, depth: u64) {
+    for _ in 0..depth {
+        out.push("  ")
+    }
+}
+
+priv fn json_render(mut out: str, j: Json, pretty: bool, depth: u64) {
+    match j {
+        .Null => out.push("null"),
+        .Bool(v) => out.push(if v { "true" } else { "false" }),
+        .UInt(v) => std.text.push_u64(mut out, v),
+        .Int(v) => std.text.push_i64(mut out, v),
+        .Float(v) => out.push(json_float_text(v)),
+        .Str(v) => out.push(json_escape_text(v)),
+        .Arr(items) => {
+            if items.len() == 0 {
+                out.push("[]")
+            } else if !pretty {
+                out.push("[")
+                for i in 0..items.len() {
+                    if i > 0 { out.push(",") }
+                    json_render(mut out, items[i].clone(), false, depth + 1)
+                }
+                out.push("]")
+            } else {
+                out.push("[\n")
+                for i in 0..items.len() {
+                    if i > 0 { out.push(",\n") }
+                    json_push_indent(mut out, depth + 1)
+                    json_render(mut out, items[i].clone(), true, depth + 1)
+                }
+                out.push("\n")
+                json_push_indent(mut out, depth)
+                out.push("]")
+            }
+        },
+        .Obj(pairs) => {
+            if pairs.len() == 0 {
+                out.push("{}")
+            } else if !pretty {
+                out.push("{")
+                for i in 0..pairs.len() {
+                    if i > 0 { out.push(",") }
+                    out.push(json_escape_text(pairs[i].0))
+                    out.push(":")
+                    json_render(mut out, pairs[i].1.clone(), false, depth + 1)
+                }
+                out.push("}")
+            } else {
+                out.push("{\n")
+                for i in 0..pairs.len() {
+                    if i > 0 { out.push(",\n") }
+                    json_push_indent(mut out, depth + 1)
+                    out.push(json_escape_text(pairs[i].0))
+                    out.push(": ")
+                    json_render(mut out, pairs[i].1.clone(), true, depth + 1)
+                }
+                out.push("\n")
+                json_push_indent(mut out, depth)
+                out.push("}")
+            }
+        },
+    }
+}
+
+pub fn json_compact(j: Json) -> str {
+    let out = ""
+    json_render(mut out, j, false, 0)
+    out
+}
+
+pub fn json_pretty(j: Json) -> str {
+    let out = ""
+    json_render(mut out, j, true, 0)
+    out
+}
+
+pub fn jstr(s: str) -> Json {
+    Json.Str(s.clone())
+}
+
+pub fn jnum(n: u64) -> Json {
+    Json.UInt(n)
+}
+
+pub fn jint(n: i64) -> Json {
+    Json.Int(n)
+}
+
+pub fn jfloat(x: f64) -> Json {
+    Json.Float(x)
+}
+
+pub fn jbool(b: bool) -> Json {
+    Json.Bool(b)
+}
+
+pub fn jnull() -> Json {
+    Json.Null
+}
+
+pub fn jobj(move pairs: Vec<(str, Json)>) -> Json {
+    Json.Obj(pairs)
+}
+
+pub fn jarr(move items: Vec<Json>) -> Json {
+    Json.Arr(items)
+}
+
+pub fn jpair(k: str, move v: Json) -> (str, Json) {
+    (k.clone(), v)
+}

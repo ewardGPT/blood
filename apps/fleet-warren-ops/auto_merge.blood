@@ -1,0 +1,271 @@
+/// Pure rules, request builders and response parsers for `warren-auto-merge`.
+namespace fleet_warren_ops
+
+pub const MECHANICAL_TITLE_PREFIX: str = "chore(warren): "
+pub const SEEDS_PREFIX: str = ".seeds/"
+pub const GITHUB_TIMEOUT_MS: u64 = 60_000
+pub const REFRESH_TIMEOUT_MS: u64 = 120_000
+
+@derive(Copy, Eq, Show)
+pub enum HttpMethodKind {
+    Get
+    Put
+    Post
+}
+
+@derive(Eq, Show)
+pub struct HeaderSpec {
+    pub name: str,
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct HttpRequestSpec {
+    pub method: HttpMethodKind,
+    pub url: str
+    pub headers: Vec<HeaderSpec>
+    pub body: Option<str>
+    pub timeout_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct OpenPr {
+    pub number: u64,
+    pub title: str
+}
+
+@derive(Eq, Show)
+pub struct ApiError {
+    pub message: str
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == s.len() {
+        s.clone()
+    } else {
+        s[0..end].clone()
+    }
+}
+
+pub fn github_repo_base(api_base: str, repo: str) -> str {
+    "${trim_trailing_slashes(api_base)}/repos/$repo"
+}
+
+pub fn warren_api_base(api_url: str) -> str {
+    trim_trailing_slashes(api_url)
+}
+
+priv fn github_headers(token: str) -> Vec<HeaderSpec> {
+    let headers = Vec.new<HeaderSpec>()
+    headers.push(HeaderSpec { name: "Authorization", value: "Bearer $token" })
+    headers.push(HeaderSpec { name: "Accept", value: "application/vnd.github+json" })
+    headers.push(HeaderSpec { name: "Content-Type", value: "application/json" })
+    headers
+}
+
+pub fn list_open_pulls_request(repo_base: str, token: str) -> HttpRequestSpec {
+    HttpRequestSpec {
+        method: .Get,
+        url: "${trim_trailing_slashes(repo_base)}/pulls?state=open&per_page=30",
+        headers: github_headers(token),
+        body: .None,
+        timeout_ms: GITHUB_TIMEOUT_MS,
+    }
+}
+
+pub fn pr_files_request(repo_base: str, token: str, number: u64) -> HttpRequestSpec {
+    HttpRequestSpec {
+        method: .Get,
+        url: "${trim_trailing_slashes(repo_base)}/pulls/$number/files",
+        headers: github_headers(token),
+        body: .None,
+        timeout_ms: GITHUB_TIMEOUT_MS,
+    }
+}
+
+pub fn merge_body(title: str) -> str {
+    let title_json: str = std.json.encode<str>(title)
+    "{\"commit_title\": $title_json, \"merge_method\": \"squash\"}"
+}
+
+pub fn merge_request(repo_base: str, token: str, pr: OpenPr) -> HttpRequestSpec {
+    HttpRequestSpec {
+        method: .Put,
+        url: "${trim_trailing_slashes(repo_base)}/pulls/${pr.number}/merge",
+        headers: github_headers(token),
+        body: .Some(merge_body(pr.title)),
+        timeout_ms: GITHUB_TIMEOUT_MS,
+    }
+}
+
+pub fn refresh_request(warren_api: str, project_id: str, token: str) -> HttpRequestSpec {
+    let base: str = warren_api_base(warren_api)
+    let headers = Vec.new<HeaderSpec>()
+    headers.push(HeaderSpec { name: "Authorization", value: "Bearer $token" })
+    HttpRequestSpec {
+        method: .Post,
+        url: "$base/projects/$project_id/refresh",
+        headers,
+        body: .None,
+        timeout_ms: REFRESH_TIMEOUT_MS,
+    }
+}
+
+pub fn is_mechanical_title(title: str) -> bool {
+    title.starts_with(MECHANICAL_TITLE_PREFIX)
+}
+
+pub fn all_files_under_seeds(files: [str]) -> bool {
+    for filename in files {
+        if !filename.starts_with(SEEDS_PREFIX) {
+            return false
+        }
+    }
+    true
+}
+
+/// The original safety predicate: reap title prefix and every changed file under `.seeds/`.
+pub fn is_mechanical(title: str, files: [str]) -> bool {
+    is_mechanical_title(title) && all_files_under_seeds(files)
+}
+
+pub fn parse_open_prs(body: str) -> Vec<OpenPr> fails { ApiError } {
+    let root: std.json.Value = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => fail ApiError { message: "invalid JSON from GitHub pulls endpoint" },
+    }
+    let .List { items } = root else {
+        fail ApiError { message: "GitHub pulls response is not a JSON array" }
+    }
+    let out = Vec.new<OpenPr>()
+    for i in 0..items.len() {
+        let row: std.json.Value = items.get(i)
+        let .Object { .. } = row else {
+            fail ApiError { message: "GitHub pull entry is not a JSON object" }
+        }
+        let number_val: std.json.Value = match row.get_view("number") {
+            .Some(v) => v.to_owned(),
+            .None => fail ApiError { message: "GitHub pull entry is missing number" },
+        }
+        let .Some(number) = number_val.as_u64() else {
+            fail ApiError { message: "GitHub pull number is not an unsigned integer" }
+        }
+        let title: str = match row.get_view("title") {
+            .Some(v) => {
+                let owned: std.json.Value = v.to_owned()
+                match owned {
+                    .Str { value } => value,
+                    .Null => "",
+                    _ => fail ApiError { message: "GitHub pull title is not a string" },
+                }
+            },
+            .None => "",
+        }
+        out.push(OpenPr { number, title })
+    }
+    out
+}
+
+pub fn parse_pr_files(body: str) -> Vec<str> fails { ApiError } {
+    let root: std.json.Value = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => fail ApiError { message: "invalid JSON from GitHub pull files endpoint" },
+    }
+    let .List { items } = root else {
+        fail ApiError { message: "GitHub pull files response is not a JSON array" }
+    }
+    let out = Vec.new<str>()
+    for i in 0..items.len() {
+        let row: std.json.Value = items.get(i)
+        let .Object { .. } = row else {
+            fail ApiError { message: "GitHub pull file entry is not a JSON object" }
+        }
+        let filename_val: std.json.Value = match row.get_view("filename") {
+            .Some(v) => v.to_owned(),
+            .None => fail ApiError { message: "GitHub pull file entry is missing filename" },
+        }
+        match filename_val {
+            .Str { value } => out.push(value),
+            _ => fail ApiError { message: "GitHub pull filename is not a string" },
+        }
+    }
+    out
+}
+
+/// Mirrors `r.get("sha", "?")[:8]` after `json.loads`; a present non-string sha fails.
+pub fn parse_merge_sha(body: str) -> str fails { ApiError } {
+    let root: std.json.Value = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => fail ApiError { message: "invalid JSON from GitHub merge endpoint" },
+    }
+    let .Object { .. } = root else {
+        fail ApiError { message: "GitHub merge response is not a JSON object" }
+    }
+    match root.get_view("sha") {
+        .None => "?",
+        .Some(v) => {
+            let owned: std.json.Value = v.to_owned()
+            match owned {
+                .Str { value } => value,
+                .Null => fail ApiError { message: "GitHub merge response sha is null" },
+                _ => fail ApiError { message: "GitHub merge response sha is not a string" },
+            }
+        },
+    }
+}
+
+pub fn merged_line(number: u64, title: str, sha: str) -> str {
+    "merged PR #$number ($title) sha ${prefix_chars(sha, 8)}"
+}
+
+pub fn merge_failed_line(number: u64, message: str) -> str {
+    "PR #$number merge failed: $message"
+}
+
+pub fn refresh_failed_line(message: str) -> str {
+    "refresh failed: $message"
+}
+
+pub fn reason_phrase(status: u16) -> str {
+    match status {
+        200u16 => "OK",
+        201u16 => "Created",
+        202u16 => "Accepted",
+        204u16 => "No Content",
+        301u16 => "Moved Permanently",
+        302u16 => "Found",
+        304u16 => "Not Modified",
+        307u16 => "Temporary Redirect",
+        308u16 => "Permanent Redirect",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        406u16 => "Not Acceptable",
+        408u16 => "Request Timeout",
+        409u16 => "Conflict",
+        410u16 => "Gone",
+        412u16 => "Precondition Failed",
+        415u16 => "Unsupported Media Type",
+        422u16 => "Unprocessable Entity",
+        429u16 => "Too Many Requests",
+        451u16 => "Unavailable For Legal Reasons",
+        500u16 => "Internal Server Error",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        504u16 => "Gateway Timeout",
+        _ => "Unknown",
+    }
+}
+
+pub fn http_error_message(status: u16) -> str {
+    "HTTP Error $status: ${reason_phrase(status)}"
+}

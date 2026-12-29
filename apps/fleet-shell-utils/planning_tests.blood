@@ -1,0 +1,270 @@
+namespace fleet_shell_utils_tests
+
+test "split_whitespace splits spaces tabs and newlines" {
+    let words = fleet_shell_utils.split_whitespace("  nvim\t-V\nfoo  ")
+    assert words.len() == 3
+    assert words[0] == "nvim"
+    assert words[1] == "-V"
+    assert words[2] == "foo"
+    assert fleet_shell_utils.split_whitespace("   \t ").len() == 0
+}
+
+test "basename strips trailing slashes and keeps root" {
+    assert fleet_shell_utils.basename("/tmp/project.git/") == "project.git"
+    assert fleet_shell_utils.basename("/") == "/"
+    assert fleet_shell_utils.basename("simple") == "simple"
+    assert fleet_shell_utils.basename("a//b") == "b"
+    assert fleet_shell_utils.basename("") == ""
+}
+
+test "session_name replaces dots with underscores" {
+    assert fleet_shell_utils.session_name("/home/u/repos/my.app") == "my_app"
+    assert fleet_shell_utils.session_name("/home/u/a.b.c/") == "a_b_c"
+    assert fleet_shell_utils.session_name("plain") == "plain"
+}
+
+test "parse_install_args honors defaults and explicit destinations" {
+    let defaults = fleet_shell_utils.parse_install_args([], .Some("/home/u"))
+    assert defaults.src == "templates/skills"
+    assert defaults.dest == "/home/u/.agents/skills"
+    let no_home = fleet_shell_utils.parse_install_args([], .None)
+    assert no_home.src == "templates/skills"
+    assert no_home.dest == ".agents/skills"
+    let empty_home = fleet_shell_utils.parse_install_args([], .Some(""))
+    assert empty_home.dest == ".agents/skills"
+    let explicit = fleet_shell_utils.parse_install_args(["src/dir", "out/dir"], .Some("/home/u"))
+    assert explicit.src == "src/dir"
+    assert explicit.dest == "out/dir"
+    let empty_src = fleet_shell_utils.parse_install_args(["", "out"], .Some("/home/u"))
+    assert empty_src.src == "templates/skills"
+    assert empty_src.dest == "out"
+}
+
+test "plan_install and render_install_plan skip missing SKILL.md and count all dirs" {
+    let candidates = Vec.new<fleet_shell_utils.InstallCandidate>()
+    candidates.push(fleet_shell_utils.InstallCandidate { name: "alpha", has_skill_md: true })
+    candidates.push(fleet_shell_utils.InstallCandidate { name: "broken", has_skill_md: false })
+    candidates.push(fleet_shell_utils.InstallCandidate { name: "beta", has_skill_md: true })
+    let plan = fleet_shell_utils.plan_install(candidates)
+    assert plan.total == 3
+    assert plan.actions.len() == 3
+    let rendered = fleet_shell_utils.render_install_plan(plan, "/home/u/.agents/skills")
+    assert rendered == "installed: alpha\nWARN: broken has no SKILL.md, skipping\ninstalled: beta\nPASS: 3 templates deployed to /home/u/.agents/skills\n"
+}
+
+test "parse_seed_args handles title body positionals root and stdin body fallback" {
+    let parsed = fleet_shell_utils.parse_seed_args(["--title", "Fix login", "--body", "add tests", "more", "--root", "/repo"])
+    assert parsed.error is .None
+    assert parsed.title == "Fix login"
+    assert parsed.body == "add tests more"
+    assert parsed.root == "/repo"
+
+    let piped = fleet_shell_utils.parse_seed_args(["--title", "T"])
+    assert piped.error is .None
+    assert piped.body == ""
+    assert piped.root == "."
+
+    let overwrite = fleet_shell_utils.parse_seed_args(["first", "--body", "replacement"])
+    assert overwrite.error is .Some("usage: seed-with-template.sh --title TITLE [--body BODY]")
+    assert overwrite.body == "replacement"
+
+    let missing_title = fleet_shell_utils.parse_seed_args(["--body", "x"])
+    assert missing_title.error is .Some("usage: seed-with-template.sh --title TITLE [--body BODY]")
+
+    let missing_value = fleet_shell_utils.parse_seed_args(["--title"])
+    assert missing_value.error is .Some("--title requires a value")
+
+    let root_eq = fleet_shell_utils.parse_seed_args(["--title", "T", "--root=/work"])
+    assert root_eq.root == "/work"
+}
+
+test "append_template_tag adds blank line only for a non-empty template id" {
+    assert fleet_shell_utils.append_template_tag("body", .Some("plan-task")) == "body\n\nTemplate: plan-task"
+    assert fleet_shell_utils.append_template_tag("body", .None) == "body"
+    assert fleet_shell_utils.append_template_tag("body", .Some("")) == "body"
+}
+
+priv fn sample_registry() -> str {
+    "{\"templates\":[{\"id\":\"seed-task\",\"kind\":\"seed\",\"path\":\"templates/skills/seed-task\",\"description\":\"Expand an issue request into a task plan\"},{\"id\":\"plan-task\",\"kind\":\"plan\",\"path\":\"templates/skills/plan-task\",\"description\":\"Write a migration plan\"}]}"
+}
+
+test "select_template_id picks the top ranked template and ignores blank tasks" {
+    let registry = sample_registry()
+    assert fleet_shell_utils.select_template_id(registry, "migration plan for billing") == .Some("plan-task")
+    assert fleet_shell_utils.select_template_id(registry, "issue request") == .Some("seed-task")
+    assert fleet_shell_utils.select_template_id(registry, "   ") is .None
+    assert fleet_shell_utils.select_template_id("{\"templates\":[]}", "anything") is .None
+}
+
+test "default_project_roots derives ordered roots from HOME with neutral fallback" {
+    let roots = fleet_shell_utils.default_project_roots(.Some("/home/u"))
+    assert roots.len() == 6
+    assert roots[0] == "/home/u/repos"
+    assert roots[1] == "/home/u/projects"
+    assert roots[2] == "/home/u/dotfiles"
+    assert roots[3] == "/home/u/.config"
+    assert roots[4] == "/home/u/scripts"
+    assert roots[5] == "/home/u"
+    let fallback = fleet_shell_utils.default_project_roots(.None)
+    assert fallback.len() == 1
+    assert fallback[0] == "."
+}
+
+test "tmux argument parsing matches single-arg direct and nav root defaults" {
+    assert fleet_shell_utils.parse_tmux_selected(["/tmp/a"]) == .Some("/tmp/a")
+    assert fleet_shell_utils.parse_tmux_selected([]) is .None
+    assert fleet_shell_utils.parse_tmux_selected(["a", "b"]) is .None
+    assert fleet_shell_utils.parse_nav_root([], .Some("/home/u")) == "/home/u"
+    assert fleet_shell_utils.parse_nav_root(["/work"], .Some("/home/u")) == "/work"
+    assert fleet_shell_utils.parse_nav_root([], .None) == "."
+}
+
+test "fd and fzf plans preserve argument order" {
+    let roots = Vec.new<str>()
+    roots.push("/home/u/repos")
+    roots.push("/home/u")
+    let search = fleet_shell_utils.fd_search_plan(roots)
+    assert search.program == "fd"
+    assert search.args.len() == 8
+    assert search.args[0] == "-H"
+    assert search.args[1] == "."
+    assert search.args[2] == "/home/u/repos"
+    assert search.args[3] == "/home/u"
+    assert search.args[4] == "-t"
+    assert search.args[5] == "d"
+    assert search.args[6] == "-d"
+    assert search.args[7] == "3"
+    let prompt = fleet_shell_utils.fzf_prompt_plan("session> ")
+    assert prompt.program == "fzf"
+    assert prompt.args.len() == 1
+    assert prompt.args[0] == "--prompt=session> "
+    assert fleet_shell_utils.fzf_prompt_plan("nav> ").args[0] == "--prompt=nav> "
+}
+
+test "tmux_command_plan covers attach, detached create and switch-only" {
+    let attach = fleet_shell_utils.tmux_command_plan("/tmp/app.v1", fleet_shell_utils.TmuxContext { tmux_running: false, in_tmux: false, has_session: false })
+    assert attach.len() == 1
+    assert attach[0].program == "tmux"
+    assert attach[0].args.len() == 5
+    assert attach[0].args[0] == "new-session"
+    assert attach[0].args[1] == "-s"
+    assert attach[0].args[2] == "app_v1"
+    assert attach[0].args[3] == "-c"
+    assert attach[0].args[4] == "/tmp/app.v1"
+
+    let create = fleet_shell_utils.tmux_command_plan("/tmp/app.v1", fleet_shell_utils.TmuxContext { tmux_running: true, in_tmux: false, has_session: false })
+    assert create.len() == 2
+    assert create[0].args[1] == "-ds"
+    assert create[0].args[2] == "app_v1"
+    assert create[1].args[0] == "switch-client"
+    assert create[1].args[1] == "-t"
+    assert create[1].args[2] == "app_v1"
+
+    let switch = fleet_shell_utils.tmux_command_plan("/tmp/app.v1", fleet_shell_utils.TmuxContext { tmux_running: true, in_tmux: true, has_session: true })
+    assert switch.len() == 1
+    assert switch[0].args[0] == "switch-client"
+
+    let in_tmux_new = fleet_shell_utils.tmux_command_plan("/tmp/x", fleet_shell_utils.TmuxContext { tmux_running: false, in_tmux: true, has_session: false })
+    assert in_tmux_new.len() == 2
+    assert in_tmux_new[0].args[0] == "new-session"
+}
+
+test "fzf-find search plans choose fd or find and preserve default targets" {
+    let fd_default = fleet_shell_utils.build_search_plan(true, [])
+    assert fd_default.program == "fd"
+    assert fd_default.args.len() == 4
+    assert fd_default.args[0] == "-t"
+    assert fd_default.args[1] == "f"
+    assert fd_default.args[2] == "-H"
+    assert fd_default.args[3] == "."
+
+    let find_default = fleet_shell_utils.build_search_plan(false, [])
+    assert find_default.program == "find"
+    assert find_default.args.len() == 3
+    assert find_default.args[0] == "."
+    assert find_default.args[1] == "-type"
+    assert find_default.args[2] == "f"
+
+    let fd_args = fleet_shell_utils.build_search_plan(true, ["src", "-e", "blood"])
+    assert fd_args.args.len() == 6
+    assert fd_args.args[3] == "src"
+    assert fd_args.args[5] == "blood"
+
+    let find_args = fleet_shell_utils.build_search_plan(false, ["src", "docs"])
+    assert find_args.args[0] == "src"
+    assert find_args.args[1] == "docs"
+    assert find_args.args[2] == "-type"
+    assert find_args.args[3] == "f"
+}
+
+test "fzf-find fzf plan matches multi preview height and layout" {
+    let plan = fleet_shell_utils.fzf_find_fzf_plan()
+    assert plan.program == "fzf"
+    assert plan.args.len() == 5
+    assert plan.args[0] == "--multi"
+    assert plan.args[1] == "--preview"
+    assert plan.args[2] == "batcat --style=numbers --color=always --line-range=:500 {} 2>/dev/null || head -50 {}"
+    assert plan.args[3] == "--height=80%"
+    assert plan.args[4] == "--layout=reverse"
+}
+
+test "choose_editor prefers nvim then vim then word-split EDITOR then less" {
+    let selected = "src/main.blood"
+    let nvim = fleet_shell_utils.choose_editor(fleet_shell_utils.EditorProbe { has_nvim: true, has_vim: true, editor: .Some("code -w") }, selected)
+    assert nvim.program == "nvim"
+    assert nvim.prefix_args.len() == 0
+    assert nvim.selected == selected
+
+    let vim = fleet_shell_utils.choose_editor(fleet_shell_utils.EditorProbe { has_nvim: false, has_vim: true, editor: .Some("code -w") }, selected)
+    assert vim.program == "vim"
+    assert vim.prefix_args.len() == 0
+
+    let custom = fleet_shell_utils.choose_editor(fleet_shell_utils.EditorProbe { has_nvim: false, has_vim: false, editor: .Some("code -w --new") }, selected)
+    assert custom.program == "code"
+    assert custom.prefix_args.len() == 2
+    assert custom.prefix_args[0] == "-w"
+    assert custom.prefix_args[1] == "--new"
+
+    let fallback = fleet_shell_utils.choose_editor(fleet_shell_utils.EditorProbe { has_nvim: false, has_vim: false, editor: .None }, selected)
+    assert fallback.program == "less"
+    let empty_editor = fleet_shell_utils.choose_editor(fleet_shell_utils.EditorProbe { has_nvim: false, has_vim: false, editor: .Some("") }, selected)
+    assert empty_editor.program == "less"
+    let blank_editor = fleet_shell_utils.choose_editor(fleet_shell_utils.EditorProbe { has_nvim: false, has_vim: false, editor: .Some("  ") }, selected)
+    assert blank_editor.program == "less"
+}
+
+test "strip_trailing_newlines mirrors command substitution" {
+    assert fleet_shell_utils.strip_trailing_newlines("a\nb\n\n") == "a\nb"
+    assert fleet_shell_utils.strip_trailing_newlines("no newline") == "no newline"
+    assert fleet_shell_utils.strip_trailing_newlines("\n\n") == ""
+    assert fleet_shell_utils.strip_trailing_newlines("") == ""
+}
+
+test "parse_promote_args parses flags root extension and unknown args" {
+    let defaults = fleet_shell_utils.parse_promote_args([])
+    assert defaults.error is .None
+    assert !defaults.apply
+    assert !defaults.commit
+    assert defaults.root == "."
+
+    let both = fleet_shell_utils.parse_promote_args(["--apply", "--commit", "--root", "/repo"])
+    assert both.error is .None
+    assert both.apply
+    assert both.commit
+    assert both.root == "/repo"
+
+    let root_eq = fleet_shell_utils.parse_promote_args(["--root=/repo"])
+    assert root_eq.root == "/repo"
+
+    let bad = fleet_shell_utils.parse_promote_args(["--bogus"])
+    assert bad.error is .Some("unknown arg: --bogus (usage: promote-templates.sh [--apply] [--commit])")
+
+    let missing = fleet_shell_utils.parse_promote_args(["--root"])
+    assert missing.error is .Some("--root requires a value")
+}
+
+test "commit_message uses short hash or auto fallback" {
+    assert fleet_shell_utils.commit_message(.Some("abc1234")) == "chore(templates): auto-promotion of matured templates (refs abc1234)"
+    assert fleet_shell_utils.commit_message(.None) == "chore(templates): auto-promotion of matured templates (refs auto)"
+    assert fleet_shell_utils.commit_message(.Some("")) == "chore(templates): auto-promotion of matured templates (refs auto)"
+}

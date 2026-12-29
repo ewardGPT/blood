@@ -1,0 +1,129 @@
+namespace fleet_memq_tests
+
+priv fn parse_ok(args: [str]) -> fleet_memq.Options {
+    match fleet_memq.parse_cli(args) {
+        .Ok(o) => o,
+        .Err(_) => {
+            assert false
+            fleet_memq.default_options()
+        },
+    }
+}
+
+priv fn parse_err(args: [str]) -> fleet_memq.ParseError {
+    match fleet_memq.parse_cli(args) {
+        .Ok(_) => {
+            assert false
+            fleet_memq.ParseError.Help
+        },
+        .Err(e) => e,
+    }
+}
+
+test "cli defaults match the python parser" {
+    let o = parse_ok([])
+    assert o.query == ""
+    assert o.link == false
+    assert o.json == false
+    assert o.selftest == false
+    assert o.mode is .Flat
+    assert o.entity == ""
+}
+
+test "cli parses a single query positional" {
+    let o = parse_ok(["warren"])
+    assert o.query == "warren"
+    assert o.mode is .Flat
+}
+
+test "cli parses every flag and mode together" {
+    let o = parse_ok(["--link", "--json", "--selftest", "--mode", "global", "--entity", "memory", "warren"])
+    assert o.link
+    assert o.json
+    assert o.selftest
+    assert o.mode is .Global
+    assert o.entity == "memory"
+    assert o.query == "warren"
+}
+
+test "cli accepts all three modes and equals syntax" {
+    assert parse_ok(["--mode", "flat"]).mode is .Flat
+    assert parse_ok(["--mode", "global"]).mode is .Global
+    assert parse_ok(["--mode=local", "--entity=warren", "q"]).mode is .Local
+    let o = parse_ok(["--mode=local", "--entity=warren", "q"])
+    assert o.entity == "warren"
+    assert o.query == "q"
+}
+
+test "cli accepts option abbreviations like argparse" {
+    let o = parse_ok(["--li", "--j", "--s", "--mo=local", "--ent=agent", "q"])
+    assert o.link
+    assert o.json
+    assert o.selftest
+    assert o.mode is .Local
+    assert o.entity == "agent"
+    assert o.query == "q"
+}
+
+test "cli flags may follow the positional and repeat idempotently" {
+    let o = parse_ok(["warren", "--json", "--link", "--link"])
+    assert o.query == "warren"
+    assert o.json
+    assert o.link
+    let m = parse_ok(["--entity", "a", "--entity", "b", "--mode", "global", "--mode", "local"])
+    assert m.entity == "b"
+    assert m.mode is .Local
+}
+
+test "cli treats double dash as end of options" {
+    let o = parse_ok(["--", "--json"])
+    assert o.query == "--json"
+    assert !o.json
+    let o2 = parse_ok(["--json", "--", "-x"])
+    assert o2.json
+    assert o2.query == "-x"
+}
+
+test "cli treats a negative-looking word as a positional" {
+    let o = parse_ok(["-5"])
+    assert o.query == "-5"
+}
+
+test "cli reports missing option values" {
+    assert parse_err(["--mode"]) == fleet_memq.ParseError.MissingValue { flag: "--mode" }
+    assert parse_err(["--entity"]) == fleet_memq.ParseError.MissingValue { flag: "--entity" }
+    assert parse_err(["--mode", "--json"]) == fleet_memq.ParseError.MissingValue { flag: "--mode" }
+}
+
+test "cli reports invalid modes" {
+    assert parse_err(["--mode", "bogus"]) == fleet_memq.ParseError.InvalidMode { value: "bogus" }
+    assert parse_err(["--mode=bogus"]) == fleet_memq.ParseError.InvalidMode { value: "bogus" }
+    assert parse_err(["--entity", "x", "--mode", "FLAT"]) == fleet_memq.ParseError.InvalidMode { value: "FLAT" }
+}
+
+test "cli reports unknown flags and unexpected values" {
+    assert parse_err(["--bogus"]) == fleet_memq.ParseError.UnknownFlag { flag: "--bogus" }
+    assert parse_err(["-x"]) == fleet_memq.ParseError.UnknownFlag { flag: "-x" }
+    assert parse_err(["--json=1"]) == fleet_memq.ParseError.UnexpectedValue { flag: "--json=1" }
+    assert parse_err(["--help=x"]) == fleet_memq.ParseError.UnexpectedValue { flag: "--help=x" }
+}
+
+test "cli rejects extra positionals" {
+    assert parse_err(["one", "two"]) == fleet_memq.ParseError.ExtraPositional { value: "two" }
+}
+
+test "cli handles help" {
+    assert parse_err(["-h"]) == fleet_memq.ParseError.Help
+    assert parse_err(["--help"]) == fleet_memq.ParseError.Help
+    assert parse_err(["--h"]) == fleet_memq.ParseError.Help
+    assert fleet_memq.help_text().starts_with("usage: memq ")
+    assert fleet_memq.usage_line().contains("--mode {flat,global,local}")
+}
+
+test "cli error rendering includes usage and message" {
+    let text = fleet_memq.render_cli_error(fleet_memq.ParseError.InvalidMode { value: "x" })
+    assert text.starts_with("usage: memq ")
+    assert text.contains("memq: error: argument --mode: invalid choice: 'x'")
+    let missing = fleet_memq.error_message(fleet_memq.ParseError.MissingValue { flag: "--entity" })
+    assert missing == "argument --entity: expected one argument"
+}

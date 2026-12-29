@@ -1,0 +1,52 @@
+namespace fleet_templates
+
+pub struct DriftInput {
+    pub id: str
+    pub registry_version: Option<str> = .None
+    pub frontmatter_version: Option<str> = .None
+    pub age_days: Option<f64> = .None
+}
+
+/// Evaluate version skew and stale-age flags in registry order.
+pub fn drift_findings(inputs: Vec<DriftInput>, max_age_days: i64) -> Vec<str> {
+    let out = Vec.new<str>()
+    for input in inputs {
+        match input.frontmatter_version {
+            .Some(frontmatter) => match input.registry_version {
+                .Some(registry) => {
+                    if frontmatter.len() > 0 && registry.len() > 0 && frontmatter != registry {
+                        out.push("${input.id}: version skew registry=${registry} vs SKILL.md=${frontmatter}")
+                    }
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        match input.age_days {
+            .Some(age) => {
+                if age > max_age_days.to_f64() {
+                    let days = fmt_fixed(age, 0)
+                    out.push("${input.id}: ${days} days old (max ${max_age_days})")
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn render_drift_report(flagged: Vec<str>) -> str {
+    let out: str = ""
+    for line in flagged {
+        out.push("DRIFT: ")
+        out.push(line)
+        out.push("\n")
+    }
+    if flagged.len() > 0 {
+        out.push_u64(flagged.len())
+        out.push(" template(s) flagged\n")
+    } else {
+        out.push("no template drift detected\n")
+    }
+    out
+}

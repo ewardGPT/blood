@@ -1,0 +1,808 @@
+namespace fleet_misc_scripts
+
+pub const USAGE: str = "usage: fleet-misc-scripts <command> [options]\n\nCommands:\n  bench-agents-md      Paired AGENTS.md benchmark harness (--agent, --tasks, --out)\n  migrate-to-pg        Migrate leads from SQLite to PostgreSQL ([--sqlite PATH])\n  consolidate-secrets  Consolidate static credentials into ~/.env (no values printed)\n  help, -h, --help     Show this help\n"
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i == 0 { return "/" }
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+priv fn read_required(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot read $path"),
+        std.Malformed { .. } => return .Err("invalid UTF-8 in $path"),
+    }
+    match text {
+        .Some(value) => .Ok(value),
+        .None => .Err("cannot read $path"),
+    }
+}
+
+priv fn read_optional(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { .None } else { return .Err("cannot read $path") }
+        },
+        std.Malformed { .. } => return .Err("invalid UTF-8 in $path"),
+    }
+    .Ok(text)
+}
+
+priv fn write_atomic_mode(path: str, text: str, mode: u32) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = parent_dir(path)
+    if parent.len() > 0 {
+        match try std.sys.Fs.make_dir_all(parent) {
+            .Ok(_) => (),
+            .Err(_) => return .Err("cannot create directory $parent"),
+        }
+    }
+    let staged = match try std.sys.AtomicFile.create(path, mode) {
+        .Ok(f) => f,
+        .Err(_) => return .Err("cannot create temporary file for $path"),
+    }
+    match try std.sys.AtomicFile.write_all(staged, std.bytes.of_str(text)) {
+        .Ok(_) => match try std.sys.AtomicFile.commit(move staged) {
+            .Ok(_) => .Ok(()),
+            .Err(_) => .Err("cannot publish $path"),
+        },
+        .Err(_) => {
+            std.sys.AtomicFile.abort(move staged)
+            .Err("cannot write $path")
+        },
+    }
+}
+
+// ── bench-agents-md ──────────────────────────────────────────────────────────
+
+priv fn cleanup_repo(repo: str) -> Result<(), str> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(repo)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match entries {
+        .None => (),
+        .Some(list) => {
+            for entry in list {
+                if entry.name == AGENTS_MD_NAME { continue }
+                let path = std.path.join(repo, entry.name)
+                match try std.sys.Fs.remove_tree(path) {
+                    .Ok(_) => (),
+                    .Err(_) => return .Err("cannot clean scratch entry $path"),
+                }
+            }
+        },
+    }
+    .Ok(())
+}
+
+priv fn create_scratch_repo() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let name: str = "bench-agents-md-"
+    name.push_u64(std.sys.Process.pid().to_u64())
+    name.push("-")
+    name.push_i64(std.sys.Clock.wall().ns)
+    let path = std.path.join(base, name)
+    match try std.sys.Fs.make_dir_all(path) {
+        .Ok(_) => .Ok(path),
+        .Err(_) => .Err("cannot create scratch repo $path"),
+    }
+}
+
+priv fn run_agent(agent_parts: Vec<str>, task: str, repo: str) -> Result<(f64, u64), str> needs { std.sys.Process, std.sys.Clock } {
+    if agent_parts.len() == 0 { return .Err("empty --agent command") }
+    let cmd = std.sys.command(agent_parts[0].clone())
+    let i: u64 = 1
+    while i < agent_parts.len() {
+        std.sys.arg(mut cmd, agent_parts[i].clone())
+        i += 1
+    }
+    std.sys.arg(mut cmd, task)
+    std.sys.in_dir(mut cmd, repo)
+    std.sys.timeout(mut cmd, 300_000_000_000u64)
+    let start = std.sys.Clock.now()
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(value) => value,
+        .Err(_) => return .Err("cannot run agent command"),
+    }
+    let end = std.sys.Clock.now()
+    if out.timed_out {
+        return .Err("agent command timed out after 300s")
+    }
+    let elapsed_s: f64 = if end >= start { (end - start).to_f64() / 1_000_000_000.0 } else { 0.0 }
+    let bytes_out: u64 = out.stdout.len() + out.stderr.len()
+    .Ok((elapsed_s, bytes_out))
+}
+
+priv fn run_verify(repo: str) -> Result<bool, str> needs { std.sys.Process } {
+    // Invoke the pytest CLI directly; a Blood port must not spawn a Python interpreter.
+    let cmd = std.sys.command("pytest")
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "--no-header")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "addopts=")
+    std.sys.in_dir(mut cmd, repo)
+    std.sys.timeout(mut cmd, 120_000_000_000u64)
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(value) => value,
+        .Err(_) => return .Err("cannot run pytest"),
+    }
+    if out.timed_out {
+        return .Err("pytest timed out after 120s")
+    }
+    let exit_ok = match out.status {
+        .Code { code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+    .Ok(verify_passed(exit_ok, out.stdout, out.stderr))
+}
+
+priv fn exec_bench(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let cli = parse_bench_args(args)
+    if cli.help {
+        emit(BENCH_USAGE)
+        return 0
+    }
+    match cli.error {
+        .Some(message) => {
+            emit("bench-agents-md: error: $message\n")
+            return 2
+        },
+        .None => (),
+    }
+    let opts = match cli.options {
+        .Some(value) => value,
+        .None => return 2,
+    }
+    let agent_parts = match shlex_split(opts.agent) {
+        .Ok(parts) => parts,
+        .Err(message) => {
+            emit("bench-agents-md: error: cannot parse --agent: $message\n")
+            return 2
+        },
+    }
+    if agent_parts.len() == 0 {
+        emit("bench-agents-md: error: --agent command must not be empty\n")
+        return 2
+    }
+    let tasks_path = match opts.tasks {
+        .Some(path) => path,
+        .None => return 2,
+    }
+    let out_path = match opts.out {
+        .Some(path) => path,
+        .None => return 2,
+    }
+    let tasks_text = match read_required(tasks_path) {
+        .Ok(text) => text,
+        .Err(message) => {
+            emit("bench-agents-md: error: $message\n")
+            return 1
+        },
+    }
+    let tasks = parse_tasks(tasks_text)
+    let repo = match opts.repo {
+        .Some(dir) => if dir.len() > 0 {
+            dir
+        } else {
+            emit("bench-agents-md: error: --repo must not be empty\n")
+            return 2
+        },
+        .None => match create_scratch_repo() {
+            .Ok(dir) => dir,
+            .Err(message) => {
+                emit("bench-agents-md: error: $message\n")
+                return 1
+            },
+        },
+    }
+    match try std.sys.Fs.make_dir_all(repo) {
+        .Ok(_) => (),
+        .Err(_) => {
+            emit("bench-agents-md: error: cannot create repo directory $repo\n")
+            return 1
+        },
+    }
+
+    let rows = Vec.new<BenchRow>()
+    let ti: u64 = 0
+    while ti < tasks.len() {
+        let task = tasks[ti].clone()
+        let order = condition_order(ti)
+        let run: u64 = 0
+        while run < opts.runs {
+            for cond in order {
+                match cleanup_repo(repo) {
+                    .Ok(_) => (),
+                    .Err(message) => {
+                        emit("bench-agents-md: error: $message\n")
+                        return 1
+                    },
+                }
+                let md_path = std.path.join(repo, AGENTS_MD_NAME)
+                if cond.with_md {
+                    match try std.sys.Fs.write(md_path, std.bytes.of_str(SAMPLE_AGENTS_MD)) {
+                        .Ok(_) => (),
+                        .Err(_) => {
+                            emit("bench-agents-md: error: cannot write $md_path\n")
+                            return 1
+                        },
+                    }
+                } else {
+                    let exists = try {
+                        std.sys.Fs.exists(md_path)?
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if exists {
+                        match try std.sys.Fs.remove_tree(md_path) {
+                            .Ok(_) => (),
+                            .Err(_) => {
+                                emit("bench-agents-md: error: cannot remove $md_path\n")
+                                return 1
+                            },
+                        }
+                    }
+                }
+                let result = match run_agent(agent_parts, task, repo) {
+                    .Ok(value) => value,
+                    .Err(message) => {
+                        emit("bench-agents-md: error: $message\n")
+                        return 1
+                    },
+                }
+                let elapsed_s = result.0
+                let bytes_out = result.1
+                let passed: str = if opts.verify {
+                    match run_verify(repo) {
+                        .Ok(true) => "pass",
+                        .Ok(false) => "fail",
+                        .Err(message) => {
+                            emit("bench-agents-md: error: $message\n")
+                            return 1
+                        },
+                    }
+                } else {
+                    "na"
+                }
+                rows.push(make_row(task, cond.name, run, elapsed_s, bytes_out, passed))
+            }
+            run += 1
+        }
+        ti += 1
+    }
+    let _ = cleanup_repo(repo)
+    let csv = render_csv(rows)
+    match try std.sys.Fs.write(out_path, std.bytes.of_str(csv)) {
+        .Ok(_) => (),
+        .Err(_) => {
+            emit("bench-agents-md: error: cannot write $out_path\n")
+            return 1
+        },
+    }
+    emit(render_bench_summary(rows, out_path, opts.verify))
+    0
+}
+
+// ── migrate-to-pg ────────────────────────────────────────────────────────────
+
+priv fn read_migrate_env() -> EnvStore needs { std.sys.Env } {
+    let store = env_store_new()
+    let keys: [str; 13] = [
+        "MIGRATE_PG_HOST", "PGHOST",
+        "MIGRATE_PG_PORT", "PGPORT",
+        "MIGRATE_PG_DATABASE", "MIGRATE_PG_DB", "PGDATABASE",
+        "MIGRATE_PG_USER", "PGUSER",
+        "MIGRATE_PG_PASSWORD", "PGPASSWORD",
+        "MIGRATE_SQLITE_PATH", "HOME",
+    ]
+    for key in keys {
+        match std.sys.Env.var(key) {
+            .Some(value) => env_set(mut store, key, value),
+            .None => (),
+        }
+    }
+    store
+}
+
+priv fn cell_to_sqlite(move value: bsqlite.OwnedVal) -> SqliteCell {
+    match value {
+        .Null => .Null,
+        .Int(v) => .Int(v),
+        .Real(v) => .Real(v),
+        .Text(bytes) => .Text(std.text.from_utf8_lossy(bytes.view_of())),
+        .Blob(bytes) => .Blob(bytes),
+    }
+}
+
+priv fn float_text(value: f64) -> str {
+    let out: str = ""
+    std.text.push_f64_shortest(mut out, value)
+    out
+}
+
+priv fn cell_to_param(cell: SqliteCell) -> pg.Param {
+    match cell {
+        .Null => pg.Param.null(),
+        .Int(v) => pg.Param.text(i64_text(v)),
+        .Real(v) => pg.Param.text(float_text(v)),
+        .Text(v) => pg.Param.text(v),
+        .Blob(v) => pg.Bytea.from_slice(v.view_of()).to_param(),
+    }
+}
+
+priv fn query_rowset_count(rs: bsqlite.RowSet) -> u64 {
+    let row_opt = rs.rows.get_cloned(0)
+    let row = match row_opt {
+        .Some(value) => value,
+        .None => return 0,
+    }
+    let cell = match row.vals.get_cloned(0) {
+        .Some(value) => value,
+        .None => return 0,
+    }
+    match cell {
+        .Int(v) => v.to_u64(),
+        .Real(v) => v.to_u64(),
+        .Text(bytes) => parse_runs(std.text.from_utf8_lossy(bytes.view_of())) ?? 0,
+        _ => 0,
+    }
+}
+
+priv fn pg_result_count(qr: pg.QueryResult) -> u64 {
+    if qr.rows.len() == 0 { return 0 }
+    let row = qr.rows[0].clone()
+    if row.len() == 0 { return 0 }
+    match row[0] {
+        .Some(bytes) => parse_runs(std.text.from_utf8_lossy(bytes)) ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn insert_batch(mut conn: pg.Conn, rs: bsqlite.RowSet, rows_per_chunk: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Poll } {
+    let total_rows = rs.len()
+    let done: u64 = 0
+    while done < total_rows {
+        let take = std.num.min<u64>(rows_per_chunk, total_rows - done)
+        let params = Vec.new<pg.Param>()
+        let r: u64 = 0
+        while r < take {
+            let row = match rs.rows.get_cloned(done + r) {
+                .Some(value) => value,
+                .None => return .Err("SQLite row vanished while reading batch"),
+            }
+            let c: u64 = 0
+            while c < COL_COUNT {
+                let raw = match row.vals.get_cloned(c) {
+                    .Some(value) => cell_to_sqlite(value),
+                    .None => SqliteCell.Null,
+                }
+                let normalized = normalize_cell(COLUMNS[c], raw)
+                params.push(cell_to_param(normalized))
+                c += 1
+            }
+            r += 1
+        }
+        let sql = insert_chunk_sql(take)
+        match try conn.exec(sql, params.view_of(), 0, .None) {
+            .Ok(_) => (),
+            .Err(e) => return .Err("PostgreSQL insert failed: $e"),
+        }
+        done += take
+    }
+    .Ok(())
+}
+
+priv fn exec_migrate(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let cli = parse_migrate_args(args)
+    if cli.help {
+        emit(MIGRATE_USAGE)
+        return 0
+    }
+    match cli.error {
+        .Some(message) => {
+            emit("migrate-to-pg: error: $message\n")
+            return 2
+        },
+        .None => (),
+    }
+    let env = read_migrate_env()
+    let settings = match resolve_pg_settings(env) {
+        .Ok(value) => value,
+        .Err(message) => {
+            emit("migrate-to-pg: error: $message\n")
+            return 2
+        },
+    }
+    let sqlite_path = resolve_sqlite_path(cli.sqlite_path, env_get(env, "MIGRATE_SQLITE_PATH"), env_get(env, "HOME"))
+    emit(connecting_sqlite_line(sqlite_path))
+    let db = match try bsqlite.Database.open(sqlite_path) {
+        .Ok(value) => value,
+        .Err(_) => {
+            emit("migrate-to-pg: error: cannot open SQLite database: $sqlite_path\n")
+            return 1
+        },
+    }
+    defer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let count_rs = match try db.query(count_sql()) {
+        .Ok(value) => value,
+        .Err(_) => {
+            emit("migrate-to-pg: error: cannot count SQLite leads\n")
+            return 1
+        },
+    }
+    let total = query_rowset_count(count_rs)
+    emit(total_leads_line(total))
+
+    emit(connecting_pg_line(settings))
+    let config = pg.Config {
+        host: settings.host.clone(),
+        port: settings.port,
+        user: settings.user.clone(),
+        password: settings.password.clone(),
+        database: settings.database.clone(),
+    }
+    let conn = match try pg.connect(config) {
+        .Ok(value) => value,
+        .Err(_) => {
+            emit("migrate-to-pg: error: cannot connect to PostgreSQL: ${pg_target_label(settings)}\n")
+            return 1
+        },
+    }
+    defer pg.Conn.close(move conn)
+    match try conn.exec(truncate_sql(), [], 0, .None) {
+        .Ok(_) => (),
+        .Err(_) => {
+            emit("migrate-to-pg: error: cannot truncate PostgreSQL leads table\n")
+            return 1
+        },
+    }
+
+    let rows_per_chunk = chunk_rows(PG_MAX_PARAMS, COL_COUNT)
+    let offset: u64 = 0
+    while offset < total {
+        let sql = select_batch_sql(BATCH_SIZE, offset)
+        let rs = match try db.query(sql) {
+            .Ok(value) => value,
+            .Err(_) => {
+                emit("migrate-to-pg: error: cannot read SQLite batch at offset $offset\n")
+                return 1
+            },
+        }
+        let batch_rows = rs.len()
+        if batch_rows == 0 { break }
+        match try conn.exec("BEGIN", [], 0, .None) {
+            .Ok(_) => (),
+            .Err(_) => {
+                emit("migrate-to-pg: error: cannot begin PostgreSQL transaction\n")
+                return 1
+            },
+        }
+        match insert_batch(mut conn, rs, rows_per_chunk) {
+            .Ok(_) => (),
+            .Err(message) => {
+                emit("migrate-to-pg: error: $message\n")
+                return 1
+            },
+        }
+        match try conn.exec("COMMIT", [], 0, .None) {
+            .Ok(_) => (),
+            .Err(_) => {
+                emit("migrate-to-pg: error: cannot commit PostgreSQL transaction\n")
+                return 1
+            },
+        }
+        offset += batch_rows
+        emit(migration_progress(offset, total))
+    }
+
+    let verify = match try conn.query(count_sql(), [], 0, .None) {
+        .Ok(value) => value,
+        .Err(_) => {
+            emit("migrate-to-pg: error: cannot count PostgreSQL leads\n")
+            return 1
+        },
+    }
+    emit(migration_complete_line(pg_result_count(verify)))
+    0
+}
+
+// ── consolidate-secrets ──────────────────────────────────────────────────────
+
+priv fn backup_file(path: str, stamp: str) -> Result<(), str> needs { std.sys.Fs } {
+    let stat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let stat = match stat_opt {
+        .None => return .Ok(()),
+        .Some(value) => value,
+    }
+    if stat.kind is .Symlink { return .Ok(()) }
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(value) => value,
+        .Err(_) => return .Err("cannot read $path for backup"),
+    }
+    let staged = match try std.sys.AtomicFile.create(backup_path(path, stamp), 384u32) {
+        .Ok(value) => value,
+        .Err(_) => return .Err("cannot create backup $path"),
+    }
+    match try std.sys.AtomicFile.write_all(staged, bytes) {
+        .Ok(_) => match try std.sys.AtomicFile.commit(move staged) {
+            .Ok(_) => .Ok(()),
+            .Err(_) => .Err("cannot write backup $path"),
+        },
+        .Err(_) => {
+            std.sys.AtomicFile.abort(move staged)
+            .Err("cannot write backup $path")
+        },
+    }
+}
+
+priv fn write_text_mode(path: str, text: str, mode: u32) -> Result<(), str> needs { std.sys.Fs } {
+    match write_atomic_mode(path, text, mode) {
+        .Ok(_) => .Ok(()),
+        .Err(message) => .Err(message),
+    }
+}
+
+priv fn discover_profile_paths(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let agents_dir = std.path.join(home, ".openclaw/agents")
+    let entries: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(agents_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match entries {
+        .None => (),
+        .Some(list) => {
+            let names = Vec.new<str>()
+            for entry in list {
+                if entry.kind is .Dir {
+                    names.push(entry.name.clone())
+                }
+            }
+            names.sort_by { a, b => a.cmp(b) }
+            for name in names {
+                let candidate = std.path.join(agents_dir, name)
+                let candidate = std.path.join(candidate, "agent")
+                let candidate = std.path.join(candidate, "auth-profiles.json")
+                let exists = try {
+                    std.sys.Fs.exists(candidate)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if exists { out.push(candidate) }
+            }
+        },
+    }
+    out
+}
+
+priv fn exec_consolidate(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cli = parse_consolidate_args(args)
+    if cli.help {
+        emit(CONSOLIDATE_USAGE)
+        return 0
+    }
+    match cli.error {
+        .Some(message) => {
+            emit("consolidate-secrets: error: $message\n")
+            return 2
+        },
+        .None => (),
+    }
+    let home = resolve_home(cli.home_override, std.sys.Env.var("HOME"))
+    let master_env = std.path.join(home, ".env")
+    let bashrc = std.path.join(home, ".bashrc")
+    let gateway_unit = std.path.join(home, ".config/systemd/user/openclaw-gateway.service")
+    let openclaw_config = std.path.join(home, ".openclaw/openclaw.json")
+    let openclaw_env = std.path.join(home, ".openclaw/.env")
+    let gateway_env = std.path.join(home, ".openclaw/gateway.systemd.env")
+
+    let values = env_store_new()
+    let master_text = match read_optional(master_env) {
+        .Ok(value) => value ?? "",
+        .Err(message) => {
+            emit("consolidate-secrets: error: $message\n")
+            return 1
+        },
+    }
+    env_merge(mut values, parse_env_text(master_text))
+
+    let bashrc_text = match read_required(bashrc) {
+        .Ok(value) => value,
+        .Err(message) => {
+            emit("consolidate-secrets: error: $message\n")
+            return 1
+        },
+    }
+    let shell_split = parse_shell_secret_exports(bashrc_text)
+    env_merge(mut values, shell_split.secrets)
+    let sanitized_bashrc = shell_split.sanitized
+
+    for env_path in [openclaw_env.clone(), gateway_env.clone()] {
+        let text = match read_optional(env_path) {
+            .Ok(value) => value ?? "",
+            .Err(message) => {
+                emit("consolidate-secrets: error: $message\n")
+                return 1
+            },
+        }
+        env_merge(mut values, parse_env_text(text))
+    }
+
+    let unit_text = match read_required(gateway_unit) {
+        .Ok(value) => value,
+        .Err(message) => {
+            emit("consolidate-secrets: error: $message\n")
+            return 1
+        },
+    }
+    let unit_split = parse_unit_secret_env(unit_text, master_env)
+    env_merge(mut values, unit_split.secrets)
+    let sanitized_unit = unit_split.sanitized
+
+    let config_text = match read_required(openclaw_config) {
+        .Ok(value) => value,
+        .Err(message) => {
+            emit("consolidate-secrets: error: $message\n")
+            return 1
+        },
+    }
+    let new_config_text = match process_openclaw_config(config_text, mut values) {
+        .Ok(value) => value,
+        .Err(message) => {
+            emit("consolidate-secrets: error: openclaw config: $message\n")
+            return 1
+        },
+    }
+
+    let profile_paths = discover_profile_paths(home)
+    let new_profile_texts = Vec.new<str>()
+    for path in profile_paths {
+        let text = match read_required(path) {
+            .Ok(value) => value,
+            .Err(message) => {
+                emit("consolidate-secrets: error: $message\n")
+                return 1
+            },
+        }
+        let updated = match process_auth_profile_doc(text, mut values) {
+            .Ok(value) => value,
+            .Err(message) => {
+                emit("consolidate-secrets: error: $path: $message\n")
+                return 1
+            },
+        }
+        new_profile_texts.push(updated)
+    }
+    let profile_count = profile_paths.len()
+
+    resolve_simple_refs(mut values)
+    let stamp = stamp_compact_utc(std.sys.Clock.wall())
+
+    let backup_paths = Vec.new<str>()
+    backup_paths.push(master_env.clone())
+    backup_paths.push(bashrc.clone())
+    backup_paths.push(gateway_unit.clone())
+    backup_paths.push(openclaw_config.clone())
+    backup_paths.push(openclaw_env.clone())
+    backup_paths.push(gateway_env.clone())
+    for path in profile_paths { backup_paths.push(path.clone()) }
+    for path in backup_paths {
+        match backup_file(path, stamp) {
+            .Ok(_) => (),
+            .Err(message) => {
+                emit("consolidate-secrets: error: $message\n")
+                return 1
+            },
+        }
+    }
+
+    match write_text_mode(master_env, render_master_env(values), 384u32) {
+        .Ok(_) => (),
+        .Err(message) => {
+            emit("consolidate-secrets: error: $message\n")
+            return 1
+        },
+    }
+    match write_text_mode(bashrc, sanitized_bashrc, 420u32) {
+        .Ok(_) => (),
+        .Err(message) => {
+            emit("consolidate-secrets: error: $message\n")
+            return 1
+        },
+    }
+    match write_text_mode(gateway_unit, sanitized_unit, 420u32) {
+        .Ok(_) => (),
+        .Err(message) => {
+            emit("consolidate-secrets: error: $message\n")
+            return 1
+        },
+    }
+    match write_text_mode(openclaw_config, new_config_text, 384u32) {
+        .Ok(_) => (),
+        .Err(message) => {
+            emit("consolidate-secrets: error: $message\n")
+            return 1
+        },
+    }
+    let pi: u64 = 0
+    while pi < profile_paths.len() {
+        match write_text_mode(profile_paths[pi].clone(), new_profile_texts[pi].clone(), 384u32) {
+            .Ok(_) => (),
+            .Err(message) => {
+                emit("consolidate-secrets: error: $message\n")
+                return 1
+            },
+        }
+        pi += 1
+    }
+    let moved_header = moved_env_header(master_env)
+    match write_text_mode(openclaw_env, moved_header, 384u32) {
+        .Ok(_) => (),
+        .Err(message) => {
+            emit("consolidate-secrets: error: $message\n")
+            return 1
+        },
+    }
+    match write_text_mode(gateway_env, moved_header, 384u32) {
+        .Ok(_) => (),
+        .Err(message) => {
+            emit("consolidate-secrets: error: $message\n")
+            return 1
+        },
+    }
+
+    let line: str = "Migrated "
+    line.push_u64(env_len(values))
+    line.push(" environment variables and ")
+    line.push_u64(profile_count)
+    line.push(" agent auth stores; values were not printed.\n")
+    emit(line)
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    let raw = std.os.args()
+    if raw.len() <= 1 {
+        emit(USAGE)
+        return 0
+    }
+    let first = raw[1]
+    if first == "help" || first == "-h" || first == "--help" {
+        emit(USAGE)
+        return 0
+    }
+    let rest: [str] = if raw.len() > 2 { raw[2..] } else { [] }
+    if first == "bench-agents-md" {
+        exec_bench(rest)
+    } else if first == "migrate-to-pg" {
+        exec_migrate(rest)
+    } else if first == "consolidate-secrets" {
+        exec_consolidate(rest)
+    } else {
+        emit("fleet-misc-scripts: error: unknown subcommand '$first'\n")
+        2
+    }
+}

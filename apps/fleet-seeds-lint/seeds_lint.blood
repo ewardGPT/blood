@@ -1,0 +1,284 @@
+/// `fleet-seeds-lint`: blocking seeds lint scoped to non-closed issues.
+///
+/// Port of the fleet's `seeds-lint-gate` Python script. Only live (non-closed)
+/// issues gate a commit; historical findings on closed issues are reported but
+/// ignored. Fails open with a loud note when `sd`, its output, or the issue
+/// store cannot be read.
+namespace fleet_seeds_lint
+
+const ISSUE_STORE: str = ".seeds/issues.jsonl"
+const SEEDS_DIR: str = ".seeds"
+
+/// One `sd lint --json` finding, normalized from its loose object shape.
+@derive(Eq, Show)
+pub struct Finding {
+    pub issue_id: Option<str>,
+    pub field: str,
+    pub message: str,
+}
+
+/// One finding that blocks a commit because its issue is not closed.
+@derive(Eq, Show)
+pub struct Blocking {
+    pub issue_id: str,
+    pub status: str,
+    pub field: str,
+    pub message: str,
+}
+
+/// Scan of one lint payload against the live issue set.
+@derive(Eq, Show)
+pub struct Report {
+    pub live_count: u64,
+    pub historical: u64,
+    pub blocking: Vec<Blocking>,
+}
+
+priv fn field_of(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(value.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+/// Python `str()` for the scalar JSON values a seeds record carries.
+priv fn scalar_text(json: std.json.Value) -> Option<str> {
+    match json {
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        .Null => .Some("None"),
+        .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn truthy_id(value: std.json.Value) -> Option<str> {
+    match scalar_text(value) {
+        .Some(text) => if text.len() > 0 && text != "false" && text != "None" && text != "0" {
+            .Some(text)
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn finding_id(finding: std.json.Value) -> Option<str> {
+    for key in ["id", "issueId", "issue"] {
+        if field_of(finding, key) is .Some(value) {
+            if truthy_id(value) is .Some(id) { return .Some(id) }
+        }
+    }
+    .None
+}
+
+priv fn finding_field(finding: std.json.Value) -> str {
+    if field_of(finding, "field") is .Some(value) {
+        if scalar_text(value) is .Some(text) { return text }
+    }
+    "?"
+}
+
+priv fn finding_message(finding: std.json.Value) -> str {
+    if field_of(finding, "message") is .Some(value) {
+        if scalar_text(value) is .Some(text) { return text }
+    }
+    ""
+}
+
+priv fn parse_finding(value: std.json.Value) -> Option<Finding> {
+    if !(value is .Object { .. }) { return .None }
+    .Some(Finding {
+        issue_id: finding_id(value),
+        field: finding_field(value),
+        message: finding_message(value),
+    })
+}
+
+priv fn collect_findings(items: std.json.Value, mut out: Vec<Finding>) {
+    if !(items is .List { .. }) { return }
+    let n = items.len()
+    for i in 0..n {
+        let item = try { items.at(i)? } catch { NotFound { .. } => continue }
+        if parse_finding(item) is .Some(finding) { out.push(finding) }
+    }
+}
+
+priv fn list_first_is_object(value: std.json.Value) -> bool {
+    if value.len() == 0 { return true }
+    let first = try { value.at(0)? } catch { NotFound { .. } => return false }
+    first is .Object { .. }
+}
+
+/// Pull findings from either a top-level array or the first object value that
+/// is an array of objects (empty arrays included), matching the Python gate.
+pub fn findings_from_payload(payload: std.json.Value) -> Vec<Finding> {
+    let out = Vec.new<Finding>()
+    if payload is .List { .. } {
+        collect_findings(payload, mut out)
+        return out
+    }
+    if payload is .Object { values, .. } {
+        let count = values.len()
+        for i in 0..count {
+            let value = values.get(i).clone()
+            if value is .List { .. } && list_first_is_object(value) {
+                collect_findings(value, mut out)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// `id -> status` for every issue that is not closed. Malformed lines and
+/// records without an `id` are skipped; closed issues are omitted.
+pub fn parse_live_issues(source: str) -> Map<str, str> {
+    let live = Map.new<str, str>()
+    for raw_line in source.lines() {
+        let line = raw_line.trim()
+        if line.len() == 0 { continue }
+        let record = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }
+        if !(record is .Object { .. }) { continue }
+        let id_value = match field_of(record, "id") { .Some(v) => v, .None => continue }
+        let id = match scalar_text(id_value) { .Some(id_text) => id_text, .None => continue }
+        let status = match field_of(record, "status") {
+            .Some(value) => scalar_text(value) ?? "?",
+            .None => "?",
+        }
+        if status != "closed" { live.insert(id, status) }
+    }
+    live
+}
+
+/// Build a report from a parsed lint payload and the live issue map.
+pub fn report_for_payload(payload: std.json.Value, live: Map<str, str>) -> Report {
+    let report = Report { live_count: live.len(), historical: 0, blocking: Vec.new<Blocking>() }
+    let findings = findings_from_payload(payload)
+    for finding in findings {
+        let matched: Option<(str, str)> = match finding.issue_id {
+            .Some(id) => {
+                let known_status: Option<str> = live.lookup_str(id)
+                match known_status {
+                    .Some(status) => .Some((id.clone(), status.clone())),
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        }
+        if matched is .Some(pair) {
+            let (id, status) = pair
+            report.blocking.push(Blocking {
+                issue_id: id,
+                status,
+                field: finding.field.clone(),
+                message: finding.message.clone(),
+            })
+        } else {
+            report.historical += 1
+        }
+    }
+    report
+}
+
+pub fn render_report(report: Report) -> str {
+    let out: str = ""
+    if report.blocking.len() == 0 {
+        out.push("seeds-lint: ok - 0 findings on ")
+        out.push_u64(report.live_count)
+        out.push(" non-closed issue(s); ")
+        out.push_u64(report.historical)
+        out.push(" historical finding(s) on closed issues ignored\n")
+        return out
+    }
+    out.push("seeds-lint: ")
+    out.push_u64(report.blocking.len())
+    out.push(" finding(s) on non-closed issue(s):\n")
+    for item in report.blocking {
+        out.push("  ")
+        out.push(item.issue_id)
+        out.push(" [")
+        out.push(item.status)
+        out.push("] ")
+        out.push(item.field)
+        out.push(": ")
+        out.push(item.message)
+        out.push("\n")
+    }
+    out.push("Complete the issue record (or close it) before committing .seeds/.\n")
+    out
+}
+
+priv fn read_issue_store() -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(ISSUE_STORE)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn seeds_dir_exists() -> bool needs { std.sys.Fs } {
+    try {
+        let _entries = std.sys.Fs.list(SEEDS_DIR)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 128 + number.to_u64(),
+        .Unknown => 0,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !seeds_dir_exists() { return 0 }
+
+    let sd = std.sys.which("sd", .AllowScripts)
+    if sd is .None {
+        emit("seeds-lint: sd not on PATH - skipping\n")
+        return 0
+    }
+
+    let cmd = std.sys.command("sd")
+    std.sys.arg(mut cmd, "lint")
+    std.sys.arg(mut cmd, "--json")
+    let output = match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => out,
+        .Err(_) => {
+            emit("seeds-lint: cannot run sd - skipping\n")
+            return 0
+        },
+    }
+    let raw = output.stdout.trim()
+    if raw.len() == 0 {
+        let message: str = "seeds-lint: no lint output (sd exit "
+        message.push_u64(exit_code(output.status))
+        message.push(") - skipping\n")
+        emit(message)
+        return 0
+    }
+
+    let payload = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => {
+            emit("seeds-lint: unparsable lint output - skipping\n")
+            return 0
+        },
+    }
+
+    let issue_text = match read_issue_store() {
+        .Some(text) => text,
+        .None => {
+            emit("seeds-lint: cannot read .seeds/issues.jsonl - skipping\n")
+            return 0
+        },
+    }
+    let live = parse_live_issues(issue_text)
+    let report = report_for_payload(payload, live)
+    let has_blocking = report.blocking.len() > 0
+    emit(render_report(report))
+    if has_blocking { 1 } else { 0 }
+}

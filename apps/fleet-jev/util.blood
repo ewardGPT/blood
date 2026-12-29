@@ -1,0 +1,361 @@
+namespace fleet_jev
+
+priv const HOUR_MS: f64 = 3600000.0
+priv const MAX_DATE_MS: f64 = 8640000000000000.0
+
+priv fn starts_at(s: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > s.len() {
+        return false
+    }
+    for j in 0..prefix.len() {
+        if s.byte(at + j) != prefix.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_plain_from(s: str, needle: str, start: u64) -> Option<u64> {
+    if needle.len() == 0 {
+        return .Some(start)
+    }
+    if start + needle.len() > s.len() {
+        return .None
+    }
+    let i = start
+    while i + needle.len() <= s.len() {
+        if starts_at(s, i, needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn contains_plain(s: str, needle: str) -> bool {
+    find_plain_from(s, needle, 0) is .Some(_)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn word_before_ok(s: str, at: u64) -> bool {
+    at == 0 || !is_word_byte(s.byte(at - 1))
+}
+
+priv fn word_after_ok(s: str, end: u64) -> bool {
+    end >= s.len() || !is_word_byte(s.byte(end))
+}
+
+priv fn contains_token_low(low: str, token_low: str) -> bool {
+    let mut_from: u64 = 0
+    while true {
+        match find_plain_from(low, token_low, mut_from) {
+            .Some(at) => {
+                if word_before_ok(low, at) && word_after_ok(low, at + token_low.len()) {
+                    return true
+                }
+                mut_from = at + 1
+            },
+            .None => return false,
+        }
+    }
+    false
+}
+
+priv fn contains_token_case(s: str, token: str) -> bool {
+    let mut_from: u64 = 0
+    while true {
+        match find_plain_from(s, token, mut_from) {
+            .Some(at) => {
+                if word_before_ok(s, at) && word_after_ok(s, at + token.len()) {
+                    return true
+                }
+                mut_from = at + 1
+            },
+            .None => return false,
+        }
+    }
+    false
+}
+
+priv fn ascii_low(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn is_js_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_date_prefix(s: str) -> bool {
+    if s.len() < 11 {
+        return false
+    }
+    for i in 0..4 {
+        if !is_digit_byte(s.byte(i)) { return false }
+    }
+    if s.byte(4) != '-' { return false }
+    if !is_digit_byte(s.byte(5)) || !is_digit_byte(s.byte(6)) { return false }
+    if s.byte(7) != '-' { return false }
+    if !is_digit_byte(s.byte(8)) || !is_digit_byte(s.byte(9)) { return false }
+    s.byte(10) == 'T'
+}
+
+priv fn timestamp_ns_to_ms(ns: i64) -> i64 {
+    if ns >= 0 {
+        ns / 1000000
+    } else {
+        - ((-ns + 999999) / 1000000)
+    }
+}
+
+priv fn parse_iso_ms(s: str) -> Option<i64> {
+    if !is_date_prefix(s) {
+        return .None
+    }
+    match try std.time.parse_rfc3339(s) {
+        .Ok(ts) => .Some(timestamp_ns_to_ms(ts.ns)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn format_iso_ms(ms: i64) -> str {
+    let ts = std.time.Timestamp { ns: ms * 1000000 }
+    let raw = std.time.format_rfc3339(ts)
+    if raw.len() == 0 || raw.byte(raw.len() - 1) != 'Z' {
+        return raw
+    }
+    let t_pos: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == 'T' {
+            t_pos = i
+            break
+        }
+        i += 1
+    }
+    let dot: Option<u64> = .None
+    let j: u64 = t_pos + 1
+    while j < raw.len() - 1 {
+        if raw.byte(j) == '.' {
+            dot = .Some(j)
+            break
+        }
+        j += 1
+    }
+    let out = ""
+    match dot {
+        .None => {
+            out.push(raw[0..raw.len() - 1])
+            out.push(".000Z")
+        },
+        .Some(d) => {
+            out.push(raw[0..d + 1])
+            let frac_len = raw.len() - 1 - (d + 1)
+            let take = if frac_len < 3 { frac_len } else { 3 }
+            out.push(raw[d + 1..d + 1 + take])
+            let target_len = d + 4
+            while out.len() < target_len {
+                out.push("0")
+            }
+            out.push("Z")
+        },
+    }
+    out
+}
+
+priv fn value_as_f64(v: std.json.Value) -> Option<f64> {
+    if v.is_number() {
+        std.json.Value.as_f64(v)
+    } else {
+        .None
+    }
+}
+
+priv fn value_finite_js_date(x: f64) -> bool {
+    if x != x {
+        return false
+    }
+    if x > MAX_DATE_MS || x < -MAX_DATE_MS {
+        return false
+    }
+    true
+}
+
+priv fn value_as_timestamp_ms(v: std.json.Value) -> Option<i64> {
+    if v.is_str() {
+        let s = std.json.Value.as_str(v) ?? ""
+        if !is_date_prefix(s) {
+            return .None
+        }
+        return parse_iso_ms(s)
+    }
+    if v.is_number() {
+        match value_as_f64(v) {
+            .Some(x) => {
+                if !value_finite_js_date(x) {
+                    return .None
+                }
+                .Some(x.to_i64())
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn parse_timestamp_value(v: std.json.Value) -> Option<i64> {
+    value_as_timestamp_ms(v)
+}
+
+priv fn value_is_number(v: std.json.Value) -> bool {
+    if !v.is_number() {
+        return false
+    }
+    match value_as_f64(v) {
+        .Some(x) => x == x && x >= 0.0 && x <= 1.7976931348623157e308,
+        .None => false,
+    }
+}
+
+priv fn value_number(v: std.json.Value) -> Option<f64> {
+    if !value_is_number(v) {
+        return .None
+    }
+    value_as_f64(v)
+}
+
+priv fn value_as_bool(v: std.json.Value) -> Option<bool> {
+    if v.is_bool() {
+        std.json.Value.as_bool(v)
+    } else {
+        .None
+    }
+}
+
+priv fn value_as_string(v: std.json.Value) -> Option<str> {
+    if v.is_str() {
+        std.json.Value.as_str(v)
+    } else {
+        .None
+    }
+}
+
+priv fn jv_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() {
+        return .None
+    }
+    match try v.get(key) {
+        .Ok(x) => .Some(x),
+        .Err(_) => .None,
+    }
+}
+
+priv fn jv_has_key(v: std.json.Value, key: str) -> bool {
+    if !v.is_object() {
+        return false
+    }
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn jv_keys(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            out.push(keys[i].clone())
+        }
+    }
+    out
+}
+
+priv fn jv_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out = Vec.new<(str, std.json.Value)>()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.push((keys[i].clone(), values[i].clone()))
+        }
+    }
+    out
+}
+
+priv fn jv_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if v is .List { items } {
+        for i in 0..items.len() {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+priv fn jv_len(v: std.json.Value) -> u64 {
+    std.json.Value.len(v)
+}
+
+priv fn jv_coalesce(row: std.json.Value, first: str, second: str) -> Option<std.json.Value> {
+    match jv_get(row, first) {
+        .Some(x) => {
+            if x.is_null() {
+                jv_get(row, second)
+            } else {
+                .Some(x)
+            }
+        },
+        .None => jv_get(row, second),
+    }
+}
+
+priv fn js_number_text(x: f64) -> str {
+    if x != x {
+        return "NaN"
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, x)
+    out
+}
+
+priv fn js_truthy_string(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => s.len() > 0,
+        .None => false,
+    }
+}
+
+priv fn pad_start_spaces(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = ""
+    let pad = width - s.len()
+    let i: u64 = 0
+    while i < pad {
+        out.push(" ")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+priv fn pad_end_spaces(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}

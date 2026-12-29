@@ -1,0 +1,655 @@
+namespace fleet_jev_policy
+
+pub const MERGE_BEHAVIOR_INSTRUCTIONS: str = "Does this diff change observable behavior rather than comments, formatting, or documentation?"
+pub const MERGE_REVERSIBLE_INSTRUCTIONS: str = "Could this change be reverted without data loss or manual repair?"
+
+pub struct DiffFile {
+    pub path: str
+    pub status: str
+    pub additions: f64
+    pub deletions: f64
+}
+
+pub struct MergeInput {
+    pub pr: Option<str>
+    pub files: Vec<DiffFile>
+    pub diff: Option<str>
+    pub max_changed_lines: f64
+}
+
+pub struct MergeIssue {
+    pub code: str
+    pub severity: str
+    pub detail: str
+    pub files: Vec<str>
+}
+
+pub struct MergePlan {
+    pub issues: Vec<MergeIssue>
+    pub has_job: bool
+    pub job_pr: Option<str>
+    pub job_files: Vec<DiffFile>
+    pub job_diff: str
+}
+
+@derive(Copy)
+pub struct MergeAnswer {
+    pub present: bool
+    pub has_reversible: bool
+    pub reversible: f64
+    pub has_behavior: bool
+    pub behavior: f64
+}
+
+pub struct MergeVerdict {
+    pub level: str
+    pub reasons: Vec<str>
+}
+
+pub struct MergeArgs {
+    pub command: str
+    pub input: Option<str>
+    pub answers: Option<str>
+    pub reversible_bar: Option<f64>
+    pub behavior_bar: Option<f64>
+}
+
+pub fn merge_usage_text() -> str {
+    "usage:\n  jev-merge-cli.ts plan   --input <file|@file|-> [--json]\n  jev-merge-cli.ts decide --input <file|@file|-> --answers <file|@file|-> [--reversible-bar 0.5] [--behavior-bar 0.7]"
+}
+
+pub fn parse_merge_args(args: [str]) -> MergeArgs {
+    let command = if args.len() > 0 { args[0].clone() } else { "" }
+    let input = merge_flag_value(args, "input")
+    let answers = merge_flag_value(args, "answers")
+    let reversible_bar: Option<f64> = match merge_flag_value(args, "reversible-bar") {
+        .Some(v) => .Some(js_number_from_str(v)),
+        .None => .None,
+    }
+    let behavior_bar: Option<f64> = match merge_flag_value(args, "behavior-bar") {
+        .Some(v) => .Some(js_number_from_str(v)),
+        .None => .None,
+    }
+    MergeArgs { command, input, answers, reversible_bar, behavior_bar }
+}
+
+priv fn merge_flag_value(args: [str], name: str) -> Option<str> {
+    let flag = "--${name}"
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag {
+            if i + 1 < args.len() {
+                return .Some(args[i + 1].clone())
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn merge_input_from_json(v: std.json.Value) -> Option<MergeInput> {
+    if !v.is_object() {
+        return .None
+    }
+    let files_val = jv_get(v, "files")?
+    let files_items = jv_array_items(files_val)?
+    let files = Vec.new<DiffFile>()
+    for item in files_items {
+        if !item.is_object() {
+            return .None
+        }
+        let path = jv_get_str(item, "path")?
+        let status = match jv_get(item, "status") {
+            .Some(sv) => {
+                if sv.is_null() {
+                    "modified"
+                } else {
+                    match sv.as_str() {
+                        .Some(s) => s,
+                        .None => return .None,
+                    }
+                }
+            },
+            .None => "modified",
+        }
+        let additions = number_or_zero(item, "additions")
+        let deletions = number_or_zero(item, "deletions")
+        files.push(DiffFile { path, status, additions, deletions })
+    }
+    let pr: Option<str> = match jv_get(v, "pr") {
+        .Some(pv) => {
+            if pv.is_null() {
+                .None
+            } else {
+                pv.as_str()
+            }
+        },
+        .None => .None,
+    }
+    let diff: Option<str> = match jv_get(v, "diff") {
+        .Some(dv) => {
+            if dv.is_null() {
+                .None
+            } else {
+                dv.as_str()
+            }
+        },
+        .None => .None,
+    }
+    let max_changed_lines: f64 = match jv_get(v, "maxChangedLines") {
+        .Some(mv) => {
+            if mv.is_null() {
+                800.0
+            } else {
+                match json_finite_number(mv) {
+                    .Some(x) => x,
+                    .None => 800.0,
+                }
+            }
+        },
+        .None => 800.0,
+    }
+    .Some(MergeInput { pr, files, diff, max_changed_lines })
+}
+
+priv fn number_or_zero(v: std.json.Value, key: str) -> f64 {
+    match jv_get(v, key) {
+        .Some(x) => {
+            if x.is_null() {
+                return 0.0
+            }
+            json_finite_number(x) ?? 0.0
+        },
+        .None => 0.0,
+    }
+}
+
+priv fn normalize_path(path: str) -> str {
+    std.text.ascii_lower_str(path.trim())
+}
+
+priv fn boundary_occurrence(path: str, marker: str) -> Option<u64> {
+    let n = marker.len()
+    if n == 0 || n > path.len() {
+        return .None
+    }
+    let i: u64 = 0
+    while i + n <= path.len() {
+        if (i == 0 || path.byte(i - 1) == '/') && path[i..i + n] == marker {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_marker_followed(path: str, marker: str, allowed: str) -> bool {
+    let from: u64 = 0
+    while from + marker.len() <= path.len() {
+        let rest = path[from..path.len()]
+        let pos = match try std.text.find(rest, marker) {
+            .Ok(p) => p,
+            .Err(_) => return false,
+        }
+        let at = from + pos
+        if at == 0 || path.byte(at - 1) == '/' {
+            let after = at + marker.len()
+            if after >= path.len() || allowed.contains(path[after..after + 1]) {
+                return true
+            }
+        }
+        from = at + 1
+    }
+    false
+}
+
+priv fn ends_with_any(path: str, suffixes: [str]) -> bool {
+    for suffix in suffixes {
+        if path.ends_with(suffix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn basename_is(path: str, name: str) -> bool {
+    if path == name {
+        return true
+    }
+    path.ends_with("/${name}")
+}
+
+pub fn test_file(path: str) -> bool {
+    let p = normalize_path(path)
+    if has_dir_segment(p, "test") || has_dir_segment(p, "tests") || has_dir_segment(p, "__tests__") {
+        return true
+    }
+    if p.ends_with("_test.go") {
+        return true
+    }
+    if has_test_suffix(p, ".test.") || has_test_suffix(p, ".spec.") {
+        return true
+    }
+    // test_*.py at the basename
+    let base = basename_of(p)
+    if base.starts_with("test_") && base.ends_with(".py") && base.len() > 8 {
+        return true
+    }
+    false
+}
+
+priv fn basename_of(path: str) -> str {
+    let last: u64 = 0
+    let seen = false
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            last = i + 1
+            seen = true
+        }
+    }
+    if seen {
+        path[last..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn has_dir_segment(path: str, segment: str) -> bool {
+    has_marker_followed(path, segment, "/")
+}
+
+priv fn has_test_suffix(path: str, marker: str) -> bool {
+    let from: u64 = 0
+    while from + marker.len() < path.len() {
+        let rest = path[from..path.len()]
+        let pos = match try std.text.find(rest, marker) {
+            .Ok(p) => p,
+            .Err(_) => return false,
+        }
+        let at = from + pos
+        let suffix_start = at + marker.len()
+        if suffix_start < path.len() && suffix_is_alnum(path, suffix_start) {
+            return true
+        }
+        from = at + 1
+    }
+    false
+}
+
+priv fn suffix_is_alnum(path: str, start: u64) -> bool {
+    for i in start..path.len() {
+        let b = path.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn source_file(path: str) -> bool {
+    let p = normalize_path(path)
+    ends_with_any(p, [
+        ".ts", ".tsx", ".js", ".jsx", ".go", ".py", ".rs", ".rb", ".java", ".kt",
+        ".cs", ".cpp", ".c", ".h", ".sh", ".sql",
+    ])
+}
+
+priv fn protected_path(path: str) -> bool {
+    let p = normalize_path(path)
+    let credential_env = has_marker_followed(p, ".env", ".")
+    let id_rsa = basename_is(p, "id_rsa") || basename_is(p, "id_ed25519")
+    let key_suffix = ends_with_any(p, [".pem", ".key", ".p12", ".pfx"])
+    let credential_segment = has_marker_followed(p, "credentials", "/.") ||
+        has_marker_followed(p, "secret", "/.") || has_marker_followed(p, "secrets", "/.")
+    credential_env || id_rsa || key_suffix || credential_segment
+}
+
+priv fn review_protected_path(path: str) -> bool {
+    let p = normalize_path(path)
+    if boundary_occurrence(p, ".github/workflows/") is .Some(_) {
+        return true
+    }
+    if basename_is(p, "dockerfile") || basename_is(p, "makefile") {
+        return true
+    }
+    if has_marker_followed(p, "terraform", "/") || has_marker_followed(p, "k8s", "/") ||
+        has_marker_followed(p, "helm", "/") || has_marker_followed(p, "deploy", "/") {
+        return true
+    }
+    basename_is(p, "package.json")
+}
+
+priv fn lockfile_path(path: str) -> bool {
+    let p = normalize_path(path)
+    basename_is(p, "bun.lock") || basename_is(p, "bun.lockb") ||
+        basename_is(p, "package-lock.json") || basename_is(p, "pnpm-lock.yaml") ||
+        basename_is(p, "yarn.lock") || basename_is(p, "cargo.lock")
+}
+
+priv fn migration_path(path: str) -> bool {
+    let p = normalize_path(path)
+    has_marker_followed(p, "migration", "/") || has_marker_followed(p, "migrations", "/") ||
+        has_marker_followed(p, "schema", "/") || p.ends_with(".sql") || p.ends_with(".prisma")
+}
+
+pub fn merge_issues(input: MergeInput) -> Vec<MergeIssue> {
+    let issues = Vec.new<MergeIssue>()
+    if input.files.len() == 0 {
+        issues.push(MergeIssue {
+            code: "no_files",
+            severity: "review",
+            detail: "the diff has no files",
+            files: Vec.new<str>(),
+        })
+    }
+    for file in input.files {
+        let p = normalize_path(file.path)
+        if protected_path(p) {
+            issues.push(MergeIssue {
+                code: "protected_path",
+                severity: "block",
+                detail: "credential-shaped path: a diff here can leak a secret: ${file.path}",
+                files: single_path(file.path),
+            })
+        }
+        if review_protected_path(p) {
+            issues.push(MergeIssue {
+                code: "protected_path",
+                severity: "review",
+                detail: "CI, packaging, or deploy surface: ${file.path}",
+                files: single_path(file.path),
+            })
+        }
+        if lockfile_path(p) {
+            issues.push(MergeIssue {
+                code: "protected_path",
+                severity: "review",
+                detail: "lockfile churn hides dependency changes: ${file.path}",
+                files: single_path(file.path),
+            })
+        }
+        if migration_path(p) {
+            issues.push(MergeIssue {
+                code: "migration",
+                severity: "review",
+                detail: "schema or data migration: check reversibility and backups: ${file.path}",
+                files: single_path(file.path),
+            })
+        }
+        if file.status == "deleted" && test_file(p) {
+            issues.push(MergeIssue {
+                code: "test_deletion",
+                severity: "block",
+                detail: "a test file is deleted: ${file.path}",
+                files: single_path(file.path),
+            })
+        }
+    }
+    let total: f64 = 0.0
+    for file in input.files {
+        total += file.additions + file.deletions
+    }
+    let max = input.max_changed_lines
+    if total > max {
+        issues.push(MergeIssue {
+            code: "large_diff",
+            severity: "review",
+            detail: "${f64_text(total)} changed lines exceeds the review bound ${f64_text(max)}",
+            files: Vec.new<str>(),
+        })
+    }
+    let source_changed = false
+    let tests_changed = false
+    for file in input.files {
+        let p = normalize_path(file.path)
+        if test_file(p) {
+            tests_changed = true
+        } else if source_file(p) {
+            source_changed = true
+        }
+    }
+    if source_changed && !tests_changed {
+        issues.push(MergeIssue {
+            code: "no_tests_with_source",
+            severity: "review",
+            detail: "source changed but no test file did",
+            files: Vec.new<str>(),
+        })
+    }
+    let has_diff = match input.diff {
+        .Some(d) => d.trim().len() > 0,
+        .None => false,
+    }
+    if !has_diff {
+        issues.push(MergeIssue {
+            code: "no_diff_excerpt",
+            severity: "review",
+            detail: "no diff excerpt supplied: behavior and reversibility cannot be judged",
+            files: Vec.new<str>(),
+        })
+    }
+    issues
+}
+
+pub fn merge_plan(input: MergeInput) -> MergePlan {
+    let issues = merge_issues(input)
+    let has_diff = match input.diff {
+        .Some(d) => d.trim().len() > 0,
+        .None => false,
+    }
+    let job_diff = if has_diff {
+        let raw = match input.diff { .Some(d) => d, .None => "" }
+        if raw.len() <= 12000 {
+            raw.clone()
+        } else {
+            let cut = std.text.floor_char_boundary(raw, 12000)
+            raw[0..cut].clone()
+        }
+    } else {
+        ""
+    }
+    MergePlan {
+        issues,
+        has_job: has_diff,
+        job_pr: input.pr.clone(),
+        job_files: input.files.clone(),
+        job_diff,
+    }
+}
+
+pub fn js_truthy(v: std.json.Value) -> bool {
+    if v.is_null() {
+        return false
+    }
+    if v.is_bool() {
+        return v.as_bool() ?? false
+    }
+    if v.is_number() {
+        let x = json_finite_number(v) ?? 0.0
+        return x != 0.0
+    }
+    if v.is_str() {
+        let s = v.as_str() ?? ""
+        return s.len() > 0
+    }
+    true
+}
+
+pub fn parse_merge_answer(answers: Option<std.json.Value>) -> MergeAnswer {
+    let empty = MergeAnswer { present: false, has_reversible: false, reversible: 0.0, has_behavior: false, behavior: 0.0 }
+    let root = match answers { .Some(v) => v, .None => return empty }
+    if !root.is_object() {
+        return empty
+    }
+    let answer_val = match jv_get(root, "merge") { .Some(v) => v, .None => return empty }
+    if !js_truthy(answer_val) {
+        return empty
+    }
+    if !answer_val.is_object() {
+        return MergeAnswer { present: true, has_reversible: false, reversible: 0.0, has_behavior: false, behavior: 0.0 }
+    }
+    let result = MergeAnswer { present: true, has_reversible: false, reversible: 0.0, has_behavior: false, behavior: 0.0 }
+    match jv_get(answer_val, "reversible") {
+        .Some(rev_obj) => {
+            if rev_obj.is_object() {
+                match jv_get(rev_obj, "noul") {
+                    .Some(nv) => match json_finite_number(nv) {
+                        .Some(x) => {
+                            result.has_reversible = true
+                            result.reversible = x
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    match jv_get(answer_val, "behavior_change") {
+        .Some(beh_obj) => {
+            if beh_obj.is_object() {
+                match jv_get(beh_obj, "noul") {
+                    .Some(nv) => match json_finite_number(nv) {
+                        .Some(x) => {
+                            result.has_behavior = true
+                            result.behavior = x
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    result
+}
+
+priv fn level_rank(level: str) -> u64 {
+    if level == "block" { 2 } else if level == "review" { 1 } else { 0 }
+}
+
+pub fn decide_merge(plan: MergePlan, answer: MergeAnswer, reversible_bar_opt: Option<f64>, behavior_bar_opt: Option<f64>) -> MergeVerdict {
+    let reversible_bar = reversible_bar_opt ?? 0.5
+    let behavior_bar = behavior_bar_opt ?? 0.7
+    let reasons = Vec.new<str>()
+    let level = "allow"
+    for issue in plan.issues {
+        let next = if issue.severity == "block" { "block" } else { "review" }
+        if level_rank(next) > level_rank(level) {
+            level = next
+        }
+        reasons.push("${issue.code}: ${issue.detail}")
+    }
+    let tests_changed = if !plan.has_job {
+        true
+    } else {
+        let found = false
+        for file in plan.job_files {
+            if test_file(file.path) {
+                found = true
+            }
+        }
+        found
+    }
+    if plan.has_job {
+        if !answer.present {
+            if level_rank("review") > level_rank(level) {
+                level = "review"
+            }
+            reasons.push("merge: no answer yet")
+        } else {
+            if !answer.has_reversible {
+                if level_rank("review") > level_rank(level) {
+                    level = "review"
+                }
+                reasons.push("merge: reversibility unanswered")
+            } else if answer.reversible < reversible_bar {
+                if level_rank("review") > level_rank(level) {
+                    level = "review"
+                }
+                reasons.push("merge: probably not reversible (${fmt_fixed_two(answer.reversible)})")
+            }
+            if answer.has_behavior && answer.behavior >= behavior_bar && !tests_changed {
+                if level_rank("review") > level_rank(level) {
+                    level = "review"
+                }
+                reasons.push("merge: behavior changed (${fmt_fixed_two(answer.behavior)}) with no test change")
+            }
+        }
+    }
+    MergeVerdict { level, reasons }
+}
+
+pub fn merge_plan_json(plan: MergePlan) -> Json {
+    let issues = Vec.new<Json>()
+    for issue in plan.issues {
+        let files = Vec.new<Json>()
+        for f in issue.files {
+            files.push(jstr(f))
+        }
+        issues.push(jobj([
+            ("code", jstr(issue.code)),
+            ("severity", jstr(issue.severity)),
+            ("detail", jstr(issue.detail)),
+            ("files", jarr(files)),
+        ]))
+    }
+    let jobs = Vec.new<Json>()
+    if plan.has_job {
+        let files = Vec.new<Json>()
+        for file in plan.job_files {
+            files.push(jobj([
+                ("path", jstr(file.path)),
+                ("status", jstr(file.status)),
+                ("additions", jfloat(file.additions)),
+                ("deletions", jfloat(file.deletions)),
+            ]))
+        }
+        let pr = match plan.job_pr {
+            .Some(s) => jstr(s),
+            .None => jnull(),
+        }
+        jobs.push(jobj([
+            ("id", jstr("merge")),
+            ("state", jobj([
+                ("pr", pr),
+                ("files", jarr(files)),
+                ("diff", jstr(plan.job_diff)),
+            ])),
+            ("questions", jobj([
+                ("behavior_change", jobj([
+                    ("type", jstr("noul")),
+                    ("instructions", jstr(MERGE_BEHAVIOR_INSTRUCTIONS)),
+                ])),
+                ("reversible", jobj([
+                    ("type", jstr("noul")),
+                    ("instructions", jstr(MERGE_REVERSIBLE_INSTRUCTIONS)),
+                ])),
+            ])),
+        ]))
+    }
+    jobj([
+        ("issues", jarr(issues)),
+        ("jobs", jarr(jobs)),
+    ])
+}
+
+pub fn merge_verdict_json(verdict: MergeVerdict) -> Json {
+    let reasons = Vec.new<Json>()
+    for r in verdict.reasons {
+        reasons.push(jstr(r))
+    }
+    jobj([
+        ("level", jstr(verdict.level)),
+        ("reasons", jarr(reasons)),
+    ])
+}
+
+priv fn single_path(path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(path.clone())
+    out
+}

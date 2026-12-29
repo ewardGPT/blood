@@ -1,0 +1,147 @@
+namespace fleet_vault_query_tests
+
+const SAMPLE: str = "{\"generated_at\":\"2026-12-29T08:11:06Z\",\"vault\":\"/v\",\"graph\":{\"nodes\":5,\"links\":7},\"counts\":{\"projects\":2},\"projects\":{\"icm\":{\"tag\":\"ICM\",\"aliases\":[\"icm\",\"icm-alt\"],\"path\":\"/x\",\"domain\":\"misc\",\"graph_nodes\":58,\"gortex\":false,\"seeds_open\":0},\"other\":{\"tag\":\"Beta\",\"aliases\":[\"b\"],\"path\":null,\"domain\":\"agents\",\"graph_nodes\":10,\"gortex\":true,\"seeds_open\":3}},\"open_tasks\":{\"a\":1}}"
+
+priv fn projects_of(text: str) -> Vec<fleet_vault_query.Project> {
+    match fleet_vault_query.parse_projects(text) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            Vec.new<fleet_vault_query.Project>()
+        },
+    }
+}
+
+priv fn stats_of(text: str) -> str {
+    match fleet_vault_query.stats_json(text) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn json_of(text: str) -> std.json.Value {
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn sample_projects() -> Vec<fleet_vault_query.Project> {
+    projects_of(SAMPLE)
+}
+
+test "parse_projects preserves order and extracts fields" {
+    let projects = sample_projects()
+    assert projects.len() == 2
+    assert projects[0].slug == "icm"
+    assert projects[0].tag_display == "ICM"
+    assert projects[0].path_display == "/x"
+    assert projects[0].domain_display == "misc"
+    assert projects[0].graph_nodes_display == "58"
+    assert projects[0].gortex_display == "False"
+    assert projects[0].seeds_open_display == "0"
+    assert projects[0].aliases.len() == 2
+    assert projects[0].aliases[0] == "icm"
+    assert projects[0].aliases[1] == "icm-alt"
+    assert projects[1].slug == "other"
+    assert projects[1].path_display == "None"
+    assert projects[1].gortex_display == "True"
+    assert projects[1].seeds_open_display == "3"
+}
+
+test "parse_projects handles missing and null fields" {
+    let got = projects_of("{\"projects\":{\"bare\":{},\"nulltag\":{\"tag\":null,\"aliases\":null}}}")
+    assert got.len() == 2
+    assert got[0].slug == "bare"
+    assert got[0].match_tag == ""
+    assert got[0].tag_display == "None"
+    assert got[0].path_display == "None"
+    assert got[0].aliases.len() == 0
+    assert got[1].slug == "nulltag"
+    assert got[1].match_tag == "None"
+    assert got[1].tag_display == "None"
+    assert got[1].aliases.len() == 0
+}
+
+test "parse_projects handles empty containers and invalid json" {
+    assert projects_of("{}").len() == 0
+    assert projects_of("{\"projects\":null}").len() == 0
+    assert projects_of("{\"projects\":[]}").len() == 0
+    assert fleet_vault_query.parse_projects("{") is .Err(_)
+    assert fleet_vault_query.parse_projects("not json") is .Err(_)
+}
+
+test "project matching is case-insensitive substring over slug tag aliases" {
+    let projects = sample_projects()
+    let by_slug = fleet_vault_query.match_project_indices(projects, "ICM")
+    assert by_slug.len() == 1
+    assert by_slug[0] == 0
+    let by_alias = fleet_vault_query.match_project_indices(projects, "icm-alt")
+    assert by_alias.len() == 1
+    assert by_alias[0] == 0
+    let by_tag = fleet_vault_query.match_project_indices(projects, "bet")
+    assert by_tag.len() == 1
+    assert by_tag[0] == 1
+    let by_other_alias = fleet_vault_query.match_project_indices(projects, "B")
+    assert by_other_alias.len() == 1
+    assert by_other_alias[0] == 1
+    assert fleet_vault_query.match_project_indices(projects, "zzz").len() == 0
+}
+
+test "missing tag does not match none while null tag does" {
+    let got = projects_of("{\"projects\":{\"bare\":{},\"nulltag\":{\"tag\":null}}}")
+    let hits = fleet_vault_query.match_project_indices(got, "none")
+    assert hits.len() == 1
+    assert hits[0] == 1
+}
+
+test "render_project_line matches python output" {
+    let projects = sample_projects()
+    let text = fleet_vault_query.render_project_line(projects[0], "/v")
+    assert text == "icm: /v/Projects/icm.md\n  tag: ICM  path: /x\n  domain: misc  graph nodes: 58  gortex: False  open tasks: 0\n"
+    assert fleet_vault_query.hub_path("/v", "icm") == "/v/Projects/icm.md"
+    assert fleet_vault_query.hub_path(".", "icm") == "Projects/icm.md"
+}
+
+test "render_hub_suffix adds blank line and truncates at 3000 chars" {
+    assert fleet_vault_query.render_hub_suffix("abc") == "\nabc\n"
+    let long = std.text.repeat("y", 3100)
+    let got = fleet_vault_query.render_hub_suffix(long)
+    assert got.len() == 1 + 3000 + 1
+    assert got.starts_with("\nyyy")
+}
+
+test "stats_json matches python json.dumps indent=2" {
+    let got = stats_of(SAMPLE)
+    let want = "{\n  \"vault\": \"/v\",\n  \"generated_at\": \"2026-12-29T08:11:06Z\",\n  \"counts\": {\n    \"projects\": 2\n  },\n  \"graph\": {\n    \"nodes\": 5,\n    \"links\": 7\n  }\n}"
+    assert got == want
+}
+
+test "stats_json pads missing fields with null and escapes non-ascii" {
+    let empty = stats_of("{}")
+    let want_empty = "{\n  \"vault\": null,\n  \"generated_at\": null,\n  \"counts\": null,\n  \"graph\": null\n}"
+    assert empty == want_empty
+    let uni = stats_of("{\"vault\":\"café\",\"extra\":1}")
+    assert uni.contains("\"vault\": \"caf\\u00e9\"")
+    assert !uni.contains("extra")
+    assert fleet_vault_query.stats_json("{") is .Err(_)
+}
+
+test "value_python_str and repr render scalars and containers" {
+    let b = fleet_vault_query.value_python_repr(json_of("true"))
+    assert b == "True"
+    let n = fleet_vault_query.value_python_str(json_of("12"))
+    assert n == "12"
+    let s = fleet_vault_query.value_python_str(json_of("\"hi\""))
+    assert s == "hi"
+    let l = fleet_vault_query.value_python_repr(json_of("[\"a\", 1, false, null]"))
+    assert l == "['a', 1, False, None]"
+    let o = fleet_vault_query.value_python_repr(json_of("{\"k\": \"v\"}"))
+    assert o == "{'k': 'v'}"
+}

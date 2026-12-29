@@ -1,0 +1,157 @@
+/// Pure scripts, argv builders and output assembly for `warren-maintenance`.
+namespace fleet_warren_ops
+
+pub const RETENTION_TIMEOUT_MS: u64 = 600_000
+pub const ARCHIVE_TIMEOUT_MS: u64 = 300_000
+pub const DISK_TIMEOUT_MS: u64 = 60_000
+
+/// Python script run inside the Warren container. `-c <code>` replaces the original
+/// stdin-fed `docker exec -i ... python3`; SQL and behavior are identical.
+pub fn retention_code_for(db_path: str) -> str {
+    let out: str = ""
+    out.push("import sqlite3\n")
+    out.push("c = sqlite3.connect(")
+    out.push(python_repr(db_path))
+    out.push(")\n")
+    out.push("total = 0\n")
+    out.push("batches = 0\n")
+    out.push("while batches < 200:\n")
+    out.push("    cur = c.execute(\"\"\"\n")
+    out.push("        DELETE FROM events WHERE rowid IN (\n")
+    out.push("          SELECT rowid FROM events\n")
+    out.push("          WHERE run_id IN (\n")
+    out.push("            SELECT id FROM runs\n")
+    out.push("            WHERE state IN ('failed','cancelled')\n")
+    out.push("              AND started_at < datetime('now','-14 days')\n")
+    out.push("          ) LIMIT 5000\n")
+    out.push("        )\n")
+    out.push("    \"\"\")\n")
+    out.push("    c.commit()\n")
+    out.push("    n = cur.rowcount\n")
+    out.push("    if n == 0:\n")
+    out.push("        break\n")
+    out.push("    total += n\n")
+    out.push("    batches += 1\n")
+    out.push("    if batches % 10 == 0:\n")
+    out.push("        c.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n")
+    out.push("c.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n")
+    out.push("print(f\"events_pruned={total} batches={batches}\")\n")
+    out
+}
+
+pub fn container_python_argv(container: str, code: str) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push("exec")
+    argv.push(container.clone())
+    argv.push("python3")
+    argv.push("-c")
+    argv.push(code.clone())
+    argv
+}
+
+priv fn is_shell_safe_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '/'
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+priv fn shell_word(path: str) -> str {
+    if path.len() == 0 {
+        return "''"
+    }
+    let safe: bool = path.byte(0) != '-'
+    let i: u64 = 0
+    while i < path.len() {
+        if !is_shell_safe_char(path.byte(i)) {
+            safe = false
+            break
+        }
+        i += 1
+    }
+    if safe {
+        return path.clone()
+    }
+    let out: str = "'"
+    let at: u64 = 0
+    while at < path.len() {
+        let d: std.text.Decoded = std.text.decode_char(path, at)
+        if d.len == 1 && path.byte(at) == '\'' {
+            out.push("'\\''")
+        } else {
+            out.push(path[at..at + d.len])
+        }
+        at += d.len
+    }
+    out.push("'")
+    out
+}
+
+pub fn archive_purge_shell(archive_path: str) -> str {
+    let p: str = shell_word(archive_path)
+    "find $p -mindepth 1 -maxdepth 1 -type d -mmin +4320 -exec rm -rf {} + 2>/dev/null; echo -n 'archives_left='; ls $p 2>/dev/null | wc -l; echo -n ' size='; du -sh $p 2>/dev/null | cut -f1"
+}
+
+pub fn archive_purge_argv(container: str, archive_path: str) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push("exec")
+    argv.push(container.clone())
+    argv.push("sh")
+    argv.push("-c")
+    argv.push(archive_purge_shell(archive_path))
+    argv
+}
+
+pub fn disk_check_shell(data_dir: str) -> str {
+    let p: str = shell_word(data_dir)
+    "df -h $p | tail -1 | awk '{print \"disk_used=\" $5 \" free=\" $4}'"
+}
+
+pub fn disk_check_argv(container: str, data_dir: str) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push("exec")
+    argv.push(container.clone())
+    argv.push("sh")
+    argv.push("-c")
+    argv.push(disk_check_shell(data_dir))
+    argv
+}
+
+pub fn retention_stderr_excerpt(stderr: str) -> str {
+    prefix_chars(stderr.trim(), 200)
+}
+
+/// Mirrors the original summary assembly:
+/// retention output only when `events_pruned=` is present and not `events_pruned=0`,
+/// `retention_error: <last 120 chars>` when the truncated stderr contains `Traceback`,
+/// plus the trimmed archive and disk command stdout joined by ` | `.
+@derive(Eq, Show)
+pub struct MaintenanceOutput {
+    pub retention_stdout: str
+    pub retention_stderr: str
+    pub archive_stdout: str
+    pub disk_stdout: str
+}
+
+pub fn format_maintenance_output(outputs: MaintenanceOutput) -> str {
+    let parts = Vec.new<str>()
+    let out: str = outputs.retention_stdout.trim()
+    if out.contains("events_pruned=") && !out.contains("events_pruned=0") {
+        parts.push(out.clone())
+    }
+    let err: str = retention_stderr_excerpt(outputs.retention_stderr)
+    if err.contains("Traceback") {
+        let line: str = "retention_error: "
+        line.push(suffix_chars(err, 120))
+        parts.push(line)
+    }
+    parts.push(outputs.archive_stdout.trim().clone())
+    parts.push(outputs.disk_stdout.trim().clone())
+    let joined: str = std.text.join(parts, " | ")
+    let final: str = joined
+    final.push("\n")
+    final
+}

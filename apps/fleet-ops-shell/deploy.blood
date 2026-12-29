@@ -1,0 +1,127 @@
+namespace fleet_ops_shell
+
+pub struct DeployEnvRaw {
+    pub home: Option<str> = .None
+    pub warren_deploy_build: Option<str> = .None
+    pub warren_fork_url: Option<str> = .None
+    pub warren_dir: Option<str> = .None
+    pub warren_image: Option<str> = .None
+    pub warren_health_url: Option<str> = .None
+    pub warren_deploy_attempts: Option<str> = .None
+    pub warren_deploy_interval: Option<str> = .None
+}
+
+pub struct DeployConfig {
+    pub build_dir: str
+    pub fork_url: str
+    pub warren_dir: str
+    pub image: str
+    pub health_url: str
+    pub attempts: u64
+    pub interval_secs: u64
+}
+
+pub fn resolve_deploy_config(raw: DeployEnvRaw) -> DeployConfig {
+    let home = home_or(raw.home, "/tmp")
+    let attempts = match raw.warren_deploy_attempts {
+        .Some(text) => parse_u64_option(text) ?? 30,
+        .None => 30,
+    }
+    let interval = match raw.warren_deploy_interval {
+        .Some(text) => parse_u64_option(text) ?? 5,
+        .None => 5,
+    }
+    DeployConfig {
+        build_dir: env_text(raw.warren_deploy_build, "/tmp/warren-deploy"),
+        fork_url: env_text(raw.warren_fork_url, "https://github.com/ewardGPT/warren.git"),
+        warren_dir: env_text(raw.warren_dir, join_path(home, "warren")),
+        image: env_text(raw.warren_image, "warren:local"),
+        health_url: env_text(raw.warren_health_url, "http://localhost:8084/healthz"),
+        attempts,
+        interval_secs: interval,
+    }
+}
+
+pub fn deploy_clone_plan(cfg: DeployConfig) -> CmdPlan {
+    let args: Vec<str> = ["clone", "--depth", "1", cfg.fork_url.clone(), cfg.build_dir.clone()]
+    plan("git", args)
+}
+
+pub fn deploy_rev_parse_plan(cfg: DeployConfig) -> CmdPlan {
+    let args: Vec<str> = ["-C", cfg.build_dir.clone(), "rev-parse", "--short", "HEAD"]
+    plan("git", args)
+}
+
+pub fn deploy_build_plan(cfg: DeployConfig) -> CmdPlan {
+    let args: Vec<str> = ["build", "-t", cfg.image.clone(), "."]
+    plan("docker", args)
+}
+
+pub fn deploy_compose_plan() -> CmdPlan {
+    let args: Vec<str> = [
+        "compose", "up", "-d", "--no-deps", "--no-build", "--force-recreate", "warren",
+    ]
+    plan("docker", args)
+}
+
+pub fn curl_health_plan(url: str, timeout_secs: u64, silent_show_errors: bool) -> CmdPlan {
+    let flag = if silent_show_errors { "-fsS" } else { "-sf" }
+    let timeout = "-m ${timeout_secs}"
+    let args: Vec<str> = [flag, timeout, url.clone()]
+    plan("curl", args)
+}
+
+pub fn tail_lines(text: str, count: u64) -> str {
+    let lines = Vec.new<str>()
+    for line in text.lines() {
+        lines.push(line.clone())
+    }
+    let n = lines.len()
+    let start = if n > count { n - count } else { 0 }
+    let out: str = ""
+    let i = start
+    while i < n {
+        out.push(lines[i])
+        out.push("\n")
+        i += 1
+    }
+    out
+}
+
+pub fn head_lines(text: str, count: u64) -> str {
+    let lines = Vec.new<str>()
+    for line in text.lines() {
+        lines.push(line.clone())
+    }
+    let n = lines.len()
+    let end = if n < count { n } else { count }
+    let out: str = ""
+    let i: u64 = 0
+    while i < end {
+        out.push(lines[i])
+        out.push("\n")
+        i += 1
+    }
+    out
+}
+
+pub fn deploy_cloned_line(short_head: str) -> str {
+    "cloned fork main: ${short_head}\n"
+}
+
+pub fn deploy_deployed_line(elapsed_secs: u64) -> str {
+    "warren deployed: healthy after ${elapsed_secs}s\n"
+}
+
+pub fn deploy_failed_line(cfg: DeployConfig) -> str {
+    let total = cfg.attempts * cfg.interval_secs
+    "DEPLOY FAILED: no healthz after ${total}s\n"
+}
+
+pub fn deploy_build_banner() -> str {
+    "building warren:local ...\n"
+}
+
+pub fn deploy_recreate_banner() -> str {
+    "recreating container (--no-build uses the fresh warren:local) ...\n"
+}

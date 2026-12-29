@@ -1,0 +1,175 @@
+namespace fleet_vault_query_tests
+
+priv fn parse_cmd(args: [str]) -> fleet_vault_query.Command {
+    match fleet_vault_query.parse_args(args) {
+        .Ok(cmd) => cmd,
+        .Err(_) => {
+            assert false
+            fleet_vault_query.Command.Stats
+        },
+    }
+}
+
+priv fn parse_err(args: [str]) -> fleet_vault_query.ParseError {
+    match fleet_vault_query.parse_args(args) {
+        .Ok(_) => {
+            assert false
+            fleet_vault_query.ParseError.MissingCommand
+        },
+        .Err(err) => err,
+    }
+}
+
+priv fn search_of(args: [str]) -> fleet_vault_query.SearchOptions {
+    match parse_cmd(args) {
+        .Search { opts } => opts,
+        _ => {
+            assert false
+            fleet_vault_query.SearchOptions { pattern: "", graphify: false, ignore_case: false, max: 0 }
+        },
+    }
+}
+
+test "search defaults match argparse" {
+    let o = search_of(["search", "foo"])
+    assert o.pattern == "foo"
+    assert !o.graphify
+    assert !o.ignore_case
+    assert o.max == 200
+}
+
+test "search parses all flags in any order" {
+    let o = search_of(["search", "-i", "--graphify", "--max", "5", "foo"])
+    assert o.pattern == "foo"
+    assert o.graphify
+    assert o.ignore_case
+    assert o.max == 5
+}
+
+test "search accepts equals syntax and long-option abbreviations" {
+    let o = search_of(["search", "--max=3", "--graph", "--ig", "foo"])
+    assert o.pattern == "foo"
+    assert o.max == 3
+    assert o.graphify
+    assert o.ignore_case
+    let o2 = search_of(["search", "--m", "7", "foo"])
+    assert o2.max == 7
+}
+
+test "search accepts negative max inline and through --" {
+    let o = search_of(["search", "--max=-2", "foo"])
+    assert o.max == -2
+    let o2 = search_of(["search", "--", "-foo"])
+    assert o2.pattern == "-foo"
+    assert o2.max == 200
+    assert search_of(["search", "-12"]).pattern == "-12"
+}
+
+test "search int parsing handles sign and bounds" {
+    assert search_of(["search", "--max=+7", "x"]).max == 7
+    assert search_of(["search", "--max=9223372036854775807", "x"]).max == 9223372036854775807
+    assert search_of(["search", "--max=-9223372036854775808", "x"]).max == std.i64.MIN
+    assert parse_err(["search", "--max=9223372036854775808", "x"]) is fleet_vault_query.ParseError.InvalidInt { .. }
+}
+
+test "search errors mirror argparse" {
+    assert parse_err(["search"]) is fleet_vault_query.ParseError.MissingRequired { cmd: "search", name: "pattern" }
+    assert parse_err(["search", "a", "b", "c"]) is fleet_vault_query.ParseError.Unrecognized { .. }
+    assert parse_err(["search", "--max", "x", "foo"]) is fleet_vault_query.ParseError.InvalidInt { cmd: "search", flag: "--max", value: "x" }
+    assert parse_err(["search", "--max"]) is fleet_vault_query.ParseError.MissingValue { cmd: "search", flag: "--max" }
+    assert search_of(["search", "--max", "-2", "foo"]).max == -2
+    assert parse_err(["search", "--max", "-i", "foo"]) is fleet_vault_query.ParseError.MissingValue { .. }
+    assert parse_err(["search", "--ignore-case=1", "foo"]) is fleet_vault_query.ParseError.UnexpectedValue { .. }
+    assert parse_err(["search", "-x", "foo"]) is fleet_vault_query.ParseError.Unrecognized { .. }
+    assert parse_err(["search", "--wat", "foo"]) is fleet_vault_query.ParseError.Unrecognized { .. }
+}
+
+test "search extra positional message names all extras" {
+    let err = parse_err(["search", "a", "b", "c"])
+    assert fleet_vault_query.error_message(err) == "unrecognized arguments: b c"
+}
+
+test "top-level dispatch and errors" {
+    assert parse_err([]) is fleet_vault_query.ParseError.MissingCommand
+    assert parse_err(["--help"]) is fleet_vault_query.ParseError.Help { topic: "" }
+    assert parse_err(["-h"]) is fleet_vault_query.ParseError.Help { topic: "" }
+    assert parse_err(["nope"]) is fleet_vault_query.ParseError.UnknownCommand { name: "nope" }
+    assert parse_err(["--foo"]) is fleet_vault_query.ParseError.Unrecognized { .. }
+    assert parse_cmd(["stats"]) is fleet_vault_query.Command.Stats
+}
+
+test "help works for every subcommand" {
+    assert parse_err(["search", "--help"]) is fleet_vault_query.ParseError.Help { topic: "search" }
+    assert parse_err(["project", "-h"]) is fleet_vault_query.ParseError.Help { topic: "project" }
+    assert parse_err(["open", "--help"]) is fleet_vault_query.ParseError.Help { topic: "open" }
+    assert parse_err(["links", "--help"]) is fleet_vault_query.ParseError.Help { topic: "links" }
+    assert parse_err(["graph", "--help"]) is fleet_vault_query.ParseError.Help { topic: "graph" }
+    assert parse_err(["gortex", "--help"]) is fleet_vault_query.ParseError.Help { topic: "gortex" }
+    assert parse_err(["stats", "-h"]) is fleet_vault_query.ParseError.Help { topic: "stats" }
+    assert fleet_vault_query.help_text("").contains("search")
+    assert fleet_vault_query.usage_line("search") == "usage: vault-query search [-h] [--graphify] [-i] [--max MAX] pattern"
+}
+
+test "project open links parse positionals and open cat flag" {
+    assert parse_cmd(["project", "icm"]) is fleet_vault_query.Command.Project { name: "icm" }
+    assert parse_cmd(["open", "Home"]) is fleet_vault_query.Command.Open { note: "Home", want_cat: false }
+    assert parse_cmd(["open", "--cat", "Home"]) is fleet_vault_query.Command.Open { note: "Home", want_cat: true }
+    assert parse_cmd(["open", "Home", "--cat"]) is fleet_vault_query.Command.Open { note: "Home", want_cat: true }
+    assert parse_cmd(["open", "--", "--weird"]) is fleet_vault_query.Command.Open { note: "--weird", want_cat: false }
+    assert parse_err(["project"]) is fleet_vault_query.ParseError.MissingRequired { cmd: "project", name: "name" }
+    assert parse_err(["links"]) is fleet_vault_query.ParseError.MissingRequired { cmd: "links", name: "note" }
+    assert parse_err(["open", "--cat=x", "n"]) is fleet_vault_query.ParseError.UnexpectedValue { .. }
+    assert parse_err(["links", "--cat", "n"]) is fleet_vault_query.ParseError.Unrecognized { .. }
+    assert parse_err(["project", "a", "b"]) is fleet_vault_query.ParseError.Unrecognized { .. }
+}
+
+test "graph and gortex collect question text and remainder extras" {
+    match parse_cmd(["graph", "what", "is", "x"]) {
+        .Graph { question, extra } => {
+            assert std.text.join(question, " ") == "what is x"
+            assert extra.len() == 0
+        },
+        _ => assert false,
+    }
+    match parse_cmd(["graph", "what", "is", "--limit", "--foo", "2"]) {
+        .Graph { question, extra } => {
+            assert std.text.join(question, " ") == "what is"
+            assert std.text.join(extra, " ") == "--limit --foo 2"
+        },
+        _ => assert false,
+    }
+    match parse_cmd(["graph", "what", "--", "--x", "y"]) {
+        .Graph { question, extra } => {
+            assert std.text.join(question, " ") == "what --x y"
+            assert extra.len() == 0
+        },
+        _ => assert false,
+    }
+    match parse_cmd(["gortex", "find", "index", "--deep", "3"]) {
+        .Gortex { task, extra } => {
+            assert std.text.join(task, " ") == "find index"
+            assert std.text.join(extra, " ") == "--deep 3"
+        },
+        _ => assert false,
+    }
+    assert parse_err(["graph"]) is fleet_vault_query.ParseError.MissingRequired { cmd: "graph", name: "question" }
+    assert parse_err(["graph", "--foo"]) is fleet_vault_query.ParseError.Unrecognized { .. }
+    assert parse_err(["gortex"]) is fleet_vault_query.ParseError.MissingRequired { cmd: "gortex", name: "task" }
+}
+
+test "stats rejects extra arguments and flags" {
+    assert parse_err(["stats", "extra"]) is fleet_vault_query.ParseError.Unrecognized { .. }
+    assert parse_err(["stats", "--bad"]) is fleet_vault_query.ParseError.Unrecognized { .. }
+    assert parse_cmd(["stats", "--"]) is fleet_vault_query.Command.Stats
+}
+
+test "error rendering includes usage and command context" {
+    let err = parse_err(["search"])
+    assert fleet_vault_query.error_topic(err) == "search"
+    let text = fleet_vault_query.render_error(err)
+    assert text.starts_with("usage: vault-query search [-h]")
+    assert text.contains("vault-query search: error: the following arguments are required: pattern")
+    let top = fleet_vault_query.render_error(parse_err([]))
+    assert top.starts_with("usage: vault-query [-h]")
+    assert top.ends_with("vault-query: error: the following arguments are required: cmd")
+}

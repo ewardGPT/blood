@@ -1,0 +1,868 @@
+/// `fleet-icm-verify`: validate filesystem references inside an ICM workspace.
+///
+/// Blood port of the fleet's `icm-verify` Python script. Checks every markdown
+/// link, absolute path, `~/` path, and code-span path in the workspace's live
+/// layers (L0-L3) resolves on disk. Exit codes: 0 clean, 1 unresolved
+/// references, 2 usage error or root is not a directory.
+namespace fleet_icm_verify
+
+const ARTIFACTS_DIR: str = "05_Working_Artifacts"
+const IGNORE_MARKER: str = "icm-verify:ignore"
+const TRAILING: str = ".,;:!?)]}'\"`"
+const SKIP_CHARS: str = "{}<>|*?$`'\"\\[]"
+
+pub const SKIP_DIRS: [str; 6] = [".git", "graphify-out", "node_modules", "cache", ".cache", "__pycache__"]
+pub const SKIP_PREFIXES: [str; 7] = ["http://", "https://", "mailto:", "ftp://", "#", "data:", "git@"]
+
+@derive(Eq, Show, Copy)
+pub enum CandidateKind {
+    Link
+    Abs
+    Tilde
+    Code
+    Rel
+}
+
+@derive(Eq, Show)
+pub struct Candidate {
+    pub token: str,
+    pub kind: CandidateKind,
+}
+
+@derive(Eq, Show)
+pub struct Finding {
+    pub file: str,
+    pub line: u64,
+    pub kind: CandidateKind,
+    pub token: str,
+}
+
+@derive(Eq, Show)
+pub struct ScanReport {
+    pub root: str,
+    pub files: u64,
+    pub findings: Vec<Finding>,
+}
+
+@derive(Eq, Show)
+pub enum Command {
+    Help
+    Error { message: str }
+    Run {
+        root: Option<str>,
+        include_artifacts: bool,
+        quiet: bool,
+        strict_links: bool,
+        json: bool,
+    }
+}
+
+@derive(Eq)
+pub enum Resolved {
+    Skip
+    Direct { target: str }
+    Relative { bases: Vec<str> }
+}
+
+@derive(Eq, Show)
+pub struct Context {
+    pub root: str,
+    pub root_parent: str,
+    pub home: str,
+}
+
+pub fn context_for(root: str, home: str) -> Context {
+    Context { root: root.clone(), root_parent: parent_or_self(root), home: home.clone() }
+}
+
+pub fn kind_label(kind: CandidateKind) -> str {
+    match kind {
+        .Link => "link",
+        .Abs => "abs",
+        .Tilde => "tilde",
+        .Code => "code",
+        .Rel => "rel",
+    }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b >= 128
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+priv fn is_abs_prev_byte(b: u8) -> bool {
+    is_word_byte(b) || b == '.' || b == '/' || b == '-'
+}
+
+priv fn is_tilde_prev_byte(b: u8) -> bool {
+    is_word_byte(b) || b == '/' || b == '~'
+}
+
+priv fn is_allowed_path_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '@'
+        || b == '+'
+        || b == '/'
+        || b == '-'
+}
+
+priv fn has_byte(s: str, target: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == target { return true }
+    }
+    false
+}
+
+priv fn selector_suffix_ok(suffix: str) -> bool {
+    let n = suffix.len()
+    let i: u64 = 0
+    if suffix.starts_with("raw:") { i = 4 }
+    let digit_start = i
+    while i < n && is_digit_byte(suffix.byte(i)) { i += 1 }
+    if i == digit_start { return false }
+    if i == n { return true }
+    if suffix.byte(i) != '-' { return false }
+    i += 1
+    while i < n && is_digit_byte(suffix.byte(i)) { i += 1 }
+    i == n
+}
+
+/// Python `clean`: strip whitespace/trailing punctuation, then drop a
+/// `:line[-line]` or `:raw:line[-line]` selector suffix.
+pub fn clean_token(raw: str) -> str {
+    let stripped: str = std.text.trim(raw)
+    let end = stripped.len()
+    while end > 0 && has_byte(TRAILING, stripped.byte(end - 1)) {
+        end -= 1
+    }
+    let token: str = stripped[0..end].clone()
+    let n = token.len()
+    let i: u64 = 0
+    while i < n {
+        if token.byte(i) == ':' {
+            let rest: str = token[i + 1..].clone()
+            if selector_suffix_ok(rest) {
+                return token[0..i].clone()
+            }
+        }
+        i += 1
+    }
+    token
+}
+
+priv fn segment_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+priv fn first_segment_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+}
+
+priv fn first_segment_ok(part: str) -> bool {
+    let n = part.len()
+    if n == 0 { return false }
+    if n >= 4 && is_digit_byte(part.byte(0)) && is_digit_byte(part.byte(1)) && part.byte(2) == '_' {
+        for i in 3..n {
+            if !first_segment_byte(part.byte(i)) { return false }
+        }
+    } else {
+        for i in 0..n {
+            if !first_segment_byte(part.byte(i)) { return false }
+        }
+    }
+    true
+}
+
+/// Match the relative-path token shape: two or more `/`-separated segments,
+/// first segment without dots, trailing segment without a trailing slash.
+pub fn match_rel_path(token: str) -> bool {
+    if token.len() == 0 { return false }
+    let parts: Vec<str> = token.split("/")
+    let count = parts.len()
+    if count < 2 { return false }
+    for i in 0..count {
+        if parts[i].len() == 0 { return false }
+    }
+    if !first_segment_ok(parts[0]) { return false }
+    for i in 1..count {
+        let part = parts[i]
+        for j in 0..part.len() {
+            if !segment_byte(part.byte(j)) { return false }
+        }
+    }
+    true
+}
+
+priv fn first_word(content: str) -> str {
+    let n = content.len()
+    let i: u64 = 0
+    while i < n && is_ws_byte(content.byte(i)) { i += 1 }
+    let start = i
+    while i < n && !is_ws_byte(content.byte(i)) { i += 1 }
+    content[start..i].clone()
+}
+
+pub fn home_prefix(home: str) -> str {
+    if home.ends_with("/") { home.clone() } else { "$home/" }
+}
+
+priv fn extract_links(line: str, mut out: Vec<Candidate>) {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        if line.byte(i) == '[' {
+            let j = i + 1
+            while j < n && line.byte(j) != ']' { j += 1 }
+            if j + 1 < n && line.byte(j) == ']' && line.byte(j + 1) == '(' {
+                let start = j + 2
+                let k = start
+                while k < n && line.byte(k) != ')' && !is_ws_byte(line.byte(k)) { k += 1 }
+                if k < n && line.byte(k) == ')' && k > start {
+                    out.push(Candidate {
+                        token: clean_token(line[start..k].clone()),
+                        kind: .Link,
+                    })
+                    i = k + 1
+                } else {
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn extract_abs(line: str, home: str, mut out: Vec<Candidate>) {
+    let prefix = home_prefix(home)
+    let plen = prefix.len()
+    let n = line.len()
+    let i: u64 = 0
+    while i + plen <= n {
+        if std.text.matches_at(line, i, prefix) && (i == 0 || !is_abs_prev_byte(line.byte(i - 1))) {
+            let k = i + plen
+            while k < n && is_allowed_path_byte(line.byte(k)) { k += 1 }
+            out.push(Candidate {
+                token: clean_token(line[i..k].clone()),
+                kind: .Abs,
+            })
+            i = k
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn extract_tilde(line: str, mut out: Vec<Candidate>) {
+    let n = line.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if line.byte(i) == '~' && line.byte(i + 1) == '/' && (i == 0 || !is_tilde_prev_byte(line.byte(i - 1))) {
+            let k = i + 2
+            while k < n && is_allowed_path_byte(line.byte(k)) { k += 1 }
+            out.push(Candidate {
+                token: clean_token(line[i..k].clone()),
+                kind: .Tilde,
+            })
+            i = k
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn extract_code_spans(line: str, mut out: Vec<Candidate>) {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        if line.byte(i) == '`' {
+            let j = i + 1
+            while j < n && line.byte(j) != '`' { j += 1 }
+            if j < n {
+                if j == i + 1 {
+                    i += 1
+                } else {
+                    let first = first_word(line[i + 1..j].clone())
+                    if first.len() > 0 {
+                        let tok = clean_token(first)
+                        if tok.starts_with("/") || tok.starts_with("~") {
+                            out.push(Candidate { token: tok, kind: .Code })
+                        } else if match_rel_path(tok) {
+                            out.push(Candidate { token: tok, kind: .Rel })
+                        }
+                    }
+                    i = j + 1
+                }
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Extract `(token, kind)` path candidates from one markdown line. Yields
+/// links, absolute paths, tilde paths, then code-span paths, in that order.
+pub fn extract_from_line(line: str, home: str) -> Vec<Candidate> {
+    let out = Vec.new<Candidate>()
+    extract_links(line, mut out)
+    extract_abs(line, home, mut out)
+    extract_tilde(line, mut out)
+    extract_code_spans(line, mut out)
+    out
+}
+
+pub fn should_ignore_line(line: str) -> bool {
+    line.contains(IGNORE_MARKER)
+}
+
+/// Split text into lines the way Python `str.splitlines()` handles the common
+/// `\n`, `\r\n`, and lone `\r` boundaries (no trailing empty line).
+pub fn split_lines_py(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '\n' || b == '\r' {
+            out.push(text[start..i].clone())
+            if b == '\r' && i + 1 < n && text.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    out
+}
+
+pub fn starts_with_skip_prefix(token: str) -> bool {
+    for prefix in SKIP_PREFIXES {
+        if token.starts_with(prefix) { return true }
+    }
+    false
+}
+
+pub fn has_skip_char(token: str) -> bool {
+    for i in 0..token.len() {
+        if has_byte(SKIP_CHARS, token.byte(i)) { return true }
+    }
+    false
+}
+
+pub fn first_segment(token: str) -> str {
+    let n = token.len()
+    let i: u64 = 0
+    while i < n && token.byte(i) != '/' { i += 1 }
+    token[0..i].clone()
+}
+
+pub fn is_skip_dir(name: str) -> bool {
+    for dir in SKIP_DIRS {
+        if name == dir { return true }
+    }
+    false
+}
+
+pub fn parent_or_self(p: str) -> str {
+    if p.len() == 0 { return "." }
+    match std.path.parent_view(p) {
+        .Some(parent) => if parent.len() == 0 { "." } else { parent.to_owned() },
+        .None => p.clone(),
+    }
+}
+
+/// Bases checked for relative tokens: source dir, workspace root, root parent, HOME.
+pub fn relative_bases(source: str, root: str, home: str) -> Vec<str> {
+    let bases = Vec.with_capacity<str>(4)
+    bases.push(parent_or_self(source))
+    bases.push(root.clone())
+    bases.push(parent_or_self(root))
+    bases.push(home.clone())
+    bases
+}
+
+pub fn classify_resolution(token: str, source: str, ctx: Context) -> Resolved {
+    if token.len() == 0 || token == "." || token == ".." || token == "/" {
+        return .Skip
+    }
+    if starts_with_skip_prefix(token) { return .Skip }
+    if has_skip_char(token) { return .Skip }
+    if token.starts_with("~/") {
+        let rest: str = token[2..].clone()
+        return .Direct { target: std.path.join(ctx.home, rest) }
+    }
+    if token.starts_with("/") {
+        if token.starts_with(home_prefix(ctx.home)) {
+            return .Direct { target: token.clone() }
+        }
+        return .Skip
+    }
+    .Relative { bases: relative_bases(source, ctx.root, ctx.home) }
+}
+
+/// Pure relative-resolution pick: first base whose `<base>/<first>` directory
+/// exists wins. `dir_flags` mirrors the four bases from `relative_bases`.
+pub fn select_relative(token: str, bases: Vec<str>, dir_flags: [bool; 4]) -> Option<str> {
+    let count = bases.len()
+    let limit = if count < 4 { count } else { 4 }
+    for i in 0..limit {
+        if dir_flags[i] {
+            return .Some(std.path.join(bases[i], token))
+        }
+    }
+    .None
+}
+
+pub fn expand_tilde(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") {
+        let rest: str = path[2..].clone()
+        return std.path.join(home, rest)
+    }
+    path.clone()
+}
+
+pub fn normalize_home(raw: str) -> str {
+    if raw.len() == 0 { return "." }
+    let end = raw.len()
+    while end > 1 && raw.byte(end - 1) == '/' { end -= 1 }
+    raw[0..end].clone()
+}
+
+pub fn default_root(home: str) -> str {
+    std.path.join(home, "ICM")
+}
+
+pub fn usage_line() -> str {
+    "usage: icm-verify [-h] [--include-artifacts] [--quiet] [--strict-links]\n                  [--json]\n                  [root]"
+}
+
+pub fn help_text() -> str {
+    "usage: icm-verify [-h] [--include-artifacts] [--quiet] [--strict-links]\n                  [--json]\n                  [root]\n\nvalidate ICM workspace references\n\npositional arguments:\n  root\n\noptions:\n  -h, --help           show this help message and exit\n  --include-artifacts  also check 05_Working_Artifacts (historical run output)\n  --quiet              summary only\n  --strict-links       also report non-path links\n  --json\n"
+}
+
+pub fn parse_args(args: [str]) -> Command {
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "-h" || arg == "--help" { return .Help }
+    }
+    let include_artifacts = false
+    let quiet = false
+    let strict_links = false
+    let json = false
+    let after_double_dash = false
+    let root: Option<str> = .None
+    for arg in args {
+        if after_double_dash {
+            if root is .Some(_) {
+                return .Error { message: "unrecognized arguments: $arg" }
+            }
+            root = .Some(arg.clone())
+        } else if arg == "--" {
+            after_double_dash = true
+        } else if arg == "--include-artifacts" {
+            include_artifacts = true
+        } else if arg == "--quiet" {
+            quiet = true
+        } else if arg == "--strict-links" {
+            strict_links = true
+        } else if arg == "--json" {
+            json = true
+        } else if arg.starts_with("--") && arg.contains("=") {
+            let eq: u64 = arg.find("=") ?? 0
+            let flag_name: str = arg[0..eq].clone()
+            let explicit: str = arg[eq + 1..].clone()
+            if flag_name == "--include-artifacts" || flag_name == "--quiet" || flag_name == "--strict-links" || flag_name == "--json" {
+                return .Error { message: "argument $flag_name: ignored explicit argument '$explicit'" }
+            }
+            return .Error { message: "unrecognized arguments: $arg" }
+        } else if arg.starts_with("-") && arg != "-" {
+            return .Error { message: "unrecognized arguments: $arg" }
+        } else {
+            if root is .Some(_) {
+                return .Error { message: "unrecognized arguments: $arg" }
+            }
+            root = .Some(arg.clone())
+        }
+    }
+    .Run { root, include_artifacts, quiet, strict_links, json }
+}
+
+priv fn hex_digit(value: u64) -> str {
+    match value {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        15 => "f",
+        _ => "0",
+    }
+}
+
+priv fn push_hex4(mut out: str, value: u64) {
+    out.push(hex_digit((value >> 12) & 15))
+    out.push(hex_digit((value >> 8) & 15))
+    out.push(hex_digit((value >> 4) & 15))
+    out.push(hex_digit(value & 15))
+}
+
+/// Python `json.dumps(..., ensure_ascii=True)` string encoding.
+pub fn json_string(s: str) -> str {
+    let out: str = "\""
+    let n = s.len()
+    let at: u64 = 0
+    while at < n {
+        let b = s.byte(at)
+        if b < 128 {
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == 8 {
+                out.push("\\b")
+            } else if b == 12 {
+                out.push("\\f")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else if b < 32 || b >= 127 {
+                out.push("\\u00")
+                out.push(hex_digit(((b >> 4) & 15).to_u64()))
+                out.push(hex_digit((b & 15).to_u64()))
+            } else {
+                out.push_byte(b)
+            }
+            at += 1
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, at)
+            let cp: u32 = d.c
+            let code: u64 = cp.to_u64()
+            if code <= 0xFFFF {
+                out.push("\\u")
+                push_hex4(mut out, code)
+            } else {
+                let v: u64 = code - 0x10000
+                let hi: u64 = 0xD800 + (v >> 10)
+                let lo: u64 = 0xDC00 + (v & 0x3FF)
+                out.push("\\u")
+                push_hex4(mut out, hi)
+                out.push("\\u")
+                push_hex4(mut out, lo)
+            }
+            at += d.len
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Pretty JSON with Python `json.dumps(..., indent=2)` shape.
+pub fn render_json(report: ScanReport) -> str {
+    let out: str = "{\n  \"root\": "
+    out.push(json_string(report.root))
+    out.push(",\n  \"files\": ")
+    out.push_u64(report.files)
+    out.push(",\n  \"missing\": ")
+    let count = report.findings.len()
+    if count == 0 {
+        out.push("[]\n}")
+        return out
+    }
+    out.push("[\n")
+    for i in 0..count {
+        let finding = report.findings[i]
+        out.push("    {\n      \"file\": ")
+        out.push(json_string(finding.file))
+        out.push(",\n      \"line\": ")
+        out.push_u64(finding.line)
+        out.push(",\n      \"kind\": ")
+        out.push(json_string(kind_label(finding.kind)))
+        out.push(",\n      \"token\": ")
+        out.push(json_string(finding.token))
+        out.push("\n    }")
+        if i + 1 < count { out.push(",") }
+        out.push("\n")
+    }
+    out.push("  ]\n}")
+    out
+}
+
+pub fn render_text(report: ScanReport, include_artifacts: bool) -> str {
+    let out: str = ""
+    for finding in report.findings {
+        out.push("MISSING  ")
+        out.push(finding.file)
+        out.push(":")
+        out.push_u64(finding.line)
+        out.push("  [")
+        out.push(kind_label(finding.kind))
+        out.push("] ")
+        out.push(finding.token)
+        out.push("\n")
+    }
+    let scope = if include_artifacts {
+        "L0-L4 (artifacts included)"
+    } else {
+        "L0-L3 (artifacts skipped)"
+    }
+    out.push("\nicm-verify: ")
+    out.push_u64(report.files)
+    out.push(" markdown files checked [")
+    out.push(scope)
+    out.push("], ")
+    out.push_u64(report.findings.len())
+    out.push(" unresolved reference(s) in ")
+    out.push(report.root)
+    out.push("\n")
+    out
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(stat) => stat.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn resolve_candidate(token: str, source: str, ctx: Context) -> Option<str> needs { std.sys.Fs } {
+    match classify_resolution(token, source, ctx) {
+        .Skip => .None,
+        .Direct { target } => .Some(target),
+        .Relative { bases } => {
+            let first = first_segment(token)
+            let flags: [bool; 4] = [
+                path_is_dir(std.path.join(bases[0], first)),
+                path_is_dir(std.path.join(bases[1], first)),
+                path_is_dir(std.path.join(bases[2], first)),
+                path_is_dir(std.path.join(bases[3], first)),
+            ]
+            select_relative(token, bases, flags)
+        },
+    }
+}
+
+priv fn scan_line(
+    line: str,
+    path: str,
+    rel: str,
+    ctx: Context,
+    lineno: u64,
+    strict_links: bool,
+    mut findings: Vec<Finding>,
+) needs { std.sys.Fs } {
+    if should_ignore_line(line) { return }
+    let candidates = extract_from_line(line, ctx.home)
+    for cand in candidates {
+        if cand.kind is .Link && !strict_links && starts_with_skip_prefix(cand.token) {
+            continue
+        }
+        if resolve_candidate(cand.token, path, ctx) is .Some(target) {
+            if path_exists(target) { continue }
+            findings.push(Finding {
+                file: rel.clone(),
+                line: lineno,
+                kind: cand.kind,
+                token: cand.token.clone(),
+            })
+        }
+    }
+}
+
+priv fn scan_text(
+    text: str,
+    path: str,
+    rel: str,
+    ctx: Context,
+    strict_links: bool,
+    mut findings: Vec<Finding>,
+) needs { std.sys.Fs } {
+    let lines = split_lines_py(text)
+    for i in 0..lines.len() {
+        let line: str = lines[i].clone()
+        scan_line(line, path, rel, ctx, i + 1, strict_links, mut findings)
+    }
+}
+
+priv fn read_text_lossy(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_file_candidate(entry: std.sys.DirEntry, path: str) -> bool needs { std.sys.Fs } {
+    match entry.kind {
+        .Dir => false,
+        .Symlink => !path_is_dir(path),
+        _ => true,
+    }
+}
+
+priv fn walk_dir(
+    dir: str,
+    ctx: Context,
+    include_artifacts: bool,
+    strict_links: bool,
+    mut findings: Vec<Finding>,
+) -> u64 needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(items) => items,
+        .Err(_) => return 0,
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    let files: u64 = 0
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        if is_file_candidate(entry, path) && entry.name.ends_with(".md") {
+            files += 1
+            if read_text_lossy(path) is .Some(text) {
+                let rel = std.path.relative(ctx.root_parent, path)
+                scan_text(text, path, rel, ctx, strict_links, mut findings)
+            }
+        }
+    }
+    for entry in entries {
+        if entry.kind is .Dir && !is_skip_dir(entry.name) && (include_artifacts || entry.name != ARTIFACTS_DIR) {
+            let child = std.path.join(dir, entry.name)
+            files += walk_dir(child, ctx, include_artifacts, strict_links, mut findings)
+        }
+    }
+    files
+}
+
+priv fn scan_workspace(root: str, ctx: Context, include_artifacts: bool, strict_links: bool) -> ScanReport needs { std.sys.Fs } {
+    let findings = Vec.new<Finding>()
+    let files = walk_dir(root, ctx, include_artifacts, strict_links, mut findings)
+    ScanReport { root: root.clone(), files, findings }
+}
+
+priv fn emit_out(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn emit_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn resolve_root(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.path.resolve(path) {
+        .Ok(resolved) => .Some(resolved),
+        .Err(_) => .None,
+    }
+}
+
+priv fn run_command(
+    root_arg: Option<str>,
+    include_artifacts: bool,
+    quiet: bool,
+    strict_links: bool,
+    json: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(value) => normalize_home(value),
+        .None => ".",
+    }
+    let root_raw = match root_arg {
+        .Some(value) => value,
+        .None => match std.sys.Env.var("ICM_ROOT") {
+            .Some(value) => value,
+            .None => default_root(home),
+        },
+    }
+    let expanded = expand_tilde(root_raw, home)
+    let resolve_input = if expanded.len() == 0 { "." } else { expanded.clone() }
+    let resolved = match resolve_root(resolve_input) {
+        .Some(path) => path,
+        .None => {
+            emit_err("icm-verify: not a directory: $expanded")
+            return 2
+        },
+    }
+    if !path_is_dir(resolved) {
+        emit_err("icm-verify: not a directory: $resolved")
+        return 2
+    }
+    let ctx = context_for(resolved, home)
+    let report = scan_workspace(resolved, ctx, include_artifacts, strict_links)
+    if json {
+        emit_out(render_json(report))
+    } else if !quiet {
+        emit_out(render_text(report, include_artifacts))
+    }
+    if report.findings.len() > 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let raw = std.os.args()
+    let args: [str] = if raw.len() > 1 { raw[1..] } else { [] }
+    match parse_args(args) {
+        .Help => {
+            emit_out(help_text())
+            0
+        },
+        .Error { message } => {
+            emit_err(usage_line())
+            emit_err("icm-verify: error: $message")
+            2
+        },
+        .Run { root, include_artifacts, quiet, strict_links, json } => {
+            run_command(root, include_artifacts, quiet, strict_links, json)
+        },
+    }
+}

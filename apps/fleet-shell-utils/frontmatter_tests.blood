@@ -1,0 +1,63 @@
+namespace fleet_shell_utils_tests
+
+test "parse_frontmatter reads delimiters fields and body" {
+    let text = "---\nname: alpha\ndescription: \"A good description here\"\nversion: 0.1.0\nmaturity: experimental\n---\nbody line\n"
+    let fm = fleet_shell_utils.parse_frontmatter(text)
+    assert fm.found
+    assert fm.fields.lookup_str("name") == .Some("alpha")
+    assert fm.fields.lookup_str("description") == .Some("A good description here")
+    assert fm.fields.lookup_str("version") == .Some("0.1.0")
+    assert fm.fields.lookup_str("maturity") == .Some("experimental")
+    assert fm.body == "body line\n"
+}
+
+test "parse_frontmatter handles quoted values colons and missing body newline" {
+    let text = "---\nname: 'beta'\ndescription: Hello: world\n---"
+    let fm = fleet_shell_utils.parse_frontmatter(text)
+    assert fm.found
+    assert fm.fields.lookup_str("name") == .Some("beta")
+    assert fm.fields.lookup_str("description") == .Some("Hello: world")
+    assert fm.body == ""
+}
+
+test "parse_frontmatter ignores lines without colon and lets later keys win" {
+    let text = "---\nnot-a-pair\nname: one\nname: two\n---\ntail"
+    let fm = fleet_shell_utils.parse_frontmatter(text)
+    assert fm.fields.lookup_str("name") == .Some("two")
+    assert fm.body == "tail"
+}
+
+test "parse_frontmatter without opening delimiter returns whole text as body" {
+    let text = "name: alpha\nbody\n"
+    let fm = fleet_shell_utils.parse_frontmatter(text)
+    assert !fm.found
+    assert fm.fields.len() == 0
+    assert fm.body == text
+}
+
+test "parse_frontmatter without closing delimiter returns whole text as body" {
+    let text = "---\nname: alpha\nbody\n"
+    let fm = fleet_shell_utils.parse_frontmatter(text)
+    assert !fm.found
+    assert fm.fields.len() == 0
+    assert fm.body == text
+}
+
+test "frontmatter_version extracts version line from text" {
+    let text = "---\nname: alpha\nversion:  0.2.3  \n---\nbody\n"
+    assert fleet_shell_utils.frontmatter_version(text) == .Some("0.2.3")
+}
+
+test "frontmatter_version returns none when absent" {
+    let text = "---\nname: alpha\n---\nversion: 0.2.3\n"
+    assert fleet_shell_utils.frontmatter_version(text) == .Some("0.2.3")
+    let missing = "---\nname: alpha\n---\nbody\n"
+    assert fleet_shell_utils.frontmatter_version(missing) == .None
+    let empty = "---\nversion:\n---\n"
+    assert fleet_shell_utils.frontmatter_version(empty) == .None
+}
+
+test "frontmatter_version needs column zero version prefix" {
+    let text = "  version: 1.2.3\nversion:0.9.0\n"
+    assert fleet_shell_utils.frontmatter_version(text) == .Some("0.9.0")
+}

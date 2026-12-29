@@ -1,0 +1,756 @@
+namespace fleet_jev_policy
+
+pub const REQUIRED_POLICY_VERSION: u64 = 1
+pub const UNIT_NANODOLLARS: f64 = 1_000_000_000.0
+pub const MAX_POLICY_FILE_BYTES: u64 = 131072
+
+pub const ACCOUNTING_NOTE: str = "Admission budget over reported, estimated, active reserved and retained unknown charges; not a provider billing guarantee."
+
+pub const HOST_ATTESTATION: str = "Requires patched OMP v1 host ABI; this CLI does not attest the running executable or other binaries."
+
+pub const REQUIRED_FILES: [str; 13] = [
+    "policy/decisions.json",
+    "policy/roles.json",
+    "policy/arch-guards.json",
+    "lib/decision-admission.ts",
+    "lib/decision-work.ts",
+    "lib/policy-check.ts",
+    "lib/jev-core.ts",
+    "lib/jev-batch.ts",
+    "lib/laya-batch.ts",
+    "hooks/pre/jev-gate.ts",
+    "hooks/pre/jev-delegate.ts",
+    "hooks/pre/jev-capabilities.ts",
+    "extensions/jev-guards/index.ts",
+]
+
+pub const POLICY_KEYS: [str; 9] = [
+    "version",
+    "maxConcurrent",
+    "maxDeadlineMs",
+    "maxRequestBytes",
+    "maxDailyAdmissions",
+    "dailyBudgetUsd",
+    "reservationUsd",
+    "approvedLayaRubrics",
+    "maxLayaInputBytes",
+]
+
+pub struct DecisionPolicy {
+    pub version: u64
+    pub max_concurrent_jev: u64
+    pub max_concurrent_laya: u64
+    pub max_deadline_ms: u64
+    pub max_request_bytes: u64
+    pub max_daily_admissions: u64
+    pub daily_budget_usd: f64
+    pub reservation_usd_jev: f64
+    pub reservation_usd_laya: f64
+    pub approved_laya_rubrics: Vec<str>
+    pub max_laya_input_bytes: u64
+}
+
+@derive(Copy)
+pub struct ChargeTotals {
+    pub admissions: i64
+    pub reported: i64
+    pub estimated: i64
+    pub reserved: i64
+    pub unknown: i64
+    pub unknown_requests: i64
+    pub failed_requests: i64
+    pub recovered_owners: i64
+}
+
+pub struct AdmissionSnapshot {
+    pub policy: DecisionPolicy
+    pub hash: str
+    pub day: str
+    pub total: ChargeTotals
+    pub jev: ChargeTotals
+    pub jev_active: i64
+    pub laya: ChargeTotals
+    pub laya_active: i64
+    pub rejections: Vec<(str, i64)>
+    pub local_rejections: Vec<(str, i64)>
+}
+
+pub struct ArchImportGuard {
+    pub file: str
+    pub allow_exact: Vec<str>
+    pub allow_prefix: Vec<str>
+    pub forbid_exact: Vec<str>
+    pub code: str
+}
+
+pub struct ArchExportGuard {
+    pub file: str
+    pub names: Vec<str>
+    pub code: str
+}
+
+pub struct ArchPolicy {
+    pub imports: Vec<ArchImportGuard>
+    pub require_exports: Vec<ArchExportGuard>
+}
+
+pub struct PolicyArgs {
+    pub action: str
+    pub expected_hash: str
+    pub agent_dir: str
+    pub help: bool
+    pub error: bool
+}
+
+pub fn zero_charge_totals() -> ChargeTotals {
+    ChargeTotals {
+        admissions: 0,
+        reported: 0,
+        estimated: 0,
+        reserved: 0,
+        unknown: 0,
+        unknown_requests: 0,
+        failed_requests: 0,
+        recovered_owners: 0,
+    }
+}
+
+pub fn policy_help_text() -> str {
+    "Usage: jev-policy-check.ts [check|status|adopt --expected-policy-hash HASH]\ncheck   Check executable architecture and mandatory runtime configuration (default).\nstatus  Report mandatory policy, shared limits and accounting as JSON.\nadopt   Operator-only policy hash migration; refuses live owners and preserves charges.\nNo command calls an inference provider. Admission accounting is not provider billing.\n"
+}
+
+pub fn wrapper_help_text() -> str {
+    "Usage: fleet_jev_policy <policy|outcome|merge> [args...]\n  policy [check|status|adopt --expected-policy-hash HASH] [--agent-dir PATH]\n  outcome run [--dry-run] [--seeds issues.jsonl] [--events events.jsonl] [--limit N] [--json]\n  merge plan --input <file|@file|-> [--json]\n  merge decide --input <file|@file|-> --answers <file|@file|-> [--reversible-bar N] [--behavior-bar N]\n"
+}
+
+pub fn parse_policy_args(args: [str], default_agent_dir: str) -> PolicyArgs {
+    let filtered = Vec.new<str>()
+    let agent_dir = default_agent_dir.clone()
+    let parse_error = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--agent-dir" {
+            if i + 1 >= args.len() {
+                return PolicyArgs { action: "check", expected_hash: "", agent_dir, help: false, error: true }
+            }
+            agent_dir = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a.starts_with("--agent-dir=") {
+            agent_dir = a[12..args[i].len()].clone()
+            i += 1
+            continue
+        }
+        filtered.push(a.clone())
+        i += 1
+    }
+    if filtered.len() == 1 && (filtered[0] == "--help" || filtered[0] == "-h") {
+        return PolicyArgs { action: "check", expected_hash: "", agent_dir, help: true, error: parse_error }
+    }
+    let action = if filtered.len() >= 1 { filtered[0].clone() } else { "check" }
+    let valid = (filtered.len() <= 1 && (action == "check" || action == "status")) ||
+        (filtered.len() == 3 && action == "adopt" && filtered[1] == "--expected-policy-hash")
+    if !valid {
+        return PolicyArgs { action, expected_hash: "", agent_dir, help: false, error: true }
+    }
+    let expected_hash = if action == "adopt" { filtered[2].clone() } else { "" }
+    PolicyArgs { action, expected_hash, agent_dir, help: false, error: false }
+}
+
+priv fn keys_exact(keys: Vec<str>, expected: [str; 9]) -> bool {
+    if keys.len() != expected.len() {
+        return false
+    }
+    for want in expected {
+        let count: u64 = 0
+        for key in keys {
+            if key == want {
+                count += 1
+            }
+        }
+        if count != 1 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn keys_exact_2(keys: Vec<str>, a: str, b: str) -> bool {
+    if keys.len() != 2 {
+        return false
+    }
+    let has_a = false
+    let has_b = false
+    for key in keys {
+        if key == a { has_a = true }
+        if key == b { has_b = true }
+    }
+    has_a && has_b
+}
+
+priv fn number_field(v: std.json.Value, key: str) -> Option<f64> {
+    match jv_get(v, key) {
+        .Some(x) => json_finite_number(x),
+        .None => .None,
+    }
+}
+
+priv fn integer_field(v: std.json.Value, key: str, minimum: i64, maximum: i64) -> Option<u64> {
+    match number_field(v, key) {
+        .Some(x) => {
+            if !is_safe_integer(x) {
+                return .None
+            }
+            let n = x.to_i64()
+            if n < minimum || n > maximum {
+                return .None
+            }
+            .Some(n.to_u64())
+        },
+        .None => .None,
+    }
+}
+
+priv fn money_field(v: std.json.Value, key: str, allow_zero: bool, maximum: f64) -> Option<f64> {
+    match number_field(v, key) {
+        .Some(x) => {
+            if x != x || x > maximum || x < 0.0 {
+                return .None
+            }
+            if !allow_zero {
+                if x <= 0.0 || std.f64.floor(x * UNIT_NANODOLLARS) <= 0.0 {
+                    return .None
+                }
+            }
+            .Some(x)
+        },
+        .None => .None,
+    }
+}
+
+priv fn valid_rubric_text(s: str) -> bool {
+    if s.len() == 0 || s.len() > 256 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_policy_rubric(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'f') || (b >= '0' && b <= '9')) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_decision_policy(value: std.json.Value) -> Result<DecisionPolicy, str> {
+    if !value.is_object() {
+        return .Err("policy")
+    }
+    if !keys_exact(jv_keys(value), POLICY_KEYS) {
+        return .Err("policy")
+    }
+    let version = integer_field(value, "version", 1, 1)
+    if version is .None {
+        return .Err("policy")
+    }
+    match jv_get(value, "maxConcurrent") {
+        .Some(mc) => {
+            if !mc.is_object() || !keys_exact_2(jv_keys(mc), "jev", "laya") {
+                return .Err("policy")
+            }
+        },
+        .None => return .Err("policy"),
+    }
+    let max_concurrent = match jv_get(value, "maxConcurrent") {
+        .Some(mc) => mc,
+        .None => return .Err("policy"),
+    }
+    let mc_jev = match integer_field(max_concurrent, "jev", 1, 8) { .Some(x) => x, .None => return .Err("policy") }
+    let mc_laya = match integer_field(max_concurrent, "laya", 1, 8) { .Some(x) => x, .None => return .Err("policy") }
+    let max_deadline_ms = match integer_field(value, "maxDeadlineMs", 1, 5000) { .Some(x) => x, .None => return .Err("policy") }
+    let max_request_bytes = match integer_field(value, "maxRequestBytes", 1, 131072) { .Some(x) => x, .None => return .Err("policy") }
+    let max_daily_admissions = match integer_field(value, "maxDailyAdmissions", 1, 10000) { .Some(x) => x, .None => return .Err("policy") }
+    let daily_budget_usd = match money_field(value, "dailyBudgetUsd", false, 20.0) { .Some(x) => x, .None => return .Err("policy") }
+    match jv_get(value, "reservationUsd") {
+        .Some(res) => {
+            if !res.is_object() || !keys_exact_2(jv_keys(res), "jev", "laya") {
+                return .Err("policy")
+            }
+        },
+        .None => return .Err("policy"),
+    }
+    let reservation = match jv_get(value, "reservationUsd") {
+        .Some(res) => res,
+        .None => return .Err("policy"),
+    }
+    let reservation_jev = match money_field(reservation, "jev", false, 5.0) { .Some(x) => x, .None => return .Err("policy") }
+    let reservation_laya = match money_field(reservation, "laya", true, 5.0) { .Some(x) => x, .None => return .Err("policy") }
+    let max_laya_input_bytes = match integer_field(value, "maxLayaInputBytes", 1, 1536) { .Some(x) => x, .None => return .Err("policy") }
+    let rubrics = Vec.new<str>()
+    match jv_get(value, "approvedLayaRubrics") {
+        .Some(items_val) => {
+            let items = match jv_array_items(items_val) {
+                .Some(xs) => xs,
+                .None => return .Err("policy"),
+            }
+            if items.len() > 256 {
+                return .Err("policy")
+            }
+            for item in items {
+                let s = match item.as_str() {
+                    .Some(x) => x,
+                    .None => return .Err("policy"),
+                }
+                if !valid_policy_rubric(s) {
+                    return .Err("policy")
+                }
+                for existing in rubrics {
+                    if existing == s {
+                        return .Err("policy")
+                    }
+                }
+                rubrics.push(s)
+            }
+        },
+        .None => return .Err("policy"),
+    }
+    .Ok(DecisionPolicy {
+        version: 1,
+        max_concurrent_jev: mc_jev,
+        max_concurrent_laya: mc_laya,
+        max_deadline_ms,
+        max_request_bytes,
+        max_daily_admissions,
+        daily_budget_usd,
+        reservation_usd_jev: reservation_jev,
+        reservation_usd_laya: reservation_laya,
+        approved_laya_rubrics: rubrics,
+        max_laya_input_bytes,
+    })
+}
+
+pub fn parse_decision_policy(text: str) -> Result<DecisionPolicy, str> {
+    let value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err("policy"),
+    }
+    validate_decision_policy(value)
+}
+
+pub fn decision_policy_json(policy: DecisionPolicy) -> Json {
+    let rubrics = Vec.new<Json>()
+    for rubric in policy.approved_laya_rubrics {
+        rubrics.push(jstr(rubric))
+    }
+    let pairs = Vec.new<(str, Json)>()
+    pairs.push(("version", jnum(1)))
+    pairs.push(("maxConcurrent", jobj([
+        ("jev", jnum(policy.max_concurrent_jev)),
+        ("laya", jnum(policy.max_concurrent_laya)),
+    ])))
+    pairs.push(("maxDeadlineMs", jnum(policy.max_deadline_ms)))
+    pairs.push(("maxRequestBytes", jnum(policy.max_request_bytes)))
+    pairs.push(("maxDailyAdmissions", jnum(policy.max_daily_admissions)))
+    pairs.push(("dailyBudgetUsd", jfloat(policy.daily_budget_usd)))
+    pairs.push(("reservationUsd", jobj([
+        ("jev", jfloat(policy.reservation_usd_jev)),
+        ("laya", jfloat(policy.reservation_usd_laya)),
+    ])))
+    pairs.push(("approvedLayaRubrics", jarr(rubrics)))
+    pairs.push(("maxLayaInputBytes", jnum(policy.max_laya_input_bytes)))
+    jobj(pairs)
+}
+
+pub fn decision_policy_hash(policy: DecisionPolicy) -> str {
+    let canonical = json_compact(decision_policy_json(policy))
+    let digest = std.crypto.sha256(std.bytes.of_str(canonical))
+    std.enc.hex_str(digest)
+}
+
+pub fn valid_expected_hash(hash: str) -> bool {
+    if hash.len() != 64 {
+        return false
+    }
+    valid_policy_rubric(hash)
+}
+
+pub fn active_rubric_valid(s: str) -> bool {
+    valid_rubric_text(s)
+}
+
+pub fn parse_arch_policy(text: str) -> Result<ArchPolicy, str> {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err("configuration"),
+    }
+    if !root.is_object() {
+        return .Err("configuration")
+    }
+    match number_field(root, "version") {
+        .Some(v) if v == 1.0 => (),
+        _ => return .Err("configuration"),
+    }
+    let imports_val = match jv_get(root, "imports") {
+        .Some(v) => v,
+        .None => return .Err("configuration"),
+    }
+    let imports_items = match jv_array_items(imports_val) {
+        .Some(xs) => xs,
+        .None => return .Err("configuration"),
+    }
+    let exports_val = match jv_get(root, "requireExports") {
+        .Some(v) => v,
+        .None => return .Err("configuration"),
+    }
+    let exports_items = match jv_array_items(exports_val) {
+        .Some(xs) => xs,
+        .None => return .Err("configuration"),
+    }
+    let imports = Vec.new<ArchImportGuard>()
+    for guard_val in imports_items {
+        if !guard_val.is_object() {
+            return .Err("configuration")
+        }
+        let file = match jv_get_str(guard_val, "file") { .Some(s) => s, .None => return .Err("configuration") }
+        let allow_exact = match jv_get(guard_val, "allowExact") {
+            .Some(v) => match string_array(v) { .Some(xs) => xs, .None => return .Err("configuration") },
+            .None => return .Err("configuration"),
+        }
+        let allow_prefix = match jv_get(guard_val, "allowPrefix") {
+            .Some(v) => match string_array(v) { .Some(xs) => xs, .None => return .Err("configuration") },
+            .None => return .Err("configuration"),
+        }
+        let forbid_exact = match jv_get(guard_val, "forbidExact") {
+            .Some(v) => match string_array(v) { .Some(xs) => xs, .None => return .Err("configuration") },
+            .None => Vec.new<str>(),
+        }
+        let code = match jv_get_str(guard_val, "code") { .Some(s) => s, .None => "undefined" }
+        imports.push(ArchImportGuard { file, allow_exact, allow_prefix, forbid_exact, code })
+    }
+    let require_exports = Vec.new<ArchExportGuard>()
+    for guard_val in exports_items {
+        if !guard_val.is_object() {
+            return .Err("configuration")
+        }
+        let file = match jv_get_str(guard_val, "file") { .Some(s) => s, .None => return .Err("configuration") }
+        let names = match jv_get(guard_val, "names") {
+            .Some(v) => match string_array(v) { .Some(xs) => xs, .None => return .Err("configuration") },
+            .None => return .Err("configuration"),
+        }
+        let code = match jv_get_str(guard_val, "code") { .Some(s) => s, .None => "undefined" }
+        require_exports.push(ArchExportGuard { file, names, code })
+    }
+    .Ok(ArchPolicy { imports, require_exports })
+}
+
+priv fn string_array(v: std.json.Value) -> Option<Vec<str>> {
+    let items = jv_array_items(v)?
+    let out = Vec.new<str>()
+    for item in items {
+        match item.as_str() {
+            .Some(s) => out.push(s),
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+pub fn arch_policy_files(policy: ArchPolicy) -> Vec<str> {
+    let out = Vec.new<str>()
+    for guard in policy.imports {
+        if !contains_str(out, guard.file) {
+            out.push(guard.file.clone())
+        }
+    }
+    for guard in policy.require_exports {
+        if !contains_str(out, guard.file) {
+            out.push(guard.file.clone())
+        }
+    }
+    out
+}
+
+priv fn contains_str(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn file_lookup(files: [ (str, str) ], path: str) -> Option<str> {
+    for pair in files {
+        if pair.0 == path {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn check_arch_policy(agent_dir: str, policy: ArchPolicy, files: [ (str, str) ]) -> Result<Vec<str>, str> {
+    let failures = Vec.new<str>()
+    for guard in policy.imports {
+        let full = std.path.join(agent_dir, guard.file)
+        let text = match file_lookup(files, full) {
+            .Some(t) => t,
+            .None => return .Err("configuration"),
+        }
+        let imports = scan_ts_imports(text)
+        for entry in imports {
+            let allowed = contains_str(guard.allow_exact, entry) || prefix_any(guard.allow_prefix, entry)
+            if contains_str(guard.forbid_exact, entry) || !allowed {
+                failures.push("${guard.code}: ${guard.file} imports ${entry}")
+            }
+        }
+    }
+    for guard in policy.require_exports {
+        let full = std.path.join(agent_dir, guard.file)
+        let text = match file_lookup(files, full) {
+            .Some(t) => t,
+            .None => return .Err("configuration"),
+        }
+        let exports = scan_ts_exports(text)
+        for name in guard.names {
+            if !contains_str(exports, name) {
+                failures.push("${guard.code}: ${guard.file} missing ${name}")
+            }
+        }
+    }
+    .Ok(failures)
+}
+
+priv fn prefix_any(prefixes: [str], value: str) -> bool {
+    for prefix in prefixes {
+        if value.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn roles_policy_valid(text: str) -> bool {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return false,
+    }
+    if !root.is_object() {
+        return false
+    }
+    match number_field(root, "version") {
+        .Some(v) if v == 1.0 => (),
+        _ => return false,
+    }
+    match jv_get(root, "roles") {
+        .Some(v) => match jv_array_items(v) {
+            .Some(items) => items.len() > 0,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn validate_required_env(env: Vec<(str, str)>, agent_dir: str, cwd: str) -> Result<(), str> {
+    if env_mode(env, "OMP_JEV_GATE", "enforce") != "enforce" || env_mode(env, "OMP_JEV_DELEGATE", "enforce") != "enforce" {
+        return .Err("configuration")
+    }
+    if env_mode(env, "OMP_JEV_OUTAGE_POLICY", "rules") != "rules" || env_mode(env, "OMP_JEV_GATE_ENFORCE_RULES", "1") == "0" {
+        return .Err("configuration")
+    }
+    if env_mode(env, "OMP_JEV_NOTICE", "on") == "off" {
+        return .Err("configuration")
+    }
+    let expected_policy = path_resolve(cwd, std.path.join(agent_dir, "policy/decisions.json"))
+    let expected_state = path_resolve(cwd, std.path.join(agent_dir, "decision-admission"))
+    match env_lookup(env, "OMP_DECISION_POLICY") {
+        .Some(v) => {
+            if path_resolve(cwd, v) != expected_policy {
+                return .Err("configuration")
+            }
+        },
+        .None => (),
+    }
+    match env_lookup(env, "OMP_DECISION_STATE_DIR") {
+        .Some(v) => {
+            if path_resolve(cwd, v) != expected_state {
+                return .Err("configuration")
+            }
+        },
+        .None => (),
+    }
+    .Ok(())
+}
+
+pub fn credential_env_present(env: Vec<(str, str)>) -> bool {
+    match env_lookup(env, "TYPESAFE_API_KEY") {
+        .Some(v) => v.trim().len() > 0,
+        .None => false,
+    }
+}
+
+pub fn key_file_path(env: Vec<(str, str)>, home: str) -> str {
+    let fallback = std.path.join(home, ".config/typesafe/api_key")
+    env_trimmed_or(env, "TYPESAFE_KEY_FILE", fallback)
+}
+
+pub fn recent_bindings_zero() -> Json {
+    jobj([
+        ("fullTool", jnum(0)),
+        ("restricted", jnum(0)),
+        ("decisionJobs", jnum(0)),
+        ("truncated", jbool(false)),
+        ("malformed", jnum(0)),
+    ])
+}
+
+pub fn recent_bindings_tail(text: str, truncated: bool) -> Json {
+    let full_tool: u64 = 0
+    let restricted: u64 = 0
+    let decision_jobs: u64 = 0
+    let malformed: u64 = 0
+    for line in text.split("\n") {
+        if line.trim().len() == 0 {
+            continue
+        }
+        let parsed = std.json.Value.parse(line) catch {
+            std.json.Bad { .. } => {
+                malformed += 1
+                continue
+            },
+        }
+        if parsed.is_null() {
+            malformed += 1
+            continue
+        }
+        if !parsed.is_object() {
+            continue
+        }
+        let event_name = match jv_get_str(parsed, "event") { .Some(s) => s, .None => "" }
+        if event_name == "session-policy-ready" {
+            let version_ok = match number_field(parsed, "version") {
+                .Some(v) => v == 1.0,
+                .None => false,
+            }
+            if version_ok {
+                match jv_get_bool(parsed, "restricted") {
+                    .Some(true) => restricted += 1,
+                    .Some(false) => full_tool += 1,
+                    .None => (),
+                }
+            }
+        } else if event_name == "decision-work" {
+            decision_jobs += 1
+        }
+    }
+    jobj([
+        ("fullTool", jnum(full_tool)),
+        ("restricted", jnum(restricted)),
+        ("decisionJobs", jnum(decision_jobs)),
+        ("truncated", jbool(truncated)),
+        ("malformed", jnum(malformed)),
+    ])
+}
+
+pub fn charge_totals_accounted(t: ChargeTotals) -> i64 {
+    t.reported + t.estimated + t.reserved + t.unknown
+}
+
+priv fn charge_pairs(t: ChargeTotals) -> Vec<(str, Json)> {
+    let accounted = charge_totals_accounted(t)
+    let pairs = Vec.new<(str, Json)>()
+    pairs.push((("admissions", jint(t.admissions))))
+    pairs.push((("reportedUsd", jfloat(t.reported.to_f64() / UNIT_NANODOLLARS))))
+    pairs.push((("estimatedUsd", jfloat(t.estimated.to_f64() / UNIT_NANODOLLARS))))
+    pairs.push((("knownUsd", jfloat((t.reported + t.estimated).to_f64() / UNIT_NANODOLLARS))))
+    pairs.push((("reservedUsd", jfloat(t.reserved.to_f64() / UNIT_NANODOLLARS))))
+    pairs.push((("unknownUsd", jfloat(t.unknown.to_f64() / UNIT_NANODOLLARS))))
+    pairs.push((("unknownRequests", jint(t.unknown_requests))))
+    pairs.push((("failedRequests", jint(t.failed_requests))))
+    pairs.push((("recoveredOwners", jint(t.recovered_owners))))
+    pairs.push((("accountedUsd", jfloat(accounted.to_f64() / UNIT_NANODOLLARS))))
+    pairs
+}
+
+priv fn provider_json(active: i64, totals: ChargeTotals) -> Json {
+    let pairs = Vec.new<(str, Json)>()
+    pairs.push(("activeLeases", jint(active)))
+    for pair in charge_pairs(totals) {
+        pairs.push((pair.0.clone(), pair.1.clone()))
+    }
+    jobj(pairs)
+}
+
+pub fn admission_snapshot_json(snapshot: AdmissionSnapshot) -> Json {
+    let policy_pairs = Vec.new<(str, Json)>()
+    policy_pairs.push(("version", jnum(snapshot.policy.version)))
+    policy_pairs.push(("hash", jstr(snapshot.hash)))
+    policy_pairs.push(("approvedLayaRubricCount", jnum(snapshot.policy.approved_laya_rubrics.len())))
+    policy_pairs.push(("maxConcurrent", jobj([
+        ("jev", jnum(snapshot.policy.max_concurrent_jev)),
+        ("laya", jnum(snapshot.policy.max_concurrent_laya)),
+    ])))
+    policy_pairs.push(("maxDeadlineMs", jnum(snapshot.policy.max_deadline_ms)))
+    policy_pairs.push(("maxRequestBytes", jnum(snapshot.policy.max_request_bytes)))
+    policy_pairs.push(("maxLayaInputBytes", jnum(snapshot.policy.max_laya_input_bytes)))
+
+    let providers = Vec.new<(str, Json)>()
+    providers.push(("jev", provider_json(snapshot.jev_active, snapshot.jev)))
+    providers.push(("laya", provider_json(snapshot.laya_active, snapshot.laya)))
+
+    let daily_pairs = charge_pairs(snapshot.total)
+    daily_pairs.push(("maxAdmissions", jnum(snapshot.policy.max_daily_admissions)))
+    daily_pairs.push(("budgetUsd", jfloat(snapshot.policy.daily_budget_usd)))
+    let budget_units = std.f64.floor(snapshot.policy.daily_budget_usd * UNIT_NANODOLLARS).to_i64()
+    let accounted = charge_totals_accounted(snapshot.total)
+    let overrun = accounted - budget_units
+    if overrun < 0 {
+        overrun = 0
+    }
+    daily_pairs.push(("overrunUsd", jfloat(overrun.to_f64() / UNIT_NANODOLLARS)))
+
+    let rejection_pairs = Vec.new<(str, Json)>()
+    for pair in snapshot.rejections {
+        rejection_pairs.push((pair.0.clone(), jint(pair.1)))
+    }
+    let local_pairs = Vec.new<(str, Json)>()
+    for pair in snapshot.local_rejections {
+        local_pairs.push((pair.0.clone(), jint(pair.1)))
+    }
+    jobj([
+        ("policy", jobj(policy_pairs)),
+        ("day", jstr(snapshot.day)),
+        ("providers", jobj(providers)),
+        ("daily", jobj(daily_pairs)),
+        ("rejections", jobj(rejection_pairs)),
+        ("localRejections", jobj(local_pairs)),
+        ("accounting", jstr(ACCOUNTING_NOTE)),
+    ])
+}
+
+pub fn policy_status_json(recent_bindings: Json, source_hash: str, admission: Json) -> Json {
+    jobj([
+        ("requiredPolicyVersion", jnum(REQUIRED_POLICY_VERSION)),
+        ("requiredGuards", jarr([
+            jstr("gate"),
+            jstr("delegate"),
+            jstr("capabilities"),
+        ])),
+        ("mandatoryPolicy", jbool(true)),
+        ("hostAttestation", jstr(HOST_ATTESTATION)),
+        ("recentBindings", recent_bindings.clone()),
+        ("shadowControlsPromoted", jbool(false)),
+        ("sourceHash", jstr(source_hash)),
+        ("admission", admission.clone()),
+    ])
+}

@@ -1,0 +1,158 @@
+/// Command-line parsing for `memq`, pure over the argument slice.
+namespace fleet_memq
+
+@derive(Eq, Show)
+pub struct Options {
+    pub query: str,
+    pub link: bool,
+    pub json: bool,
+    pub selftest: bool,
+    pub mode: Mode,
+    pub entity: str,
+}
+
+@derive(Eq, Show)
+pub enum ParseError {
+    Help,
+    MissingValue { flag: str },
+    UnexpectedValue { flag: str },
+    UnknownFlag { flag: str },
+    InvalidMode { value: str },
+    ExtraPositional { value: str },
+}
+
+pub fn default_options() -> Options {
+    Options { query: "", link: false, json: false, selftest: false, mode: .Flat, entity: "" }
+}
+
+priv fn looks_like_option(a: str) -> bool {
+    if a.len() <= 1 || a.byte(0) != '-' { return false }
+    if a.starts_with("--") { return a.len() > 2 }
+    if a.byte(1) < '0' || a.byte(1) > '9' { return true }
+    let all_number: bool = true
+    for i in 1..a.len() {
+        let c = a.byte(i)
+        if !((c >= '0' && c <= '9') || c == '.') { all_number = false }
+    }
+    !all_number
+}
+
+priv fn matches_long(name: str, full: str) -> bool {
+    name.len() > 0 && name.len() <= full.len() && full.starts_with(name)
+}
+
+priv fn resolve_long(name: str) -> Option<str> {
+    if matches_long(name, "link") { return .Some("link") }
+    if matches_long(name, "json") { return .Some("json") }
+    if matches_long(name, "selftest") { return .Some("selftest") }
+    if matches_long(name, "mode") { return .Some("mode") }
+    if matches_long(name, "entity") { return .Some("entity") }
+    if matches_long(name, "help") { return .Some("help") }
+    .None
+}
+
+priv fn next_value(args: [str], i: u64, flag: str) -> Result<str, ParseError> {
+    if i + 1 >= args.len() { return .Err(ParseError.MissingValue { flag: flag.clone() }) }
+    let nxt = args[i + 1]
+    if looks_like_option(nxt) { return .Err(ParseError.MissingValue { flag: flag.clone() }) }
+    .Ok(nxt.clone())
+}
+
+pub fn parse_cli(args: [str]) -> Result<Options, ParseError> {
+    let opts = default_options()
+    let end_opts: bool = false
+    let has_query: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && looks_like_option(a) {
+            if !a.starts_with("--") {
+                if a == "-h" { return .Err(ParseError.Help) }
+                return .Err(ParseError.UnknownFlag { flag: a.clone() })
+            }
+            let body: str = a[2..].clone()
+            let eq: u64 = try { body.find("=")? } catch { NotFound { .. } => std.u64.MAX }
+            let has_eq: bool = eq != std.u64.MAX
+            let name: str = if has_eq { body[0..eq].clone() } else { body.clone() }
+            let inline: str = if has_eq { body[eq + 1..].clone() } else { "" }
+            let canonical = resolve_long(name)
+            let .Some(flag) = canonical else {
+                return .Err(ParseError.UnknownFlag { flag: a.clone() })
+            }
+            if flag == "help" {
+                if has_eq { return .Err(ParseError.UnexpectedValue { flag: a.clone() }) }
+                return .Err(ParseError.Help)
+            }
+            if flag == "link" || flag == "json" || flag == "selftest" {
+                if has_eq { return .Err(ParseError.UnexpectedValue { flag: a.clone() }) }
+                if flag == "link" { opts.link = true }
+                else if flag == "json" { opts.json = true }
+                else { opts.selftest = true }
+            } else if flag == "mode" || flag == "entity" {
+                let value: str = if has_eq {
+                    inline.clone()
+                } else {
+                    let got = next_value(args, i, "--$flag")?
+                    i += 1
+                    got
+                }
+                if flag == "mode" {
+                    if value == "flat" { opts.mode = .Flat }
+                    else if value == "global" { opts.mode = .Global }
+                    else if value == "local" { opts.mode = .Local }
+                    else { return .Err(ParseError.InvalidMode { value }) }
+                } else {
+                    opts.entity = value
+                }
+            } else {
+                return .Err(ParseError.UnknownFlag { flag: a.clone() })
+            }
+        } else {
+            if has_query { return .Err(ParseError.ExtraPositional { value: a.clone() }) }
+            opts.query = a.clone()
+            has_query = true
+        }
+        i += 1
+    }
+    .Ok(opts)
+}
+
+pub fn usage_line() -> str {
+    "usage: memq [-h] [--link] [--json] [--selftest] [--mode {flat,global,local}] [--entity ENTITY] [query]"
+}
+
+pub fn help_text() -> str {
+    let out: str = usage_line()
+    out.push("\n\nmemq — one query surface for the fleet's 3 memory systems.\n\n")
+    out.push("positional arguments:\n  query                 search term (empty = latest)\n\n")
+    out.push("options:\n  -h, --help            show this help message and exit\n")
+    out.push("  --link                include entity cross-links\n")
+    out.push("  --json                machine-readable output\n")
+    out.push("  --selftest            assert-based self check\n")
+    out.push("  --mode {flat,global,local}\n")
+    out.push("  --entity ENTITY       entity for --mode local\n")
+    out
+}
+
+pub fn error_message(err: ParseError) -> str {
+    match err {
+        .Help => "",
+        .MissingValue { flag } => "argument $flag: expected one argument",
+        .UnexpectedValue { flag } => "argument $flag: ignored explicit argument",
+        .UnknownFlag { flag } => "unrecognized arguments: $flag",
+        .InvalidMode { value } => "argument --mode: invalid choice: '$value' (choose from 'flat', 'global', 'local')",
+        .ExtraPositional { value } => "unrecognized arguments: $value",
+    }
+}
+
+pub fn render_cli_error(err: ParseError) -> str {
+    let out: str = usage_line()
+    out.push("\nmemq: error: ")
+    out.push(error_message(err))
+    out
+}

@@ -1,0 +1,365 @@
+/// Pure SQL/query builders and report formatters for `warren-factory-report`.
+namespace fleet_warren_ops
+
+pub const DEFAULT_REPORT_DAYS: i64 = 7
+
+@derive(Eq, Show)
+pub struct ReportError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct TextReport {
+    pub ok: bool,
+    pub text: str
+    pub error: str
+}
+
+priv fn i64_text(value: i64) -> str {
+    let out: str = ""
+    out.push_i64(value)
+    out
+}
+
+priv fn recent_prefix(days: i64) -> str {
+    let d: str = i64_text(days)
+    "\nWITH recent AS (\n  SELECT * FROM runs WHERE started_at > datetime('now', '-$d days')\n)\n"
+}
+
+pub fn summary_sql(days: i64) -> str {
+    let prefix: str = recent_prefix(days)
+    "${prefix}SELECT\n  (SELECT COUNT(*) FROM recent) AS runs_total,\n  (SELECT COUNT(*) FROM recent WHERE state='succeeded') AS runs_ok,\n  (SELECT COUNT(*) FROM recent WHERE state='failed') AS runs_failed,\n  (SELECT ROUND(AVG(julianday(ended_at)-julianday(started_at))*86400,0) FROM recent WHERE state='succeeded') AS cycle_s_avg,\n  (SELECT ROUND(SUM(cost_usd),3) FROM recent) AS cost_usd,\n  (SELECT COUNT(DISTINCT pr_url) FROM recent WHERE pr_url IS NOT NULL) AS prs_merged;\n"
+}
+
+pub fn station_sql(days: i64) -> str {
+    let prefix: str = recent_prefix(days)
+    "${prefix}SELECT agent_name, state, COUNT(*) c,\n       ROUND(SUM(cost_usd),3) cost\nFROM recent GROUP BY agent_name, state ORDER BY agent_name, c DESC;\n"
+}
+
+pub fn failures_sql(days: i64) -> str {
+    let prefix: str = recent_prefix(days)
+    "${prefix}SELECT failure_reason, COUNT(*) c FROM recent\nWHERE state='failed' AND failure_reason IS NOT NULL\nGROUP BY failure_reason ORDER BY c DESC LIMIT 6;\n"
+}
+
+pub fn triggers_sql() -> str {
+    "\nSELECT trigger_id, last_fired_at, last_run_id FROM triggers\nWHERE last_run_id IS NOT NULL ORDER BY last_fired_at DESC LIMIT 8;\n"
+}
+
+pub fn station_cycle_sql(days: i64) -> str {
+    let prefix: str = recent_prefix(days)
+    "${prefix}SELECT agent_name, ROUND(AVG(julianday(ended_at)-julianday(started_at))*86400,0) AS cycle_s,\n       COUNT(*) n\nFROM recent WHERE state='succeeded' GROUP BY agent_name;\n"
+}
+
+pub fn container_query_code(sql: str, db_path: str) -> str {
+    let db_literal: str = python_repr(db_path)
+    let sql_literal: str = python_repr(sql)
+    "import sqlite3,json;c=sqlite3.connect($db_literal);print(json.dumps([dict(zip([d[0] for d in cur.description],r)) for cur in [c.execute($sql_literal)] for r in cur.fetchall()]))"
+}
+
+pub fn container_query_argv(container: str, db_path: str, sql: str) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push("exec")
+    argv.push(container.clone())
+    argv.push("python3")
+    argv.push("-c")
+    argv.push(container_query_code(sql, db_path))
+    argv
+}
+
+pub fn error_row_value(stderr: str) -> std.json.Value {
+    let message: str = prefix_chars(stderr.trim(), 200)
+    let builder = std.json.object()
+    std.json.ObjectBuilder.push(mut builder, "error", std.json.Value.Str { value: message })
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+pub fn parse_rows(stdout: str) -> Vec<std.json.Value> fails { ReportError } {
+    let root: std.json.Value = try {
+        std.json.Value.parse(stdout)?
+    } catch {
+        std.json.Bad { .. } => fail ReportError { message: "container query output is not valid JSON" },
+    }
+    let out = Vec.new<std.json.Value>()
+    let .List { items } = root else {
+        fail ReportError { message: "container query output is not a JSON array" }
+    }
+    for i in 0..items.len() {
+        out.push(items.get(i).clone())
+    }
+    out
+}
+
+pub fn python_str_value(raw: std.json.Value) -> str {
+    match raw {
+        .Null => "None",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        .List { .. } | .Object { .. } => std.json.encode<std.json.Value>(raw),
+    }
+}
+
+priv fn parse_float_text(text: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_i64_trunc(text: str) -> Option<i64> {
+    try {
+        .Some(std.text.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } => match parse_float_text(text) {
+            .Some(value) => .Some(value.to_i64()),
+            .None => .None,
+        },
+        std.Overflow { .. } => match parse_float_text(text) {
+            .Some(value) => .Some(value.to_i64()),
+            .None => .None,
+        },
+    }
+}
+
+pub fn summary_int(summary: std.json.Value, key: str) -> i64 {
+    let .Some(found) = summary.get_view(key) else { return 0 }
+    let value: std.json.Value = found.to_owned()
+    match value {
+        .Null => 0,
+        .Bool { value } => if value { 1 } else { 0 },
+        .Number { value } => parse_i64_trunc(value.text) ?? 0,
+        .Str { value } => parse_i64_trunc(value) ?? 0,
+        .List { .. } | .Object { .. } => 0,
+    }
+}
+
+pub fn summary_float(summary: std.json.Value, key: str) -> f64 {
+    let .Some(found) = summary.get_view(key) else { return 0.0 }
+    let value: std.json.Value = found.to_owned()
+    match value {
+        .Null => 0.0,
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .Number { value } => parse_float_text(value.text) ?? 0.0,
+        .Str { value } => parse_float_text(value) ?? 0.0,
+        .List { .. } | .Object { .. } => 0.0,
+    }
+}
+
+priv fn required_display(row: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = row.get_view(key) else { return .None }
+    let value: std.json.Value = found.to_owned()
+    match value {
+        .List { .. } | .Object { .. } => .None,
+        _ => .Some(python_str_value(value)),
+    }
+}
+
+priv fn required_float_or_zero(row: std.json.Value, key: str) -> Option<f64> {
+    let .Some(found) = row.get_view(key) else { return .None }
+    let value: std.json.Value = found.to_owned()
+    match value {
+        .Null => .Some(0.0),
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 }),
+        .Number { value } => parse_float_text(value.text),
+        .Str { value } => parse_float_text(value),
+        .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn text_error(message: str) -> TextReport {
+    TextReport { ok: false, text: "", error: message.clone() }
+}
+
+priv fn cost_3(value: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, 3)
+}
+
+priv fn cycle_0(value: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, 0)
+}
+
+pub fn format_report_text(
+    days: i64,
+    move summary: std.json.Value,
+    move agents: std.json.Value,
+    move failures: std.json.Value,
+    move triggers: std.json.Value,
+    move cycle: std.json.Value,
+) -> TextReport {
+    let ok: i64 = summary_int(summary, "runs_ok")
+    let total: i64 = summary_int(summary, "runs_total")
+    let prs: i64 = summary_int(summary, "prs_merged")
+    let cost: f64 = summary_float(summary, "cost_usd")
+    let cycle_avg: f64 = summary_float(summary, "cycle_s_avg")
+    let rate: f64 = if total != 0 {
+        100.0 * ok.to_f64() / total.to_f64()
+    } else {
+        0.0
+    }
+    let per_pr: f64 = if prs != 0 {
+        cost / prs.to_f64()
+    } else {
+        0.0
+    }
+    let out: str = ""
+    out.push("=== warren factory report (last ")
+    out.push_i64(days)
+    out.push("d) ===\n")
+    out.push("throughput : ")
+    out.push_i64(ok)
+    out.push(" succeeded / ")
+    out.push_i64(total)
+    out.push(" runs (")
+    out.push(std.text.fmt_f64_fixed_ties_even(rate, 1))
+    out.push("%)\n")
+    out.push("cycle time : ")
+    out.push(cycle_0(cycle_avg))
+    out.push("s avg per succeeded run\n")
+    out.push("cost       : $")
+    out.push(cost_3(cost))
+    out.push(" total, $")
+    out.push(cost_3(per_pr))
+    out.push(" per merged PR (")
+    out.push_i64(prs)
+    out.push(" PRs)\n\n")
+
+    out.push("=== stations (agent x state) ===\n")
+    match agents {
+        .List { items } => {
+            for i in 0..items.len() {
+                let row: std.json.Value = items.get(i)
+                let .Some(agent) = required_display(row, "agent_name") else {
+                    return text_error("KeyError: 'agent_name'")
+                }
+                let .Some(state) = required_display(row, "state") else {
+                    return text_error("KeyError: 'state'")
+                }
+                let .Some(count_text) = required_display(row, "c") else {
+                    return text_error("KeyError: 'c'")
+                }
+                let .Some(row_cost) = required_float_or_zero(row, "cost") else {
+                    return text_error("KeyError: 'cost'")
+                }
+                out.push("  ")
+                out.push(pad_right(agent, 14))
+                out.push(" ")
+                out.push(pad_right(state, 10))
+                out.push(" ")
+                out.push(pad_left(count_text, 6))
+                out.push("  $")
+                out.push(cost_3(row_cost))
+                out.push("\n")
+            }
+        },
+        _ => return text_error("stations query did not return an array"),
+    }
+    out.push("\n")
+
+    out.push("=== top failure reasons ===\n")
+    match failures {
+        .List { items } => {
+            for i in 0..items.len() {
+                let row: std.json.Value = items.get(i)
+                let .Some(reason) = required_display(row, "failure_reason") else {
+                    return text_error("KeyError: 'failure_reason'")
+                }
+                let .Some(count_text) = required_display(row, "c") else {
+                    return text_error("KeyError: 'c'")
+                }
+                out.push("  ")
+                out.push(pad_right(reason, 28))
+                out.push(" ")
+                out.push(count_text)
+                out.push("\n")
+            }
+        },
+        _ => return text_error("failures query did not return an array"),
+    }
+    out.push("\n")
+
+    out.push("=== scheduler: recent fired triggers ===\n")
+    match triggers {
+        .List { items } => {
+            for i in 0..items.len() {
+                let row: std.json.Value = items.get(i)
+                let .Some(trigger_id) = required_display(row, "trigger_id") else {
+                    return text_error("KeyError: 'trigger_id'")
+                }
+                let .Some(fired_at) = required_display(row, "last_fired_at") else {
+                    return text_error("KeyError: 'last_fired_at'")
+                }
+                let .Some(run_id) = required_display(row, "last_run_id") else {
+                    return text_error("KeyError: 'last_run_id'")
+                }
+                out.push("  ")
+                out.push(pad_right(trigger_id, 26))
+                out.push(" fired ")
+                out.push(prefix_chars(fired_at, 16))
+                out.push("  run ")
+                out.push(run_id)
+                out.push("\n")
+            }
+        },
+        _ => return text_error("triggers query did not return an array"),
+    }
+    out.push("\n")
+
+    out.push("=== cycle time per station (succeeded) ===\n")
+    match cycle {
+        .List { items } => {
+            for i in 0..items.len() {
+                let row: std.json.Value = items.get(i)
+                let .Some(agent) = required_display(row, "agent_name") else {
+                    return text_error("KeyError: 'agent_name'")
+                }
+                let .Some(row_cycle) = required_float_or_zero(row, "cycle_s") else {
+                    return text_error("KeyError: 'cycle_s'")
+                }
+                let .Some(count_text) = required_display(row, "n") else {
+                    return text_error("KeyError: 'n'")
+                }
+                out.push("  ")
+                out.push(pad_right(agent, 14))
+                out.push(" ")
+                out.push(pad_left(cycle_0(row_cycle), 7))
+                out.push("s  n=")
+                out.push(count_text)
+                out.push("\n")
+            }
+        },
+        _ => return text_error("cycle query did not return an array"),
+    }
+    TextReport { ok: true, text: out, error: "" }
+}
+
+pub fn format_report_json(
+    move summary: std.json.Value,
+    move agents: std.json.Value,
+    move failures: std.json.Value,
+    move triggers: std.json.Value,
+) -> str fails { std.json.Bad } {
+    let builder = std.json.object()
+    std.json.ObjectBuilder.push(mut builder, "summary", summary)
+    std.json.ObjectBuilder.push(mut builder, "by_station", agents)
+    std.json.ObjectBuilder.push(mut builder, "top_failures", failures)
+    std.json.ObjectBuilder.push(mut builder, "recent_triggers", triggers)
+    let root: std.json.Value = std.json.ObjectBuilder.finish(move builder)
+    let compact: str = std.json.encode<std.json.Value>(root)
+    let pretty: str = std.json.format_pretty_with(compact, std.json.PrettyOptions {
+        indent: 1,
+        escape_non_ascii: true,
+    })?
+    let out: str = pretty
+    out.push("\n")
+    out
+}
+
+/// Wraps parsed rows back into a JSON array value for the report formatters.
+pub fn rows_value(rows: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..rows.len() {
+        items.push(rows[i].clone())
+    }
+    std.json.Value.List { items }
+}

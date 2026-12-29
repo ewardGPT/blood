@@ -1,0 +1,591 @@
+/// `fleet_secret_scan`: workspace secret scanner and .gitignore coverage checker.
+///
+/// Port of `scripts/secret_scan_workspace.sh`. Scans git repositories and plain
+/// directories with gitleaks (falling back to ripgrep), reports tracked sensitive
+/// files, checks .gitignore coverage, and writes a dated Markdown report header.
+namespace fleet_secret_scan
+
+const BANNER: str = "═══════════════════════════════════════════════"
+const RED: str = "\x1b[0;31m"
+const YELLOW: str = "\x1b[1;33m"
+const NC: str = "\x1b[0m"
+
+const WORKSPACE_GIT_TARGETS: [str; 14] = [
+    "scrape",
+    "nexusgate.tech",
+    "nexusgate-daaS",
+    "nexusgate-skills",
+    ".openclaw/workspace",
+    "projects/palentir",
+    "agentic-inbox",
+    ".hermes/hermes-agent",
+    "firecrawl",
+    "openclaw-dashboard",
+    "camofox-browser",
+    "turnstile-solver",
+    "ai-captcha-bypass",
+    "coldoutboundskills",
+]
+
+const WORKSPACE_PLAIN_TARGETS: [str; 3] = [
+    "eval-harness",
+    "ai-shorts-pipeline",
+    "autoresearch-glm",
+]
+
+const GITIGNORE_PATTERNS: [str; 7] = [
+    ".env",
+    "graphify-out",
+    "__pycache__",
+    "node_modules",
+    "*.db",
+    "*.csv",
+    "*.mp4",
+]
+
+const SENSITIVE_MARKERS: [str; 7] = [
+    ".env",
+    ".aws",
+    "credentials.json",
+    "secret",
+    "token.json",
+    ".pem",
+    ".key",
+]
+
+// Same pattern the shell passes to ripgrep's regex engine.
+const RG_PATTERNS: str = "(AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|OPENAI_API_KEY|ANTHROPIC_API_KEY|AWS_SECRET|PRIVATE KEY|BEGIN OPENSSH PRIVATE KEY|github_pat_)"
+
+@derive(Eq, Show)
+priv struct Options {
+    priv fix: bool,
+    priv report: bool,
+    priv help: bool,
+    priv workspace: Option<str>,
+}
+
+@derive(Eq, Show)
+priv struct ParseResult {
+    priv options: Options,
+    priv error: Option<str>,
+}
+
+@derive(Eq, Show)
+priv struct ScanConfig {
+    priv workspace: str,
+    priv git_targets: Vec<str>,
+    priv plain_targets: Vec<str>,
+}
+
+// ── Argument parsing and workspace ───────────────────────────────────────────
+
+priv fn parse_args(args: [str]) -> ParseResult {
+    let fix: bool = false
+    let report: bool = false
+    let help: bool = false
+    let workspace: Option<str> = .None
+    let error: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--fix" {
+            fix = true
+        } else if arg == "--report" {
+            report = true
+        } else if arg == "--help" {
+            help = true
+        } else if arg == "--workspace" {
+            if i + 1 < args.len() {
+                workspace = .Some(args[i + 1].clone())
+                i += 1
+            } else {
+                error = .Some("missing value for --workspace")
+            }
+        } else if arg.starts_with("--workspace=") {
+            let value = arg[12..].clone()
+            if value.len() == 0 {
+                error = .Some("missing value for --workspace")
+            } else {
+                workspace = .Some(value)
+            }
+        }
+        i += 1
+    }
+    ParseResult {
+        options: Options { fix, report, help, workspace },
+        error,
+    }
+}
+
+priv fn resolve_workspace(override: Option<str>, home: Option<str>) -> Option<str> {
+    match override {
+        .Some(dir) => if dir.len() > 0 { .Some(dir.clone()) } else { .None },
+        .None => match home {
+            .Some(dir) => if dir.len() > 0 { .Some(dir.clone()) } else { .None },
+            .None => .None,
+        },
+    }
+}
+
+priv fn build_config(workspace: str) -> ScanConfig {
+    let git_targets = Vec.new<str>()
+    for name in WORKSPACE_GIT_TARGETS {
+        git_targets.push(std.path.join(workspace, name))
+    }
+    let plain_targets = Vec.new<str>()
+    for name in WORKSPACE_PLAIN_TARGETS {
+        plain_targets.push(std.path.join(workspace, name))
+    }
+    ScanConfig {
+        workspace: workspace.clone(),
+        git_targets,
+        plain_targets,
+    }
+}
+
+priv fn target_name(path: str) -> str {
+    try { std.path.file_name(path)? } catch { NotFound { .. } => path.clone() }
+}
+
+priv fn help_text() -> str {
+    let out = "Usage: fleet_secret_scan [--fix] [--report] [--workspace DIR]\n"
+    out.push("  --fix             Auto-fix .gitignore issues\n")
+    out.push("  --report          Only generate report, don't re-scan\n")
+    out.push("  --workspace DIR   Workspace root (default: $$HOME)\n")
+    out
+}
+
+// ── Date and report formatting ───────────────────────────────────────────────
+
+priv fn report_file_name(dt: std.time.DateTime) -> str {
+    let out = "secret_scan_report_"
+    std.time.push_civil(mut out, dt, "%Y%m%d")
+    out.push(".md")
+    out
+}
+
+priv fn report_path(workspace: str, dt: std.time.DateTime) -> str {
+    std.path.join(workspace, report_file_name(dt))
+}
+
+priv fn report_header(dt: std.time.DateTime) -> str {
+    let out = "# Secret Scan Report — "
+    std.time.push_civil(mut out, dt, "%a %b %e %H:%M:%S %Y")
+    out.push("\n\n")
+    out
+}
+
+// ── Pattern and path classification ──────────────────────────────────────────
+
+priv fn is_sensitive_tracked_path(path: str) -> bool {
+    for marker in SENSITIVE_MARKERS {
+        if path.contains(marker) { return true }
+    }
+    false
+}
+
+priv fn filter_sensitive_paths(tracked_output: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in tracked_output.lines() {
+        if line.len() > 0 && is_sensitive_tracked_path(line) {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+priv fn gitignore_missing(content: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for pattern in GITIGNORE_PATTERNS {
+        if !content.contains(pattern) {
+            out.push(pattern.clone())
+        }
+    }
+    out
+}
+
+priv fn is_upper_digit(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_key_char(c: u8) -> bool {
+    is_upper_digit(c) || (c >= 'a' && c <= 'z') || c == '_' || c == '-'
+}
+
+priv fn starts_at(s: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > s.len() { return false }
+    for j in 0..prefix.len() {
+        if s.byte(at + j) != prefix.byte(j) { return false }
+    }
+    true
+}
+
+priv fn has_run_after(s: str, at: u64, count: u64, upper_only: bool) -> bool {
+    if at + count > s.len() { return false }
+    for i in 0..count {
+        let c = s.byte(at + i)
+        if upper_only {
+            if !is_upper_digit(c) { return false }
+        } else {
+            if !is_key_char(c) { return false }
+        }
+    }
+    true
+}
+
+priv fn secret_pattern_matches(line: str) -> bool {
+    if line.contains("OPENAI_API_KEY") { return true }
+    if line.contains("ANTHROPIC_API_KEY") { return true }
+    if line.contains("AWS_SECRET") { return true }
+    if line.contains("PRIVATE KEY") { return true }
+    if line.contains("BEGIN OPENSSH PRIVATE KEY") { return true }
+    if line.contains("github_pat_") { return true }
+    let i: u64 = 0
+    while i < line.len() {
+        if starts_at(line, i, "AKIA") && has_run_after(line, i + 4, 16, true) {
+            return true
+        }
+        if starts_at(line, i, "AIza") && has_run_after(line, i + 4, 35, false) {
+            return true
+        }
+        if starts_at(line, i, "sk-") && has_run_after(line, i + 3, 20, false) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// ── Rendered output ──────────────────────────────────────────────────────────
+
+priv fn deps_report(has_gitleaks: bool, has_rg: bool) -> str {
+    let out = ""
+    if has_gitleaks {
+        out.push("✓ gitleaks available\n")
+    } else {
+        out.push("⚠ gitleaks not available — will use ripgrep\n")
+    }
+    if has_rg {
+        out.push("✓ ripgrep available\n")
+    } else {
+        out.push("✗ ripgrep not available — limited scanning\n")
+    }
+    if !has_gitleaks && !has_rg {
+        out.push("ERROR: No scanning tools available\n")
+    }
+    out
+}
+
+priv fn scan_banner(name: str, path: str, plain: bool) -> str {
+    let out = "\n"
+    out.push(BANNER)
+    out.push("\n  ")
+    out.push(if plain { "Plain Scan: " } else { "Scanning: " })
+    out.push(name)
+    out.push("\n  Path: ")
+    out.push(path)
+    out.push("\n")
+    out.push(BANNER)
+    out.push("\n")
+    out
+}
+
+priv fn scan_mode_line(has_gitleaks: bool, plain: bool) -> str {
+    if has_gitleaks {
+        if plain {
+            "→ Running gitleaks detect (no-git mode)...\n"
+        } else {
+            "→ Running gitleaks detect (git mode)...\n"
+        }
+    } else {
+        "→ Running ripgrep secret pattern scan...\n"
+    }
+}
+
+priv fn tracked_check_line() -> str {
+    "→ Checking for tracked .env files...\n"
+}
+
+priv fn render_tracked_result(tracked_output: str) -> str {
+    let hits = filter_sensitive_paths(tracked_output)
+    if hits.len() == 0 {
+        return "  ✓ No sensitive files tracked\n"
+    }
+    let out = "${RED}  ⚠ TRACKED SENSITIVE FILES:${NC}\n"
+    for hit in hits {
+        out.push("    ")
+        out.push(hit)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn rg_no_match_line(plain: bool) -> str {
+    if plain {
+        "  ✓ No secrets found\n"
+    } else {
+        "  ✓ No secrets found by pattern scan\n"
+    }
+}
+
+priv fn gitignore_banner() -> str {
+    let out = "\n"
+    out.push(BANNER)
+    out.push("\n  Checking .gitignore coverage\n")
+    out.push(BANNER)
+    out.push("\n")
+    out
+}
+
+priv fn render_gitignore_line(name: str, content: Option<str>) -> str {
+    match content {
+        .None => "${RED}  ⚠ $name: NO .gitignore${NC}\n",
+        .Some(text) => {
+            let missing = gitignore_missing(text)
+            if missing.len() > 0 {
+                "${YELLOW}  ⚠ $name: missing gitignore entries: ${std.text.join(missing, " ")}${NC}\n"
+            } else {
+                "  ✓ $name: .gitignore looks good\n"
+            }
+        },
+    }
+}
+
+priv fn report_mode_line() -> str {
+    "Report mode — checking .gitignore coverage only\n"
+}
+
+priv fn report_saved_line(path: str) -> str {
+    "Report saved to: $path\n"
+}
+
+priv fn completion_banner(path: str) -> str {
+    let out = "\n"
+    out.push(BANNER)
+    out.push("\n  Scan complete.\n  Report: ")
+    out.push(path)
+    out.push("\n")
+    out.push(BANNER)
+    out.push("\n")
+    out
+}
+
+// ── Command argument construction ───────────────────────────────────────────
+
+priv fn gitleaks_args(target: str, plain: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("detect")
+    out.push("--source")
+    out.push(target.clone())
+    if plain {
+        out.push("--no-git")
+    }
+    out.push("--verbose")
+    out
+}
+
+priv fn rg_args(target: str, plain: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("-n")
+    out.push("--hidden")
+    if !plain {
+        out.push("--glob")
+        out.push("!.git")
+    }
+    out.push("--glob")
+    out.push("!node_modules")
+    out.push("--glob")
+    out.push("!miniconda3")
+    out.push(RG_PATTERNS.clone())
+    out.push(target.clone())
+    out
+}
+
+priv fn git_ls_args(repo: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("-C")
+    out.push(repo.clone())
+    out.push("ls-files")
+    out
+}
+
+// ── Host effects ─────────────────────────────────────────────────────────────
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn exit_zero(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(yes) => yes,
+        .Err(_) => false,
+    }
+}
+
+priv fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => stat.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn read_gitignore(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => if path_exists(path) { .Some("") } else { .None },
+        std.Malformed { .. } => .Some(""),
+    }
+}
+
+priv fn run_gitleaks(target: str, plain: bool) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("gitleaks")
+    for arg in gitleaks_args(target, plain) {
+        std.sys.arg(mut cmd, arg)
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if out.stdout.len() > 0 { emit(out.stdout) }
+            if out.stderr.len() > 0 { emit(out.stderr) }
+        },
+        .Err(err) => emit("  ⚠ gitleaks failed: $err\n"),
+    }
+}
+
+priv fn run_rg(target: str, plain: bool) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("rg")
+    for arg in rg_args(target, plain) {
+        std.sys.arg(mut cmd, arg)
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if out.stdout.len() > 0 { emit(out.stdout) }
+            if !exit_zero(out.status) {
+                emit(rg_no_match_line(plain))
+            }
+        },
+        .Err(_) => emit(rg_no_match_line(plain)),
+    }
+}
+
+priv fn git_ls_files(repo: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for arg in git_ls_args(repo) {
+        std.sys.arg(mut cmd, arg)
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => .Some(out.stdout),
+        .Err(_) => .None,
+    }
+}
+
+priv fn scan_git_repo(repo: str, has_gitleaks: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let name = target_name(repo)
+    emit(scan_banner(name, repo, false))
+    emit(scan_mode_line(has_gitleaks, false))
+    if has_gitleaks {
+        run_gitleaks(repo, false)
+    } else {
+        run_rg(repo, false)
+    }
+    emit(tracked_check_line())
+    let git_dir = std.path.join(repo, ".git")
+    if is_existing_dir(git_dir) {
+        let tracked = git_ls_files(repo) ?? ""
+        emit(render_tracked_result(tracked))
+    }
+}
+
+priv fn scan_plain_dir(dir: str, has_gitleaks: bool) needs { std.sys.Process, std.sys.Stdio } {
+    let name = target_name(dir)
+    emit(scan_banner(name, dir, true))
+    emit(scan_mode_line(has_gitleaks, true))
+    if has_gitleaks {
+        run_gitleaks(dir, true)
+    } else {
+        run_rg(dir, true)
+    }
+}
+
+priv fn check_gitignore_coverage(targets: [str]) needs { std.sys.Fs, std.sys.Stdio } {
+    emit(gitignore_banner())
+    for repo in targets {
+        let name = target_name(repo)
+        let gi_file = std.path.join(repo, ".gitignore")
+        emit(render_gitignore_line(name, read_gitignore(gi_file)))
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let raw = std.os.args()
+    let args: [str] = if raw.len() > 1 { raw[1..] } else { [] }
+    let parsed = parse_args(args)
+    if parsed.options.help {
+        emit(help_text())
+        return 0
+    }
+    if parsed.error is .Some(message) {
+        emit("ERROR: $message\n")
+        return 2
+    }
+    let home = std.sys.Env.var("HOME")
+    let workspace = match resolve_workspace(parsed.options.workspace, home) {
+        .Some(dir) => dir,
+        .None => {
+            emit("ERROR: workspace not set (set HOME or pass --workspace DIR)\n")
+            return 2
+        },
+    }
+    let config = build_config(workspace)
+    let now = std.sys.Clock.wall()
+    let dt = match try std.time.local(now) {
+        .Ok(local_dt) => local_dt,
+        .Err(_) => std.time.utc(now),
+    }
+    let rep_path = report_path(config.workspace, dt)
+    let wrote = try {
+        std.sys.Fs.write(rep_path, std.bytes.of_str(report_header(dt)))?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        emit("ERROR: cannot write report: $rep_path\n")
+        return 1
+    }
+
+    let has_gitleaks = std.sys.which("gitleaks", .AllowScripts) is .Some
+    let has_rg = std.sys.which("rg", .AllowScripts) is .Some
+    emit(deps_report(has_gitleaks, has_rg))
+    if !has_gitleaks && !has_rg { return 1 }
+
+    if parsed.options.report {
+        emit(report_mode_line())
+        check_gitignore_coverage(config.git_targets.view_of())
+        emit("\n")
+        emit(report_saved_line(rep_path))
+        return 0
+    }
+
+    for repo in config.git_targets {
+        if is_existing_dir(repo) {
+            scan_git_repo(repo, has_gitleaks)
+        }
+    }
+    for dir in config.plain_targets {
+        if is_existing_dir(dir) {
+            scan_plain_dir(dir, has_gitleaks)
+        }
+    }
+    check_gitignore_coverage(config.git_targets.view_of())
+    emit(completion_banner(rep_path))
+    0
+}

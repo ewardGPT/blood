@@ -1,0 +1,253 @@
+namespace fleet_jev
+
+priv fn emit_out(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn default_agent_dir() -> str needs { std.sys.Env } {
+    match env_nonempty("OMP_AGENT_DIR") {
+        .Some(v) => v,
+        .None => match env_nonempty("HOME") {
+            .Some(home) => std.path.join(home, ".omp/agent"),
+            .None => ".omp/agent",
+        },
+    }
+}
+
+priv fn current_dir_guess() -> str needs { std.sys.Env } {
+    match env_nonempty("PWD") {
+        .Some(v) => v,
+        .None => ".",
+    }
+}
+
+priv fn source_status_and_text(path: str) -> (str, Option<str>) needs { std.sys.Fs } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(b) => b,
+        .Err(_) => return ("unreadable", .None),
+    }
+    if !exists {
+        return ("missing", .None)
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return ("unreadable", .None),
+        std.Malformed { .. } => return ("unreadable", .None),
+    }
+    ("read", .Some(text))
+}
+
+priv fn read_text_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(b) => if !b { return .None },
+        .Err(_) => return .None,
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn run_usage(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let default_dir = default_agent_dir()
+    let cwd = current_dir_guess()
+    let parsed = parse_usage_arguments(args, default_dir, cwd)
+    if parsed.error is .Some(_) {
+        std.sys.Stdio.eprintln("jev-usage: invalid arguments or unavailable report; use --help for usage")
+        return 2
+    }
+    if parsed.args.help {
+        emit_out(usage_help_text())
+        return 0
+    }
+    let wall = std.sys.Clock.wall()
+    let now_ms = timestamp_ns_to_ms(wall.ns)
+    let hours = parsed.args.hours
+    if hours != hours || hours <= 0.0 {
+        std.sys.Stdio.eprintln("jev-usage: invalid arguments or unavailable report; use --help for usage")
+        return 2
+    }
+    let now_f = now_ms.to_f64()
+    let start_f = now_f - hours * HOUR_MS
+    if !value_finite_js_date(now_f) || !value_finite_js_date(start_f) {
+        std.sys.Stdio.eprintln("jev-usage: invalid arguments or unavailable report; use --help for usage")
+        return 2
+    }
+    let start_ms = start_f.to_i64()
+    let st = new_usage_state(hours, start_ms, now_ms)
+    for name in SOURCE_ORDER {
+        let path = std.path.join(parsed.args.agent_dir, source_file(name))
+        let read_pair = source_status_and_text(path)
+        apply_source_text(mut st, name, read_pair.0, read_pair.1)
+    }
+    if parsed.args.json {
+        let report = build_usage_json(mut st)
+        let text = json_pretty(report)
+        emit_out("$text\n")
+    } else {
+        let text = format_usage_text(mut st)
+        emit_out("$text\n")
+    }
+    0
+}
+
+priv struct SessionFileEntry {
+    path: str
+    mtime_ns: i64
+}
+
+priv fn list_session_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = Vec.new<SessionFileEntry>()
+    let projects = match try std.sys.Fs.list(root) {
+        .Ok(v) => v,
+        .Err(_) => return Vec.new<str>(),
+    }
+    for project in projects {
+        if !(project.kind is .Dir) {
+            continue
+        }
+        let dir = std.path.join(root, project.name)
+        let files = match try std.sys.Fs.list(dir) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        for file in files {
+            if !file.name.ends_with(".jsonl") {
+                continue
+            }
+            let full = std.path.join(dir, file.name)
+            match try std.sys.Fs.stat(full) {
+                .Ok(st) => entries.push(SessionFileEntry { path: full, mtime_ns: st.modified.ns }),
+                .Err(_) => (),
+            }
+        }
+    }
+    // Newest first (stable insertion sort; ties keep directory traversal order).
+    let sorted = Vec.new<SessionFileEntry>()
+    for i in 0..entries.len() {
+        sorted.push(entries[i].clone())
+        let j_pos = sorted.len() - 1
+        while j_pos > 0 && sorted[j_pos - 1].mtime_ns < sorted[j_pos].mtime_ns {
+            let prev = sorted[j_pos - 1].clone()
+            let cur = sorted[j_pos].clone()
+            sorted[j_pos] = prev
+            sorted[j_pos - 1] = cur
+            j_pos -= 1
+        }
+    }
+    let out = Vec.new<str>()
+    for i in 0..sorted.len() {
+        out.push(sorted[i].path.clone())
+    }
+    out
+}
+
+priv fn append_pattern_records(path: str, records: Vec<FailureRecord>) needs { std.sys.Fs } {
+    if records.len() == 0 {
+        return
+    }
+    let parent_opt: Option<str> = try std.path.parent(path)
+    match parent_opt {
+        .Some(parent) => std.sys.Fs.make_dir_all(parent) ?? (),
+        .None => std.sys.Fs.make_dir_all(".") ?? (),
+    }
+    let existing = read_text_optional(path) ?? ""
+    let combined = existing
+    for i in 0..records.len() {
+        combined.push(failure_record_json(records[i].clone()))
+        combined.push("\n")
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(combined)) ?? ()
+}
+
+priv fn patterns_path_from(env_value: Option<str>, agent_dir: str) -> str {
+    match env_value {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.len() > 0 {
+                trimmed.clone()
+            } else {
+                std.path.join(agent_dir, "jev-reflex/failure-patterns.jsonl")
+            }
+        },
+        .None => std.path.join(agent_dir, "jev-reflex/failure-patterns.jsonl"),
+    }
+}
+
+priv fn patterns_path_for(agent_dir: str) -> str needs { std.sys.Env } {
+    patterns_path_from(env_nonempty("OMP_JEV_PATTERNS_FILE"), agent_dir)
+}
+
+priv fn run_failure_scan(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let default_dir = default_agent_dir()
+    let cwd = current_dir_guess()
+    let parsed = parse_scan_arguments(args, default_dir, cwd)
+    if parsed.help {
+        emit_out(scan_usage_text())
+        return 0
+    }
+    let root = std.path.join(parsed.agent_dir, "sessions")
+    let files = list_session_files(root)
+    let cap = if parsed.limit_sessions < files.len() { parsed.limit_sessions } else { files.len() }
+    let st = new_failure_scan_state()
+    let i: u64 = 0
+    while i < cap {
+        let file = files[i].clone()
+        match read_text_optional(file) {
+            .Some(text) => {
+                let doc = session_doc_from_text(file, text)
+                scan_add_doc(mut st, file, doc, parsed.since_ts)
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    let patterns_path = patterns_path_for(parsed.agent_dir)
+    if !parsed.dry_run {
+        append_pattern_records(patterns_path, st.records)
+    }
+    let stored_count: u64 = if parsed.dry_run {
+        0
+    } else {
+        match read_text_optional(patterns_path) {
+            .Some(text) => patterns_from_text(text).len(),
+            .None => 0,
+        }
+    }
+    if parsed.json {
+        emit_out("${scan_json_output(st, parsed.top)}\n")
+    } else {
+        emit_out(scan_text_output(st, parsed.since_raw, parsed.top, parsed.dry_run, stored_count, patterns_path))
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let raw = std.os.args()
+    let args: [str] = if raw.len() > 1 { raw[1..] } else { [] }
+    if args.len() == 0 {
+        emit_out(wrapper_help_text())
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" {
+        emit_out(wrapper_help_text())
+        return 0
+    }
+    let rest: [str] = if args.len() > 1 { args[1..] } else { [] }
+    if cmd == "usage" {
+        return run_usage(rest)
+    }
+    if cmd == "failure-scan" {
+        return run_failure_scan(rest)
+    }
+    std.sys.Stdio.eprintln("fleet_jev: unknown command; use --help for usage")
+    2
+}

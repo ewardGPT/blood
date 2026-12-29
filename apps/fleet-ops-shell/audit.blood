@@ -1,0 +1,321 @@
+namespace fleet_ops_shell
+
+@derive(Copy, Eq)
+pub enum OutputMode {
+    Table
+    Json
+    Csv
+}
+
+@derive(Copy, Eq)
+pub struct AuditArgs {
+    pub mode: OutputMode
+    pub discover: bool
+}
+
+pub struct AuditConfig {
+    pub workspace: str
+}
+
+pub fn resolve_audit_config(raw: Option<str>, home: Option<str>) -> AuditConfig {
+    let workspace = match raw {
+        .Some(v) if v.len() > 0 => v.clone(),
+        _ => home_or(home, "/tmp"),
+    }
+    AuditConfig { workspace }
+}
+
+pub fn parse_audit_args(args: [str]) -> AuditArgs {
+    let mode: OutputMode = .Table
+    let discover = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            mode = .Json
+        } else if arg == "--csv" {
+            mode = .Csv
+        } else if arg == "--discover" {
+            discover = true
+        }
+        i += 1
+    }
+    AuditArgs { mode, discover }
+}
+
+pub fn audit_static_repos() -> Vec<str> {
+    let out: Vec<str> = [
+        "eval-harness",
+        "scrape",
+        "nexusgate.tech",
+        "nexusgate-daaS",
+        "nexusgate-skills",
+        ".openclaw/workspace",
+        "projects/palentir",
+        "ai-shorts-pipeline",
+        "autoresearch-glm",
+        "agentic-inbox",
+        ".hermes/hermes-agent",
+        "firecrawl",
+        "openclaw-dashboard",
+        "camofox-browser",
+        "turnstile-solver",
+        "ai-captcha-bypass",
+        "coldoutboundskills",
+    ]
+    out
+}
+
+pub fn audit_find_args(workspace: str) -> Vec<str> {
+    let out: Vec<str> = [
+        workspace.clone(), "-maxdepth", "4", "-type", "d", "-name", ".git",
+        "-not", "-path", "${workspace}/miniconda3/*",
+        "-not", "-path", "${workspace}/.cache/*",
+        "-not", "-path", "${workspace}/openclaw/archive/*",
+        "-not", "-path", "${workspace}/.npm/*",
+        "-not", "-path", "${workspace}/.nvm/*",
+        "-not", "-path", "${workspace}/.local/*",
+        "-not", "-path", "${workspace}/.config/*",
+        "-not", "-path", "${workspace}/.claude/*",
+        "-not", "-path", "${workspace}/.hermes/scripts/*",
+        "-not", "-path", "${workspace}/.hermes/lsp/*",
+        "-not", "-path", "${workspace}/.openclaw/scripts/*",
+        "-not", "-path", "${workspace}/.openclaw/plugin-runtime-deps/*",
+        "-not", "-path", "${workspace}/.opencode/*",
+        "-not", "-path", "${workspace}/n8n-install/*",
+        "-not", "-path", "${workspace}/authmd-server/*",
+        "-not", "-path", "${workspace}/ICM/*",
+    ]
+    out
+}
+
+pub fn audit_discover_plan(workspace: str) -> CmdPlan {
+    plan("find", audit_find_args(workspace))
+}
+
+/// Convert `find ... -name .git` output to workspace-relative repo paths, sorted.
+pub fn parse_find_output(text: str, workspace: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let prefix = "${workspace}/"
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 { continue }
+        let repo: str = trimmed.clone()
+        if repo.ends_with("/.git") {
+            let n = repo.len() - 5
+            repo = repo[0..n].clone()
+        } else if repo == ".git" {
+            repo = "."
+        }
+        if repo.starts_with(prefix) {
+            repo = repo[prefix.len()..].clone()
+        }
+        out.push(repo)
+    }
+    out.sort()
+    out
+}
+
+pub fn audit_path_for(workspace: str, rel: str) -> str {
+    if rel == "." { return workspace.clone() }
+    join_path(workspace, rel)
+}
+
+pub fn visibility_target(remote: str, repo_is_git: bool) -> str {
+    if remote.contains("ewardGPT") {
+        "private-owned"
+    } else if remote.len() == 0 || remote == "none" {
+        if repo_is_git { "needs-remote" } else { "not-git-initialized" }
+    } else {
+        "fork-or-upstream"
+    }
+}
+
+pub fn parse_remotes_output(text: str) -> str {
+    let urls = Vec.new<str>()
+    for line in text.lines() {
+        let fields = split_ws(line)
+        if fields.len() >= 2 {
+            let url = fields[1].clone()
+            if !urls.contains(url) {
+                urls.push(url)
+            }
+        }
+    }
+    urls.sort()
+    join_strings(urls.view_of(), " ")
+}
+
+pub fn count_porcelain_lines(text: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' { count += 1 }
+        i += 1
+    }
+    count
+}
+
+pub struct RepoInfo {
+    pub path: str
+    pub branch: str
+    pub remotes: str
+    pub dirty: str
+    pub visibility_target: str
+    pub has_gitignore: str
+    pub size: str
+}
+
+pub struct RepoRaw {
+    pub path: str
+    pub branch: str
+    pub remotes: str
+    pub dirty: str
+    pub has_gitignore: bool
+    pub size: str
+    pub repo_is_git: bool
+}
+
+pub fn make_repo_info(raw: RepoRaw) -> RepoInfo {
+    let target = visibility_target(raw.remotes, raw.repo_is_git)
+    let gi = if raw.has_gitignore { "yes" } else { "no" }
+    RepoInfo {
+        path: raw.path.clone(),
+        branch: raw.branch.clone(),
+        remotes: raw.remotes.clone(),
+        dirty: raw.dirty.clone(),
+        visibility_target: target,
+        has_gitignore: gi,
+        size: raw.size.clone(),
+    }
+}
+
+pub fn render_table(repos: Vec<RepoInfo>) -> str {
+    let out: str = ""
+    out.push(pad_right("Path", 35))
+    out.push(" ")
+    out.push(pad_right("Branch", 18))
+    out.push(" ")
+    out.push(pad_right("Remotes", 50))
+    out.push(" ")
+    out.push(pad_right("Dirty", 6))
+    out.push(" ")
+    out.push(pad_right("Visibility Target", 22))
+    out.push(" ")
+    out.push(pad_right("GI", 4))
+    out.push(" Size\n")
+    out.push(pad_right("----", 35))
+    out.push(" ")
+    out.push(pad_right("------", 18))
+    out.push(" ")
+    out.push(pad_right("-------", 50))
+    out.push(" ")
+    out.push(pad_right("-----", 6))
+    out.push(" ")
+    out.push(pad_right("-----------------", 22))
+    out.push(" ")
+    out.push(pad_right("---", 4))
+    out.push(" ----\n")
+    for repo in repos {
+        out.push(pad_right(repo.path, 35))
+        out.push(" ")
+        out.push(pad_right(repo.branch, 18))
+        out.push(" ")
+        out.push(pad_right(first_chars(repo.remotes, 48), 50))
+        out.push(" ")
+        out.push(pad_right(repo.dirty, 6))
+        out.push(" ")
+        out.push(pad_right(repo.visibility_target, 22))
+        out.push(" ")
+        out.push(pad_right(repo.has_gitignore, 4))
+        out.push(" ")
+        out.push(repo.size)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn render_csv(repos: Vec<RepoInfo>) -> str {
+    let out: str = "# Path | Branch | Remotes | Dirty Files | Visibility Target | Has .gitignore | Size\n"
+    for repo in repos {
+        out.push(repo.path)
+        out.push(" | ")
+        out.push(repo.branch)
+        out.push(" | ")
+        out.push(repo.remotes)
+        out.push(" | ")
+        out.push(repo.dirty)
+        out.push(" | ")
+        out.push(repo.visibility_target)
+        out.push(" | ")
+        out.push(repo.has_gitignore)
+        out.push(" | ")
+        out.push(repo.size)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn audit_json_escape(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else {
+            let next = i + 1
+            if b < 0x80 {
+                out.push(text[i..next].clone())
+            } else {
+                let j = next
+                while j < text.len() && !text.is_char_boundary(j) {
+                    j += 1
+                }
+                out.push(text[i..j].clone())
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn render_json(repos: Vec<RepoInfo>) -> str {
+    let out: str = "[\n"
+    let i: u64 = 0
+    for repo in repos {
+        if i > 0 {
+            out.push(",\n")
+        }
+        out.push("    {\n")
+        out.push("      \"path\": \"${audit_json_escape(repo.path)}\",\n")
+        out.push("      \"branch\": \"${audit_json_escape(repo.branch)}\",\n")
+        out.push("      \"remotes\": \"${audit_json_escape(repo.remotes)}\",\n")
+        out.push("      \"dirty_files\": ${repo.dirty},\n")
+        out.push("      \"visibility_target\": \"${audit_json_escape(repo.visibility_target)}\",\n")
+        out.push("      \"has_gitignore\": \"${repo.has_gitignore}\",\n")
+        out.push("      \"size\": \"${repo.size}\"\n")
+        out.push("    }\n")
+        i += 1
+    }
+    out.push("]\n")
+    out
+}
+
+pub fn render_audit(args: AuditArgs, repos: Vec<RepoInfo>) -> str {
+    match args.mode {
+        .Json => render_json(repos),
+        .Csv => render_csv(repos),
+        .Table => render_table(repos),
+    }
+}

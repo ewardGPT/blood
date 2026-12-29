@@ -1,0 +1,300 @@
+/// `fleet-vault-query`: search the fleet Obsidian vault, its graph and Gortex.
+namespace fleet_vault_query
+
+priv struct MarkdownFile {
+    path: str,
+    rel: str,
+}
+
+priv fn emit(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out_or_broken_pipe(text) ?? false
+}
+
+priv fn emit_err(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => value,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn vault_dir() -> str needs { std.sys.Env } {
+    std.path.normalize(env_or("OBSIDIAN_VAULT", "."))
+}
+
+priv fn global_graph_path() -> str needs { std.sys.Env } {
+    env_or("GLOBAL_GRAPH", "")
+}
+
+priv fn gortex_repo_dir() -> str needs { std.sys.Env } {
+    std.path.normalize(env_or("GORTEX_REPO", "."))
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn read_lossy(path: str) -> Option<str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn vault_relative(vault: str, path: str) -> str {
+    if vault == "." {
+        if path.starts_with("../") || path == ".." {
+            std.path.relative(vault, path)
+        } else {
+            path.clone()
+        }
+    } else {
+        std.path.relative(vault, path)
+    }
+}
+
+priv fn vault_markdown_files(vault: str, with_graphify: bool) -> Vec<MarkdownFile> needs { std.sys.Fs } {
+    let out = Vec.new<MarkdownFile>()
+    let entries = try { std.fs_ops.walk_dir(vault)? } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for entry in entries {
+        if entry.is_dir { continue }
+        let path = std.path.normalize(entry.path)
+        let rel = vault_relative(vault, path)
+        if !markdown_allowed(rel, with_graphify) { continue }
+        out.push(MarkdownFile { path, rel })
+    }
+    out
+}
+
+priv fn load_index_text(vault: str) -> Result<str, str> needs { std.sys.Fs } {
+    let path = std.path.normalize(std.path.join(vault, "_meta/vault-index.json"))
+    if !path_exists(path) { return .Ok("{}") }
+    match read_lossy(path) {
+        .Some(text) => .Ok(text),
+        .None => .Err("cannot read $path"),
+    }
+}
+
+priv fn parse_data_error(what: str) -> str {
+    "vault-query: invalid $what JSON"
+}
+
+priv fn run_search(opts: SearchOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let vault = vault_dir()
+    let matcher = match compile_pattern(opts.pattern, opts.ignore_case) {
+        .Ok(m) => m,
+        .Err(e) => {
+            emit_err("vault-query: invalid pattern: ${e.why}")
+            return 1
+        },
+    }
+    let files = vault_markdown_files(vault, opts.graphify)
+    let out: str = ""
+    let hits: u64 = 0
+    for f in files {
+        if hits > 0 && hits.to_i64() >= opts.max { break }
+        if read_lossy(f.path) is .Some(text) {
+            let lines = search_text(f.rel, text, matcher, opts.max, hits)
+            for line in lines {
+                out.push(line)
+            }
+            hits += lines.len()
+        }
+    }
+    if !emit(out) { return 0 }
+    if hits > 0 { 0 } else { 1 }
+}
+
+priv fn run_project(name: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let vault = vault_dir()
+    let source = match load_index_text(vault) {
+        .Ok(text) => text,
+        .Err(message) => {
+            emit_err(message)
+            return 1
+        },
+    }
+    let projects = match parse_projects(source) {
+        .Ok(projects) => projects,
+        .Err(_) => {
+            emit_err(parse_data_error("vault index"))
+            return 1
+        },
+    }
+    let indices = match_project_indices(projects, name)
+    if indices.len() == 0 {
+        emit_err("no project matching ${python_repr(name)}")
+        return 1
+    }
+    let out: str = ""
+    for idx in indices {
+        let p = projects[idx].clone()
+        out.push(render_project_line(p, vault))
+    }
+    if indices.len() == 1 {
+        let slug = projects[indices[0]].slug.clone()
+        let hub = hub_path(vault, slug)
+        if path_exists(hub) {
+            if read_lossy(hub) is .Some(text) {
+                out.push(render_hub_suffix(text))
+            }
+        }
+    }
+    if !emit(out) { return 0 }
+    0
+}
+
+priv fn run_open(note: str, want_cat: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let vault = vault_dir()
+    let files = vault_markdown_files(vault, true)
+    let rels = Vec.new<str>()
+    for f in files {
+        rels.push(f.rel.clone())
+    }
+    let indices = open_candidate_indices(rels, note)
+    if indices.len() == 0 {
+        emit_err("no note matching ${python_repr(note)}")
+        return 1
+    }
+    let paths = Vec.new<str>()
+    for idx in indices {
+        paths.push(files[idx].path.clone())
+    }
+    let cat_text: Option<str> = if want_cat { read_lossy(paths[0]) } else { .None }
+    if !emit(render_open_output(paths, cat_text)) { return 0 }
+    0
+}
+
+priv fn run_links(note: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let vault = vault_dir()
+    let target = note_target_path(note, vault)
+    if !path_exists(target) {
+        emit_err("note not found: $target")
+        return 1
+    }
+    let text = match read_lossy(target) {
+        .Some(text) => text,
+        .None => {
+            emit_err("note not found: $target")
+            return 1
+        },
+    }
+    let rel = vault_relative(vault, target)
+    if rel == "." || rel == ".." || rel.starts_with("../") {
+        emit_err("note outside vault: $target")
+        return 1
+    }
+    let outgoing = extract_links(text)
+    let rel_noext = drop_last_chars(rel, 3)
+    let stem = python_stem(rel)
+    let inbound = Vec.new<str>()
+    let files = vault_markdown_files(vault, true)
+    for f in files {
+        if f.path == target { continue }
+        if read_lossy(f.path) is .Some(other) {
+            if has_inbound_link(other, rel_noext, stem) {
+                inbound.push(f.rel.clone())
+            }
+        }
+    }
+    if !emit(render_links(rel, outgoing, inbound)) { return 0 }
+    0
+}
+
+priv fn run_stats() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let vault = vault_dir()
+    let source = match load_index_text(vault) {
+        .Ok(text) => text,
+        .Err(message) => {
+            emit_err(message)
+            return 1
+        },
+    }
+    let pretty = match stats_json(source) {
+        .Ok(text) => text,
+        .Err(_) => {
+            emit_err(parse_data_error("vault index"))
+            return 1
+        },
+    }
+    let out = pretty
+    out.push("\n")
+    if !emit(out) { return 0 }
+    0
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => if number < 128 { 128 + number } else { 1 },
+        .Unknown => 1,
+    }
+}
+
+priv fn run_child(argv: Vec<str>, cwd: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if argv.len() == 0 { return 1 }
+    let program = argv[0].clone()
+    let cmd = std.sys.command(program)
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+    }
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    if cwd.len() > 0 { std.sys.in_dir(mut cmd, cwd) }
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(output) => exit_code_of(output.status),
+        .Err(_) => {
+            emit_err("vault-query: cannot run $program")
+            1
+        },
+    }
+}
+
+priv fn run_graph(question: Vec<str>, extra: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let graph = global_graph_path()
+    let argv = graph_command_argv(question, extra, graph)
+    run_child(argv, "")
+}
+
+priv fn run_gortex(task: Vec<str>, extra: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let repo = gortex_repo_dir()
+    if !path_exists(repo) {
+        emit_err("tracked repo missing: $repo")
+        return 1
+    }
+    let argv = gortex_command_argv(task, extra, repo)
+    run_child(argv, repo)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    let parsed = parse_args(args)
+    match parsed {
+        .Ok(cmd) => match cmd {
+            .Search { opts } => run_search(opts),
+            .Project { name } => run_project(name),
+            .Open { note, want_cat } => run_open(note, want_cat),
+            .Links { note } => run_links(note),
+            .Graph { question, extra } => run_graph(question, extra),
+            .Gortex { task, extra } => run_gortex(task, extra),
+            .Stats => run_stats(),
+        },
+        .Err(ParseError.Help { topic }) => {
+            if !emit(help_text(topic)) { return 0 }
+            0
+        },
+        .Err(err) => {
+            emit_err(render_error(err))
+            2
+        },
+    }
+}

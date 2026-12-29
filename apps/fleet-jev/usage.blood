@@ -1,0 +1,1461 @@
+namespace fleet_jev
+
+priv const SOURCE_ORDER: [str; 8] = [
+    "gate",
+    "reflex",
+    "turn",
+    "verification",
+    "decisionWork",
+    "observability",
+    "ledger",
+    "labels",
+]
+
+priv fn source_file(name: str) -> str {
+    if name == "gate" { return "jev-gate.jsonl" }
+    if name == "reflex" { return "jev-reflex/reflex.jsonl" }
+    if name == "turn" { return "jev-turn/turn.jsonl" }
+    if name == "verification" { return "jev-verify/verify.jsonl" }
+    if name == "ledger" { return "jev-reflex/ledger.jsonl" }
+    if name == "labels" { return "jev-reflex/labels.jsonl" }
+    if name == "decisionWork" { return "decision-admission/enforcement.jsonl" }
+    "observability/events.jsonl"
+}
+
+priv struct SourceDiag {
+    name: str
+    status: str
+    lines: u64
+    malformed: u64
+    invalid_timestamp: u64
+    in_window: u64
+    observed_first: Option<i64>
+    observed_last: Option<i64>
+}
+
+@derive(Copy)
+priv struct Timing {
+    samples: u64
+    mean_ms: Option<f64>
+    min_ms: Option<f64>
+    max_ms: Option<f64>
+}
+
+priv struct CompactionProvider {
+    name: str
+    answers: u64
+    review_only_answers: u64
+    errors: u64
+    skipped: u64
+    unclassified: u64
+}
+
+priv struct CompactionStats {
+    checks: u64
+    deterministic_skips: u64
+    providers: Vec<CompactionProvider>
+}
+
+priv struct GateStats {
+    checks: u64
+    cli_checks: u64
+    cli_by_harness: Vec<(str, u64)>
+    uncached_model_judgments: u64
+    cached_verdicts: u64
+    deterministic_skips: u64
+    deterministic_by_source: Vec<(str, u64)>
+    unclassified: u64
+    errors: u64
+    explicit_escalations: u64
+    avoided_repeated_gate_judgments: u64
+}
+
+priv struct WorkflowsState {
+    gate: GateStats
+    screen_checks: u64
+    screen_flagged: u64
+    reflex_checks: u64
+    reflex_explicit_escalations: u64
+    reflex_wakes: u64
+    reflex_shadow_wakes: u64
+    advisory_route_checks: u64
+    compaction: CompactionStats
+    verification_checks: u64
+    verification_model_judgments: u64
+    verification_deterministic_evidence_found: u64
+    verification_errors: u64
+    decision_jobs: u64
+    decision_kind_classify: u64
+    decision_kind_rank: u64
+    decision_kind_verify: u64
+    decision_kind_unknown: u64
+    decision_status_ready: u64
+    decision_status_review: u64
+    decision_status_error: u64
+    decision_status_unknown: u64
+}
+
+priv struct ToolResultCounts {
+    name: str
+    successes: u64
+    errors: u64
+    unknown: u64
+}
+
+priv struct ExplicitToolsState {
+    resolved: Vec<(str, u64)>
+    xd_write_dispatches: Vec<(str, u64)>
+    results: Vec<ToolResultCounts>
+    resolved_total: u64
+    xd_write_dispatch_total: u64
+}
+
+priv struct NativeGroup {
+    key: str
+    provider: str
+    model: str
+    purpose: str
+    records: u64
+    known_cost_records: u64
+    unknown_cost_records: u64
+    known_cost_usd: f64
+    input_tokens: f64
+    input_token_records: u64
+    output_tokens: f64
+    output_token_records: u64
+    cache_read_tokens: f64
+    cache_read_token_records: u64
+}
+
+priv struct NativeState {
+    authoritative_records: u64
+    ignored_hook_records: u64
+    blank_hook_records: u64
+    groups: Vec<NativeGroup>
+    decision_find: u64
+    decision_auto_thinking: u64
+    decision_ttsr: u64
+}
+
+priv struct LedgerRow {
+    key: str
+    outcome: Option<bool>
+    outcome_source: Option<str>
+    outcome_evidence: Option<str>
+}
+
+priv struct LabelRow {
+    key: str
+    outcome: Option<bool>
+    outcome_source: Option<str>
+    outcome_evidence: Option<str>
+}
+
+@derive(Copy)
+priv struct CalibrationState {
+    decisions: u64
+    labeled: u64
+    trusted_outcomes: u64
+    proxy_outcomes: u64
+    untrusted_outcomes: u64
+    unknown_outcomes: u64
+    ambiguous_label_targets: u64
+}
+
+priv struct UsageState {
+    hours: f64
+    start_ms: i64
+    now_ms: i64
+    sources: Vec<SourceDiag>
+    observed_first: Option<i64>
+    observed_last: Option<i64>
+    workflows: WorkflowsState
+    explicit_tools: ExplicitToolsState
+    adoption: AdoptionState
+    native: NativeState
+    latency: Vec<(str, Timing)>
+    ledger: Vec<LedgerRow>
+    labels: Vec<LabelRow>
+    calibration: CalibrationState
+}
+
+priv fn new_usage_state(hours: f64, start_ms: i64, now_ms: i64) -> UsageState {
+    let gate = GateStats {
+        checks: 0,
+        cli_checks: 0,
+        cli_by_harness: Vec.new<(str, u64)>(),
+        uncached_model_judgments: 0,
+        cached_verdicts: 0,
+        deterministic_skips: 0,
+        deterministic_by_source: Vec.new<(str, u64)>(),
+        unclassified: 0,
+        errors: 0,
+        explicit_escalations: 0,
+        avoided_repeated_gate_judgments: 0,
+    }
+    let compaction = CompactionStats {
+        checks: 0,
+        deterministic_skips: 0,
+        providers: Vec.new<CompactionProvider>(),
+    }
+    UsageState {
+        hours,
+        start_ms,
+        now_ms,
+        sources: Vec.new<SourceDiag>(),
+        observed_first: .None,
+        observed_last: .None,
+        workflows: WorkflowsState {
+            gate,
+            screen_checks: 0,
+            screen_flagged: 0,
+            reflex_checks: 0,
+            reflex_explicit_escalations: 0,
+            reflex_wakes: 0,
+            reflex_shadow_wakes: 0,
+            advisory_route_checks: 0,
+            compaction,
+            verification_checks: 0,
+            verification_model_judgments: 0,
+            verification_deterministic_evidence_found: 0,
+            verification_errors: 0,
+            decision_jobs: 0,
+            decision_kind_classify: 0,
+            decision_kind_rank: 0,
+            decision_kind_verify: 0,
+            decision_kind_unknown: 0,
+            decision_status_ready: 0,
+            decision_status_review: 0,
+            decision_status_error: 0,
+            decision_status_unknown: 0,
+        },
+        explicit_tools: ExplicitToolsState {
+            resolved: Vec.new<(str, u64)>(),
+            xd_write_dispatches: Vec.new<(str, u64)>(),
+            results: Vec.new<ToolResultCounts>(),
+            resolved_total: 0,
+            xd_write_dispatch_total: 0,
+        },
+        adoption: new_adoption_state(),
+        native: NativeState {
+            authoritative_records: 0,
+            ignored_hook_records: 0,
+            blank_hook_records: 0,
+            groups: Vec.new<NativeGroup>(),
+            decision_find: 0,
+            decision_auto_thinking: 0,
+            decision_ttsr: 0,
+        },
+        latency: Vec.new<(str, Timing)>(),
+        ledger: Vec.new<LedgerRow>(),
+        labels: Vec.new<LabelRow>(),
+        calibration: CalibrationState {
+            decisions: 0,
+            labeled: 0,
+            trusted_outcomes: 0,
+            proxy_outcomes: 0,
+            untrusted_outcomes: 0,
+            unknown_outcomes: 0,
+            ambiguous_label_targets: 0,
+        },
+    }
+}
+
+priv fn incr_counter(mut map: Vec<(str, u64)>, key: str) {
+    for i in 0..map.len() {
+        if map[i].0 == key {
+            map[i].1 += 1
+            return
+        }
+    }
+    map.push((key.clone(), 1))
+}
+
+priv fn map_get_count(map: Vec<(str, u64)>, key: str) -> u64 {
+    for i in 0..map.len() {
+        if map[i].0 == key {
+            return map[i].1
+        }
+    }
+    0
+}
+
+priv fn category(value: Option<str>) -> str {
+    match value {
+        .None => "unknown",
+        .Some(v) => {
+            if v.len() == 0 || v.len() > 100 {
+                return "unknown"
+            }
+            let first = v.byte(0)
+            let ok_first = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+                || (first >= '0' && first <= '9')
+            if !ok_first {
+                return "unknown"
+            }
+            let i: u64 = 1
+            while i < v.len() {
+                let b = v.byte(i)
+                let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+                    || b == '_' || b == '.' || b == ' ' || b == '/' || b == '-'
+                if !ok {
+                    return "unknown"
+                }
+                i += 1
+            }
+            if contains_plain(v, "..") {
+                return "unknown"
+            }
+            let low = ascii_low(v)
+            let bad = [
+                "sk-", "sk_", "akia", "token", "secret", "password", "credential",
+                "/home/", "/tmp/",
+            ]
+            for needle in bad {
+                if contains_plain(low, needle) {
+                    return "unknown"
+                }
+            }
+            v.clone()
+        },
+    }
+}
+
+priv fn measure_timing(mut t: Timing, v: f64) {
+    t.samples += 1
+    let prev_mean = match t.mean_ms {
+        .Some(m) => m,
+        .None => 0.0,
+    }
+    let new_mean = prev_mean + (v - prev_mean) / t.samples.to_f64()
+    t.mean_ms = .Some(new_mean)
+    match t.min_ms {
+        .Some(m) => if v < m { t.min_ms = .Some(v) },
+        .None => t.min_ms = .Some(v),
+    }
+    match t.max_ms {
+        .Some(m) => if v > m { t.max_ms = .Some(v) },
+        .None => t.max_ms = .Some(v),
+    }
+}
+
+priv fn record_latency(mut st: UsageState, workflow: str, provider: Option<str>, value: Option<f64>) {
+    let v = match value {
+        .Some(x) => x,
+        .None => return,
+    }
+    let key = "$workflow/${category(provider)}"
+    for i in 0..st.latency.len() {
+        if st.latency[i].0 == key {
+            let timing = st.latency[i].1
+            measure_timing(mut timing, v)
+            st.latency[i].1 = timing
+            return
+        }
+    }
+    let t = Timing { samples: 0, mean_ms: .None, min_ms: .None, max_ms: .None }
+    measure_timing(mut t, v)
+    st.latency.push((key, t))
+}
+
+priv fn field_str(row: std.json.Value, key: str) -> Option<str> {
+    match jv_get(row, key) {
+        .Some(v) => value_as_string(v),
+        .None => .None,
+    }
+}
+
+priv fn field_number(row: std.json.Value, key: str) -> Option<f64> {
+    match jv_get(row, key) {
+        .Some(v) => value_number(v),
+        .None => .None,
+    }
+}
+
+priv fn field_bool_true(row: std.json.Value, key: str) -> bool {
+    match jv_get(row, key) {
+        .Some(v) => match value_as_bool(v) {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn field_object(row: std.json.Value, key: str) -> Option<std.json.Value> {
+    match jv_get(row, key) {
+        .Some(v) => if v.is_object() { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn field_number_or_none(v: Option<std.json.Value>) -> Option<f64> {
+    match v {
+        .None => .None,
+        .Some(x) => value_number(x),
+    }
+}
+
+priv fn meta_field(row: std.json.Value, key: str) -> Option<std.json.Value> {
+    match field_object(row, "meta") {
+        .None => .None,
+        .Some(meta) => match jv_get(meta, key) {
+            .Some(v) => if v.is_null() { .None } else { .Some(v) },
+            .None => .None,
+        },
+    }
+}
+
+priv fn meta_provider_opt(row: std.json.Value, fallback_key: str) -> Option<str> {
+    match meta_field(row, "provider") {
+        .Some(v) => value_as_string(v),
+        .None => field_str(row, fallback_key),
+    }
+}
+
+priv fn meta_provider_gate(row: std.json.Value) -> Option<str> {
+    match meta_field(row, "provider") {
+        .Some(v) => value_as_string(v),
+        .None => .None,
+    }
+}
+
+priv fn meta_latency_num(row: std.json.Value) -> Option<f64> {
+    match meta_field(row, "latencyMs") {
+        .Some(v) => match value_number(v) {
+            .Some(x) => .Some(x),
+            .None => .None,
+        },
+        .None => field_number(row, "latencyMs"),
+    }
+}
+
+priv fn binary_value(v: std.json.Value) -> Option<bool> {
+    if v.is_bool() {
+        return value_as_bool(v)
+    }
+    match value_as_f64(v) {
+        .Some(x) => if x == 0.0 { .Some(false) } else if x == 1.0 { .Some(true) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn row_binary(row: std.json.Value, key: str) -> Option<bool> {
+    match jv_get(row, key) {
+        .Some(v) => binary_value(v),
+        .None => .None,
+    }
+}
+
+priv fn key_of(ts_ms: Option<i64>, question: str) -> str {
+    let arr = Vec.new<Json>()
+    match ts_ms {
+        .Some(ms) => arr.push(Json.Int(ms)),
+        .None => arr.push(Json.Null),
+    }
+    arr.push(jstr(question))
+    json_compact(jarr(arr))
+}
+
+priv fn observe_usage_row(mut st: UsageState, name: str, row: std.json.Value, inside: bool) {
+    if name == "gate" {
+        if !inside { return }
+        let kind = field_str(row, "kind") ?? ""
+        if kind == "decision" || kind == "cli" {
+            st.workflows.gate.checks += 1
+            if kind == "cli" {
+                st.workflows.gate.cli_checks += 1
+                let harness_cat = category(field_str(row, "harness"))
+                incr_counter(mut st.workflows.gate.cli_by_harness, harness_cat)
+                record_latency(mut st, "cliGate", field_str(row, "harness"), field_number(row, "ms"))
+            }
+            if field_bool_true(row, "cached") {
+                st.workflows.gate.cached_verdicts += 1
+                st.workflows.gate.avoided_repeated_gate_judgments += 1
+            } else {
+                let source = field_str(row, "source") ?? ""
+                if source == "code-rule" || source == "scratch" || source == "prescreen" {
+                    st.workflows.gate.deterministic_skips += 1
+                    incr_counter(mut st.workflows.gate.deterministic_by_source, source)
+                } else {
+                    let meta_obj = field_object(row, "meta") is .Some(_)
+                    if source == "jev" || source == "cascade" || source == "model" || meta_obj {
+                        st.workflows.gate.uncached_model_judgments += 1
+                        if field_bool_true(row, "escalated") {
+                            st.workflows.gate.explicit_escalations += 1
+                        }
+                        let provider_val = meta_provider_gate(row)
+                        let lat = meta_latency_num(row)
+                        record_latency(mut st, "gate", provider_val, lat)
+                    } else {
+                        st.workflows.gate.unclassified += 1
+                    }
+                }
+            }
+        } else if kind == "error" {
+            st.workflows.gate.errors += 1
+        } else if kind == "screen" {
+            st.workflows.screen_checks += 1
+            if field_bool_true(row, "flagged") {
+                st.workflows.screen_flagged += 1
+            }
+            record_latency(mut st, "outputScreen", meta_provider_gate(row), meta_latency_num(row))
+        }
+        return
+    }
+    if name == "reflex" {
+        if !inside { return }
+        let kind = field_str(row, "kind") ?? ""
+        if kind == "decision" {
+            st.workflows.reflex_checks += 1
+            let mut_escalated = false
+            match field_object(row, "decisions") {
+                .Some(d) => {
+                    if field_bool_true(d, "escalated") {
+                        mut_escalated = true
+                    }
+                },
+                .None => (),
+            }
+            if mut_escalated || field_bool_true(row, "escalated") {
+                st.workflows.reflex_explicit_escalations += 1
+            }
+            record_latency(mut st, "reflex", meta_provider_opt(row, "provider"), field_number(row, "latencyMs"))
+        } else if kind == "wake" {
+            st.workflows.reflex_wakes += 1
+        } else if kind == "would_wake" {
+            st.workflows.reflex_shadow_wakes += 1
+        }
+        return
+    }
+    if name == "turn" {
+        if !inside { return }
+        let kind = field_str(row, "kind") ?? ""
+        if kind == "route" {
+            st.workflows.advisory_route_checks += 1
+            record_latency(mut st, "advisoryRoute", meta_provider_opt(row, "provider"), field_number(row, "latencyMs"))
+        } else if kind == "compact_skip" {
+            st.workflows.compaction.deterministic_skips += 1
+        } else if kind == "compact_verdict" {
+            st.workflows.compaction.checks += 1
+            let providers_val = match field_object(row, "providers") {
+                .None => return,
+                .Some(v) => v,
+            }
+            let provider_entries = jv_entries(providers_val)
+            for pi in 0..provider_entries.len() {
+                let pair_name = provider_entries[pi].0.clone()
+                let provider = category(.Some(pair_name))
+                let p_idx: Option<u64> = .None
+                for i in 0..st.workflows.compaction.providers.len() {
+                    if st.workflows.compaction.providers[i].name == provider {
+                        p_idx = .Some(i)
+                        break
+                    }
+                }
+                match p_idx {
+                    .None => {
+                        st.workflows.compaction.providers.push(CompactionProvider {
+                            name: provider.clone(),
+                            answers: 0,
+                            review_only_answers: 0,
+                            errors: 0,
+                            skipped: 0,
+                            unclassified: 0,
+                        })
+                        p_idx = .Some(st.workflows.compaction.providers.len() - 1)
+                    },
+                    .Some(_) => (),
+                }
+                let idx = match p_idx { .Some(i) => i, .None => return }
+                let detail = provider_entries[pi].1.clone()
+                let lat_val: Option<f64> = .None
+                if !detail.is_object() {
+                    st.workflows.compaction.providers[idx].unclassified += 1
+                } else {
+                    let skipped = field_str(detail, "skipped") ?? ""
+                    let counted = false
+                    if skipped == "input_bounds" {
+                        st.workflows.compaction.providers[idx].skipped += 1
+                        counted = true
+                    }
+                    if !counted {
+                        match jv_get(detail, "error") {
+                            .Some(ev) => if value_as_string(ev) is .Some(_) {
+                                st.workflows.compaction.providers[idx].errors += 1
+                                counted = true
+                            },
+                            .None => (),
+                        }
+                    }
+                    if !counted {
+                        match field_object(detail, "answers") {
+                            .Some(_) => {
+                                st.workflows.compaction.providers[idx].answers += 1
+                                if field_bool_true(detail, "reviewOnly") {
+                                    st.workflows.compaction.providers[idx].review_only_answers += 1
+                                }
+                                counted = true
+                            },
+                            .None => (),
+                        }
+                    }
+                    if !counted {
+                        st.workflows.compaction.providers[idx].unclassified += 1
+                    }
+                    lat_val = field_number(detail, "latencyMs")
+                }
+                record_latency(mut st, "compaction", .Some(provider), lat_val)
+            }
+        }
+        return
+    }
+    if name == "verification" {
+        if !inside { return }
+        let event = field_str(row, "event") ?? ""
+        if event == "allow" || event == "block" || event == "evidence-found" || event == "error" {
+            st.workflows.verification_checks += 1
+        }
+        if event == "evidence-found" {
+            st.workflows.verification_deterministic_evidence_found += 1
+        } else if event == "error" {
+            st.workflows.verification_errors += 1
+        } else if event == "allow" || event == "block" {
+            st.workflows.verification_model_judgments += 1
+            record_latency(mut st, "verification", meta_provider_opt(row, "provider"), field_number(row, "latencyMs"))
+        }
+        return
+    }
+    if name == "decisionWork" {
+        if !inside || (field_str(row, "event") ?? "") != "decision-work" {
+            return
+        }
+        st.workflows.decision_jobs += 1
+        let kind = field_str(row, "kind") ?? ""
+        if kind == "classify" {
+            st.workflows.decision_kind_classify += 1
+        } else if kind == "rank" {
+            st.workflows.decision_kind_rank += 1
+        } else if kind == "verify" {
+            st.workflows.decision_kind_verify += 1
+        } else {
+            st.workflows.decision_kind_unknown += 1
+        }
+        let status = field_str(row, "status") ?? ""
+        if status == "ready" {
+            st.workflows.decision_status_ready += 1
+        } else if status == "review" {
+            st.workflows.decision_status_review += 1
+        } else if status == "error" {
+            st.workflows.decision_status_error += 1
+        } else {
+            st.workflows.decision_status_unknown += 1
+        }
+        return
+    }
+    if name == "observability" {
+        if !inside { return }
+        observe_adoption_row(row, mut st.adoption)
+        let kind = field_str(row, "kind") ?? ""
+        if kind == "tool_call" {
+            let tool_val: Option<std.json.Value> = match coalesce_value(row, "tool") {
+                .Some(v) => .Some(v),
+                .None => coalesce_value(row, "toolName"),
+            }
+            let tool_str: Option<str> = match tool_val {
+                .Some(v) => value_as_string(v),
+                .None => .None,
+            }
+            match tool_str {
+                .Some(t) => {
+                    if is_jev_tool_name(t) {
+                        incr_counter(mut st.explicit_tools.resolved, t)
+                        st.explicit_tools.resolved_total += 1
+                    }
+                    if t == "write" {
+                        let target_val: Option<std.json.Value> = match coalesce_value(row, "subject") {
+                            .Some(v) => .Some(v),
+                            .None => match field_object(row, "input") {
+                                .Some(inp) => jv_get(inp, "path"),
+                                .None => .None,
+                            },
+                        }
+                        match target_val {
+                            .Some(tv) => match value_as_string(tv) {
+                                .Some(target_str) => match match_xd_jev(target_str) {
+                                    .Some(tool_name) => {
+                                        incr_counter(mut st.explicit_tools.xd_write_dispatches, tool_name)
+                                        st.explicit_tools.xd_write_dispatch_total += 1
+                                    },
+                                    .None => (),
+                                },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if kind == "tool_result" {
+            let tool_val: Option<std.json.Value> = match coalesce_value(row, "tool") {
+                .Some(v) => .Some(v),
+                .None => coalesce_value(row, "toolName"),
+            }
+            let tool_str: Option<str> = match tool_val {
+                .Some(v) => value_as_string(v),
+                .None => .None,
+            }
+            match tool_str {
+                .Some(t) => {
+                    if is_jev_tool_name(t) {
+                        let idx_opt: Option<u64> = .None
+                        for i in 0..st.explicit_tools.results.len() {
+                            if st.explicit_tools.results[i].name == t {
+                                idx_opt = .Some(i)
+                                break
+                            }
+                        }
+                        match idx_opt {
+                            .None => {
+                                st.explicit_tools.results.push(ToolResultCounts {
+                                    name: t.clone(),
+                                    successes: 0,
+                                    errors: 0,
+                                    unknown: 0,
+                                })
+                                idx_opt = .Some(st.explicit_tools.results.len() - 1)
+                            },
+                            .Some(_) => (),
+                        }
+                        let idx = match idx_opt { .Some(i) => i, .None => 0 }
+                        match jv_get(row, "isError") {
+                            .Some(iv) => match value_as_bool(iv) {
+                                .Some(true) => st.explicit_tools.results[idx].errors += 1,
+                                .Some(false) => st.explicit_tools.results[idx].successes += 1,
+                                .None => st.explicit_tools.results[idx].unknown += 1,
+                            },
+                            .None => st.explicit_tools.results[idx].unknown += 1,
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if kind != "model_usage" { return }
+        let source = field_str(row, "source") ?? ""
+        if source != "session-file" {
+            st.native.ignored_hook_records += 1
+            let has_num = field_number(row, "input") is .Some(_)
+                || field_number(row, "output") is .Some(_)
+                || field_number(row, "cost") is .Some(_)
+            if !has_num {
+                st.native.blank_hook_records += 1
+            }
+            return
+        }
+        st.native.authoritative_records += 1
+        let provider = category(field_str(row, "provider"))
+        let model = category(field_str(row, "model"))
+        let purpose = category(field_str(row, "purpose"))
+        let key_items = Vec.new<Json>()
+        key_items.push(jstr(provider))
+        key_items.push(jstr(model))
+        key_items.push(jstr(purpose))
+        let key = json_compact(jarr(key_items))
+        let g_idx: Option<u64> = .None
+        for i in 0..st.native.groups.len() {
+            if st.native.groups[i].key == key {
+                g_idx = .Some(i)
+                break
+            }
+        }
+        match g_idx {
+            .None => {
+                st.native.groups.push(NativeGroup {
+                    key: key.clone(),
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    purpose: purpose.clone(),
+                    records: 0,
+                    known_cost_records: 0,
+                    unknown_cost_records: 0,
+                    known_cost_usd: 0.0,
+                    input_tokens: 0.0,
+                    input_token_records: 0,
+                    output_tokens: 0.0,
+                    output_token_records: 0,
+                    cache_read_tokens: 0.0,
+                    cache_read_token_records: 0,
+                })
+                g_idx = .Some(st.native.groups.len() - 1)
+            },
+            .Some(_) => (),
+        }
+        let idx = match g_idx { .Some(i) => i, .None => 0 }
+        st.native.groups[idx].records += 1
+        match field_number(row, "cost") {
+            .Some(c) => {
+                st.native.groups[idx].known_cost_records += 1
+                st.native.groups[idx].known_cost_usd += c
+            },
+            .None => st.native.groups[idx].unknown_cost_records += 1,
+        }
+        match field_number(row, "input") {
+            .Some(v) => {
+                st.native.groups[idx].input_tokens += v
+                st.native.groups[idx].input_token_records += 1
+            },
+            .None => (),
+        }
+        match field_number(row, "output") {
+            .Some(v) => {
+                st.native.groups[idx].output_tokens += v
+                st.native.groups[idx].output_token_records += 1
+            },
+            .None => (),
+        }
+        match field_number(row, "cacheRead") {
+            .Some(v) => {
+                st.native.groups[idx].cache_read_tokens += v
+                st.native.groups[idx].cache_read_token_records += 1
+            },
+            .None => (),
+        }
+        let low_purpose = ascii_low(purpose)
+        let norm = ""
+        for i in 0..low_purpose.len() {
+            let b = low_purpose.byte(i)
+            if b != ' ' && b != '_' && b != '-' {
+                norm.push(low_purpose[i..i + 1])
+            }
+        }
+        if norm == "find" {
+            st.native.decision_find += 1
+        }
+        if norm == "autothinking" {
+            st.native.decision_auto_thinking += 1
+        }
+        if norm == "ttsr" {
+            st.native.decision_ttsr += 1
+        }
+        record_latency(mut st, "native", .Some(provider), field_number(row, "durationMs"))
+        return
+    }
+    if name == "ledger" {
+        if !inside {
+            return
+        }
+        let question = match field_str(row, "question") {
+            .Some(q) => q,
+            .None => return,
+        }
+        let ts_opt: Option<i64> = match jv_get(row, "ts") {
+            .Some(v) => parse_timestamp_value(v),
+            .None => .None,
+        }
+        let outcome: Option<bool> = match jv_get(row, "outcome") {
+            .Some(v) => binary_value(v),
+            .None => .None,
+        }
+        st.ledger.push(LedgerRow {
+            key: key_of(ts_opt, question),
+            outcome,
+            outcome_source: field_str(row, "outcomeSource"),
+            outcome_evidence: field_str(row, "outcomeEvidence"),
+        })
+        return
+    }
+    if name == "labels" {
+        let question = match field_str(row, "question") {
+            .Some(q) => q,
+            .None => return,
+        }
+        let ts_opt: Option<i64> = match jv_get(row, "ts") {
+            .Some(v) => parse_timestamp_value(v),
+            .None => .None,
+        }
+        let labeled_val: std.json.Value = match jv_coalesce(row, "labeledAt", "ts") {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
+        let labeled_opt: Option<i64> = parse_timestamp_value(labeled_val)
+        let outcome: Option<bool> = match jv_get(row, "outcome") {
+            .Some(v) => binary_value(v),
+            .None => .None,
+        }
+        let labeled_ms = match labeled_opt { .Some(x) => x, .None => return }
+        let ts_ms = match ts_opt { .Some(x) => x, .None => return }
+        let outcome_b = match outcome { .Some(x) => x, .None => return }
+        if labeled_ms > st.now_ms {
+            return
+        }
+        let key = key_of(ts_opt, question)
+        let evidence = field_str(row, "evidence")
+        let source = field_str(row, "outcomeSource")
+        for i in 0..st.labels.len() {
+            if st.labels[i].key == key {
+                st.labels[i].outcome = .Some(outcome_b)
+                st.labels[i].outcome_source = source
+                st.labels[i].outcome_evidence = evidence
+                return
+            }
+        }
+        st.labels.push(LabelRow {
+            key,
+            outcome: .Some(outcome_b),
+            outcome_source: source,
+            outcome_evidence: evidence,
+        })
+        let _unused_ts = ts_ms
+    }
+}
+
+priv fn apply_source_text(mut st: UsageState, name: str, status: str, text: Option<str>) {
+    let diag = SourceDiag {
+        name: name.clone(),
+        status: status.clone(),
+        lines: 0,
+        malformed: 0,
+        invalid_timestamp: 0,
+        in_window: 0,
+        observed_first: .None,
+        observed_last: .None,
+    }
+    st.sources.push(diag)
+    let idx = st.sources.len() - 1
+    let raw = match text {
+        .None => return,
+        .Some(t) => t,
+    }
+    for line in raw.lines() {
+        if line.trim().len() == 0 {
+            continue
+        }
+        st.sources[idx].lines += 1
+        let parsed = std.json.Value.parse(line) catch { std.json.Bad { .. } => std.json.Value.Null }
+        if !parsed.is_object() {
+            st.sources[idx].malformed += 1
+            continue
+        }
+        let ts_val: Option<std.json.Value> = if name == "labels" {
+            jv_coalesce(parsed, "labeledAt", "ts")
+        } else {
+            jv_coalesce(parsed, "ts", "timestamp")
+        }
+        let ts_opt: Option<i64> = match ts_val {
+            .Some(v) => parse_timestamp_value(v),
+            .None => .None,
+        }
+        let ts = match ts_opt {
+            .Some(t) => t,
+            .None => {
+                st.sources[idx].invalid_timestamp += 1
+                continue
+            },
+        }
+        match st.sources[idx].observed_first {
+            .Some(f) => if ts < f { st.sources[idx].observed_first = .Some(ts) },
+            .None => st.sources[idx].observed_first = .Some(ts),
+        }
+        match st.sources[idx].observed_last {
+            .Some(l) => if ts > l { st.sources[idx].observed_last = .Some(ts) },
+            .None => st.sources[idx].observed_last = .Some(ts),
+        }
+        let inside = ts >= st.start_ms && ts <= st.now_ms
+        if inside {
+            st.sources[idx].in_window += 1
+            match st.observed_first {
+                .Some(f) => if ts < f { st.observed_first = .Some(ts) },
+                .None => st.observed_first = .Some(ts),
+            }
+            match st.observed_last {
+                .Some(l) => if ts > l { st.observed_last = .Some(ts) },
+                .None => st.observed_last = .Some(ts),
+            }
+        }
+        observe_usage_row(mut st, name, parsed, inside)
+    }
+}
+
+priv fn compute_calibration(mut st: UsageState) {
+    let occ_keys = Vec.new<str>()
+    let occ_counts = Vec.new<u64>()
+    for i in 0..st.ledger.len() {
+        let key = st.ledger[i].key.clone()
+        let found = for j in 0..occ_keys.len() {
+            if occ_keys[j] == key {
+                occ_counts[j] += 1
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            occ_keys.push(key)
+            occ_counts.push(1)
+        }
+    }
+    for i in 0..st.ledger.len() {
+        let row = st.ledger[i].clone()
+        st.calibration.decisions += 1
+        let label_idx: Option<u64> = .None
+        for j in 0..st.labels.len() {
+            if st.labels[j].key == row.key {
+                label_idx = .Some(j)
+                break
+            }
+        }
+        let occ: u64 = 0
+        for j in 0..occ_keys.len() {
+            if occ_keys[j] == row.key {
+                occ = occ_counts[j]
+                break
+            }
+        }
+        let label_exists = match label_idx { .Some(_) => true, .None => false }
+        if label_exists && occ != 1 {
+            st.calibration.ambiguous_label_targets += 1
+        }
+        let merged_outcome: Option<bool> = if label_exists && occ == 1 {
+            match label_idx {
+                .Some(li) => st.labels[li].outcome,
+                .None => row.outcome,
+            }
+        } else {
+            row.outcome
+        }
+        let merged_source: Option<str> = if label_exists && occ == 1 {
+            match label_idx {
+                .Some(li) => st.labels[li].outcome_source.clone(),
+                .None => row.outcome_source.clone(),
+            }
+        } else {
+            row.outcome_source.clone()
+        }
+        let merged_evidence: Option<str> = if label_exists && occ == 1 {
+            match label_idx {
+                .Some(li) => st.labels[li].outcome_evidence.clone(),
+                .None => row.outcome_evidence.clone(),
+            }
+        } else {
+            row.outcome_evidence.clone()
+        }
+        let outcome = match merged_outcome {
+            .Some(o) => o,
+            .None => {
+                st.calibration.unknown_outcomes += 1
+                continue
+            },
+        }
+        let _ = outcome
+        st.calibration.labeled += 1
+        let source_str = merged_source ?? ""
+        let source_trusted = source_str == "human" || source_str == "observed"
+        let evidence_ok = match merged_evidence {
+            .Some(e) => e.trim().len() > 0,
+            .None => false,
+        }
+        if source_trusted && evidence_ok {
+            st.calibration.trusted_outcomes += 1
+        } else if source_str == "proxy" {
+            st.calibration.proxy_outcomes += 1
+        } else {
+            st.calibration.untrusted_outcomes += 1
+        }
+    }
+}
+
+priv fn json_opt_iso(v: Option<i64>) -> Json {
+    match v {
+        .None => Json.Null,
+        .Some(ms) => jstr(format_iso_ms(ms)),
+    }
+}
+
+priv fn json_static_list(items: [str]) -> Json {
+    let arr = Vec.new<Json>()
+    for s in items {
+        arr.push(jstr(s))
+    }
+    jarr(arr)
+}
+
+priv fn json_count_pairs(pairs: Vec<(str, u64)>) -> Json {
+    let out = Vec.new<(str, Json)>()
+    for i in 0..pairs.len() {
+        out.push((pairs[i].0.clone(), jnum(pairs[i].1)))
+    }
+    jobj(out)
+}
+
+priv fn json_timing(t: Timing) -> Json {
+    let pairs = Vec.new<(str, Json)>()
+    pairs.push(("samples", jnum(t.samples)))
+    pairs.push(("meanMs", match t.mean_ms { .Some(v) => Json.Float(v), .None => Json.Null }))
+    pairs.push(("minMs", match t.min_ms { .Some(v) => Json.Float(v), .None => Json.Null }))
+    pairs.push(("maxMs", match t.max_ms { .Some(v) => Json.Float(v), .None => Json.Null }))
+    jobj(pairs)
+}
+
+priv fn sort_native_groups(groups: Vec<NativeGroup>) -> Vec<NativeGroup> {
+    let sorted = Vec.new<NativeGroup>()
+    for i in 0..groups.len() {
+        sorted.push(groups[i].clone())
+        let j_pos = sorted.len() - 1
+        while j_pos > 0 && sorted[j_pos - 1].key > sorted[j_pos].key {
+            let tmp = sorted[j_pos].clone()
+            sorted[j_pos] = sorted[j_pos - 1].clone()
+            sorted[j_pos - 1] = tmp
+            j_pos -= 1
+        }
+    }
+    sorted
+}
+
+priv fn usage_limitations() -> [str; 11] {
+    [
+        "Partial captured cohort on this agent, not all fleet sessions. Missing files and malformed or undated records can hide activity; diagnostics cover the complete files scanned.",
+        "Workflow checks, provider answers/errors, ledger decisions and tool dispatches are distinct observations, not a deduplicated API-request or billing total. Retries and multi-segment judgments may create multiple requests; only explicitly logged escalations are counted.",
+        "Resolved jev_* calls and xd write dispatches can describe the same invocation; they must not be summed. Reading xd documentation is not invocation.",
+        "Adoption counts are declared requests, not accepted jobs, provider successes, exhaustive opportunities or a substitution rate. Category labels are self-reported; unknown declarations stay unknown.",
+        "Only explicit harness/source metadata identifies OMP tool observations; gate files mix harnesses. Scoped call IDs deduplicate adoption call/result events and direct/xd aliases; unidentified events are never deduplicated. Legacy usage fields remain raw overlapping observations.",
+        "Semantic ready/review/error outcomes require an actual shared decision envelope. Transport successes do not establish semantic completion or correctness. Dropped events and window boundaries can leave calls/results unmatched.",
+        "Native usage includes only authoritative source=session-file records; hook records are excluded even when populated. Session-file tailer replays cannot be deduplicated reliably without request IDs.",
+        "Known native cost is a subtotal; missing charges are unknown, not zero. No counterfactual expensive-model calls avoided or dollar savings can be inferred.",
+        "Gate cache reuse avoids repeated gate judgments, not expensive-model calls. Historical cached records do not identify the original judgment source.",
+        "Latency includes measured fields only, per workflow/provider; unknown provider stays unknown. No duration is inferred from timestamps.",
+        "Outcome totals describe annotation provenance, not deduplicated independent incidents or promotion-ready populations. Use jev_tune for policy-specific calibration; scores, proxies and provider agreement are not correctness probabilities. Accuracy remains unknown.",
+    ]
+}
+
+priv fn build_usage_json(mut st: UsageState) -> Json {
+    compute_calibration(mut st)
+    let adoption_json = adoption_finish(mut st.adoption)
+
+    // window
+    let w_pairs = Vec.new<(str, Json)>()
+    w_pairs.push(("hours", Json.Float(st.hours)))
+    w_pairs.push(("start", jstr(format_iso_ms(st.start_ms))))
+    w_pairs.push(("end", jstr(format_iso_ms(st.now_ms))))
+    w_pairs.push(("inclusive", Json.Bool(true)))
+    w_pairs.push(("observedFirst", json_opt_iso(st.observed_first)))
+    w_pairs.push(("observedLast", json_opt_iso(st.observed_last)))
+
+    // sources
+    let sources_pairs = Vec.new<(str, Json)>()
+    for i in 0..st.sources.len() {
+        let d = st.sources[i].clone()
+        let sp = Vec.new<(str, Json)>()
+        sp.push(("status", jstr(d.status)))
+        sp.push(("lines", jnum(d.lines)))
+        sp.push(("malformed", jnum(d.malformed)))
+        sp.push(("invalidTimestamp", jnum(d.invalid_timestamp)))
+        sp.push(("inWindow", jnum(d.in_window)))
+        sp.push(("observedFirst", json_opt_iso(d.observed_first)))
+        sp.push(("observedLast", json_opt_iso(d.observed_last)))
+        sources_pairs.push((d.name, jobj(sp)))
+    }
+
+    // workflows
+    let gate_pairs = Vec.new<(str, Json)>()
+    gate_pairs.push(("checks", jnum(st.workflows.gate.checks)))
+    gate_pairs.push(("cliChecks", jnum(st.workflows.gate.cli_checks)))
+    gate_pairs.push(("cliByHarness", json_count_pairs(st.workflows.gate.cli_by_harness)))
+    gate_pairs.push(("uncachedModelJudgments", jnum(st.workflows.gate.uncached_model_judgments)))
+    gate_pairs.push(("cachedVerdicts", jnum(st.workflows.gate.cached_verdicts)))
+    gate_pairs.push(("deterministicSkips", jnum(st.workflows.gate.deterministic_skips)))
+    gate_pairs.push(("deterministicBySource", json_count_pairs(st.workflows.gate.deterministic_by_source)))
+    gate_pairs.push(("unclassified", jnum(st.workflows.gate.unclassified)))
+    gate_pairs.push(("errors", jnum(st.workflows.gate.errors)))
+    gate_pairs.push(("explicitEscalations", jnum(st.workflows.gate.explicit_escalations)))
+    gate_pairs.push(("avoidedRepeatedGateJudgments", jnum(st.workflows.gate.avoided_repeated_gate_judgments)))
+
+    let screen_pairs = Vec.new<(str, Json)>()
+    screen_pairs.push(("checks", jnum(st.workflows.screen_checks)))
+    screen_pairs.push(("flagged", jnum(st.workflows.screen_flagged)))
+
+    let reflex_pairs = Vec.new<(str, Json)>()
+    reflex_pairs.push(("checks", jnum(st.workflows.reflex_checks)))
+    reflex_pairs.push(("explicitEscalations", jnum(st.workflows.reflex_explicit_escalations)))
+    reflex_pairs.push(("wakes", jnum(st.workflows.reflex_wakes)))
+    reflex_pairs.push(("shadowWakes", jnum(st.workflows.reflex_shadow_wakes)))
+
+    let adv_pairs = Vec.new<(str, Json)>()
+    adv_pairs.push(("checks", jnum(st.workflows.advisory_route_checks)))
+
+    let comp_provider_pairs = Vec.new<(str, Json)>()
+    for i in 0..st.workflows.compaction.providers.len() {
+        let p = st.workflows.compaction.providers[i].clone()
+        let pp = Vec.new<(str, Json)>()
+        pp.push(("answers", jnum(p.answers)))
+        pp.push(("reviewOnlyAnswers", jnum(p.review_only_answers)))
+        pp.push(("errors", jnum(p.errors)))
+        pp.push(("skipped", jnum(p.skipped)))
+        pp.push(("unclassified", jnum(p.unclassified)))
+        comp_provider_pairs.push((p.name, jobj(pp)))
+    }
+    let comp_pairs = Vec.new<(str, Json)>()
+    comp_pairs.push(("checks", jnum(st.workflows.compaction.checks)))
+    comp_pairs.push(("deterministicSkips", jnum(st.workflows.compaction.deterministic_skips)))
+    comp_pairs.push(("providers", jobj(comp_provider_pairs)))
+
+    let ver_pairs = Vec.new<(str, Json)>()
+    ver_pairs.push(("checks", jnum(st.workflows.verification_checks)))
+    ver_pairs.push(("modelJudgments", jnum(st.workflows.verification_model_judgments)))
+    ver_pairs.push(("deterministicEvidenceFound", jnum(st.workflows.verification_deterministic_evidence_found)))
+    ver_pairs.push(("errors", jnum(st.workflows.verification_errors)))
+
+    let dk_pairs = Vec.new<(str, Json)>()
+    dk_pairs.push(("classify", jnum(st.workflows.decision_kind_classify)))
+    dk_pairs.push(("rank", jnum(st.workflows.decision_kind_rank)))
+    dk_pairs.push(("verify", jnum(st.workflows.decision_kind_verify)))
+    dk_pairs.push(("unknown", jnum(st.workflows.decision_kind_unknown)))
+    let ds_pairs = Vec.new<(str, Json)>()
+    ds_pairs.push(("ready", jnum(st.workflows.decision_status_ready)))
+    ds_pairs.push(("review", jnum(st.workflows.decision_status_review)))
+    ds_pairs.push(("error", jnum(st.workflows.decision_status_error)))
+    ds_pairs.push(("unknown", jnum(st.workflows.decision_status_unknown)))
+    let dj_pairs = Vec.new<(str, Json)>()
+    dj_pairs.push(("jobs", jnum(st.workflows.decision_jobs)))
+    dj_pairs.push(("byKind", jobj(dk_pairs)))
+    dj_pairs.push(("byStatus", jobj(ds_pairs)))
+
+    let wf_pairs = Vec.new<(str, Json)>()
+    wf_pairs.push(("gate", jobj(gate_pairs)))
+    wf_pairs.push(("outputScreens", jobj(screen_pairs)))
+    wf_pairs.push(("reflex", jobj(reflex_pairs)))
+    wf_pairs.push(("advisoryRoute", jobj(adv_pairs)))
+    wf_pairs.push(("compaction", jobj(comp_pairs)))
+    wf_pairs.push(("verification", jobj(ver_pairs)))
+    wf_pairs.push(("decisionJobs", jobj(dj_pairs)))
+
+    // explicit tools
+    let result_pairs = Vec.new<(str, Json)>()
+    for i in 0..st.explicit_tools.results.len() {
+        let r = st.explicit_tools.results[i].clone()
+        let rp = Vec.new<(str, Json)>()
+        rp.push(("successes", jnum(r.successes)))
+        rp.push(("errors", jnum(r.errors)))
+        rp.push(("unknown", jnum(r.unknown)))
+        result_pairs.push((r.name, jobj(rp)))
+    }
+    let et_pairs = Vec.new<(str, Json)>()
+    et_pairs.push(("resolved", json_count_pairs(st.explicit_tools.resolved)))
+    et_pairs.push(("xdWriteDispatches", json_count_pairs(st.explicit_tools.xd_write_dispatches)))
+    et_pairs.push(("results", jobj(result_pairs)))
+    et_pairs.push(("resolvedTotal", jnum(st.explicit_tools.resolved_total)))
+    et_pairs.push(("xdWriteDispatchTotal", jnum(st.explicit_tools.xd_write_dispatch_total)))
+    et_pairs.push(("canOverlap", Json.Bool(true)))
+    et_pairs.push(("combinedInvocations", Json.Null))
+
+    // native
+    let sorted_groups = sort_native_groups(st.native.groups)
+    let groups_arr = Vec.new<Json>()
+    for i in 0..sorted_groups.len() {
+        let g = sorted_groups[i]
+        let gp = Vec.new<(str, Json)>()
+        gp.push(("provider", jstr(g.provider)))
+        gp.push(("model", jstr(g.model)))
+        gp.push(("purpose", jstr(g.purpose)))
+        gp.push(("records", jnum(g.records)))
+        gp.push(("knownCostRecords", jnum(g.known_cost_records)))
+        gp.push(("unknownCostRecords", jnum(g.unknown_cost_records)))
+        gp.push(("knownCostUsd", Json.Float(g.known_cost_usd)))
+        gp.push(("inputTokens", Json.Float(g.input_tokens)))
+        gp.push(("inputTokenRecords", jnum(g.input_token_records)))
+        gp.push(("outputTokens", Json.Float(g.output_tokens)))
+        gp.push(("outputTokenRecords", jnum(g.output_token_records)))
+        gp.push(("cacheReadTokens", Json.Float(g.cache_read_tokens)))
+        gp.push(("cacheReadTokenRecords", jnum(g.cache_read_token_records)))
+        groups_arr.push(jobj(gp))
+    }
+    let dr_pairs = Vec.new<(str, Json)>()
+    dr_pairs.push(("find", jnum(st.native.decision_find)))
+    dr_pairs.push(("autoThinking", jnum(st.native.decision_auto_thinking)))
+    dr_pairs.push(("ttsr", jnum(st.native.decision_ttsr)))
+    let native_pairs = Vec.new<(str, Json)>()
+    native_pairs.push(("authoritativeRecords", jnum(st.native.authoritative_records)))
+    native_pairs.push(("ignoredHookRecords", jnum(st.native.ignored_hook_records)))
+    native_pairs.push(("blankHookRecords", jnum(st.native.blank_hook_records)))
+    native_pairs.push(("byProviderModelPurpose", jarr(groups_arr)))
+    native_pairs.push(("decisionRecords", jobj(dr_pairs)))
+
+    // latency
+    let lat_pairs = Vec.new<(str, Json)>()
+    for i in 0..st.latency.len() {
+        let lat_t = st.latency[i].1
+        lat_pairs.push((st.latency[i].0.clone(), json_timing(lat_t)))
+    }
+
+    // calibration
+    let cal_pairs = Vec.new<(str, Json)>()
+    cal_pairs.push(("decisions", jnum(st.calibration.decisions)))
+    cal_pairs.push(("labeled", jnum(st.calibration.labeled)))
+    cal_pairs.push(("trustedOutcomes", jnum(st.calibration.trusted_outcomes)))
+    cal_pairs.push(("proxyOutcomes", jnum(st.calibration.proxy_outcomes)))
+    cal_pairs.push(("untrustedOutcomes", jnum(st.calibration.untrusted_outcomes)))
+    cal_pairs.push(("unknownOutcomes", jnum(st.calibration.unknown_outcomes)))
+    cal_pairs.push(("ambiguousLabelTargets", jnum(st.calibration.ambiguous_label_targets)))
+    cal_pairs.push(("accuracy", Json.Null))
+
+    let root = Vec.new<(str, Json)>()
+    root.push(("window", jobj(w_pairs)))
+    root.push(("sources", jobj(sources_pairs)))
+    root.push(("adoption", adoption_json))
+    root.push(("workflows", jobj(wf_pairs)))
+    root.push(("explicitTools", jobj(et_pairs)))
+    root.push(("native", jobj(native_pairs)))
+    root.push(("latency", jobj(lat_pairs)))
+    root.push(("calibration", jobj(cal_pairs)))
+    root.push(("apiRequests", Json.Null))
+    root.push(("expensiveCallsAvoided", Json.Null))
+    root.push(("savingsUsd", Json.Null))
+    root.push(("accuracy", Json.Null))
+    root.push(("limitations", json_static_list(usage_limitations())))
+    jobj(root)
+}
+
+priv fn format_usage_text(mut st: UsageState) -> str {
+    let report = build_usage_json(mut st)
+    let _unused_win = json_obj_child(report, "window")
+    let wf = json_obj_child(report, "workflows")
+    let gate = json_obj_child(wf, "gate")
+    let _unused_screen = json_obj_child(wf, "outputScreens")
+    let _unused_reflex = json_obj_child(wf, "reflex")
+    let _unused_adv = json_obj_child(wf, "advisoryRoute")
+    let comp = json_obj_child(wf, "compaction")
+    let ver = json_obj_child(wf, "verification")
+    let dj = json_obj_child(wf, "decisionJobs")
+    let et = json_obj_child(report, "explicitTools")
+    let adoption = json_obj_child(report, "adoption")
+    let native = json_obj_child(report, "native")
+    let cal = json_obj_child(report, "calibration")
+    let sources = json_obj_child(report, "sources")
+    let start_iso = format_iso_ms(st.start_ms)
+    let end_iso = format_iso_ms(st.now_ms)
+    let obs_first = match st.observed_first { .Some(ms) => format_iso_ms(ms), .None => "none" }
+    let obs_last = match st.observed_last { .Some(ms) => format_iso_ms(ms), .None => "none" }
+
+    let out = ""
+    out.push("Jev usage: $start_iso through $end_iso (${js_number_text(st.hours)}h, inclusive)\n")
+    out.push("Observed in window: $obs_first through $obs_last\n")
+    out.push("Gate checks ${st.workflows.gate.checks}: uncached model judgments ${st.workflows.gate.uncached_model_judgments}, cached verdicts ${st.workflows.gate.cached_verdicts}, deterministic skips ${st.workflows.gate.deterministic_skips}, unclassified ${st.workflows.gate.unclassified}, errors ${st.workflows.gate.errors}, explicit escalations ${st.workflows.gate.explicit_escalations}\n")
+    out.push("CLI gate subset: ${st.workflows.gate.cli_checks} checks by harness ${json_compact(json_obj_child(gate, "cliByHarness"))}; unspecified sources remain unclassified\n")
+    out.push("Cache reuse: ${st.workflows.gate.avoided_repeated_gate_judgments} avoided repeated gate judgments (not expensive-model calls)\n")
+    out.push("Output screens ${st.workflows.screen_checks} (${st.workflows.screen_flagged} flagged); reflex checks ${st.workflows.reflex_checks} (${st.workflows.reflex_explicit_escalations} explicit escalations); advisory routes ${st.workflows.advisory_route_checks}\n")
+    out.push("Compaction checks ${st.workflows.compaction.checks}; deterministic skips ${st.workflows.compaction.deterministic_skips}; provider answers/errors: ${json_compact(json_obj_child(comp, "providers"))}\n")
+    out.push("Verification: ${json_compact(ver)}\n")
+    out.push("Direct decision jobs ${st.workflows.decision_jobs}: by kind ${json_compact(json_obj_child(dj, "byKind"))}; by result status ${json_compact(json_obj_child(dj, "byStatus"))}\n")
+    out.push("Explicit resolved Jev tools: ${json_compact(json_obj_child(et, "resolved"))}; xd write dispatches: ${json_compact(json_obj_child(et, "xdWriteDispatches"))} (can overlap; never summed)\n")
+    out.push("Resolved tool results: ${json_compact(json_obj_child(et, "results"))}; result-window counts are not request IDs or correctness labels\n")
+    out.push("Adoption declared requests (not exhaustive eligibility): ${json_compact(json_obj_child(adoption, "calls"))}\n")
+    out.push("Adoption correlated results: ${json_compact(json_obj_child(adoption, "results"))}; diagnostics: ${json_compact(json_obj_child(adoption, "diagnostics"))}\n")
+    out.push("Adoption scopes: OMP only when explicitly identified; gate traffic is mixed-harness. Category counts are calls declaring each kind, not per-kind item counts. Exhaustive opportunities and adoption rate: unknown.\n")
+    out.push("Native authoritative records ${st.native.authoritative_records}; excluded hook records ${st.native.ignored_hook_records} (${st.native.blank_hook_records} blank); decision usage ${json_compact(json_obj_child(native, "decisionRecords"))}\n")
+    let groups = json_obj_child(native, "byProviderModelPurpose")
+    if groups is .Arr(items) {
+        for idx in 0..items.len() {
+            let g = items[idx].clone()
+            let provider = json_obj_child(g, "provider")
+            let model = json_obj_child(g, "model")
+            let purpose = json_obj_child(g, "purpose")
+            let records = json_obj_child(g, "records")
+            let kcr = json_obj_child(g, "knownCostRecords")
+            let ucr = json_obj_child(g, "unknownCostRecords")
+            let cost = json_obj_child(g, "knownCostUsd")
+            let it = json_obj_child(g, "inputTokens")
+            let itr = json_obj_child(g, "inputTokenRecords")
+            let ot = json_obj_child(g, "outputTokens")
+            let otr = json_obj_child(g, "outputTokenRecords")
+            let ct = json_obj_child(g, "cacheReadTokens")
+            let ctr = json_obj_child(g, "cacheReadTokenRecords")
+            let pv = json_plain_value(provider)
+            let mv = json_plain_value(model)
+            let puv = json_plain_value(purpose)
+            let rv = json_plain_value(records)
+            let cv = json_plain_value(cost)
+            let kcrv = json_plain_value(kcr)
+            let ucrv = json_plain_value(ucr)
+            let itv = json_plain_value(it)
+            let itrv = json_plain_value(itr)
+            let otv = json_plain_value(ot)
+            let otrv = json_plain_value(otr)
+            let ctv = json_plain_value(ct)
+            let ctrv = json_plain_value(ctr)
+            out.push("Native $pv/$mv purpose=$puv: $rv records; $$${cv} known across ${kcrv}, ${ucrv} unknown charges; input=${itv} (${itrv} records), output=${otv} (${otrv} records), cacheRead=${ctv} (${ctrv} records)\n")
+        }
+    }
+    out.push("Measured latency ms: ${json_compact(json_obj_child(report, "latency"))}\n")
+    out.push("Calibration: ${json_compact(cal)}\n")
+    out.push("API requests / expensive calls avoided / savings / accuracy: unknown\n")
+    if sources is .Obj(pairs) {
+        for i in 0..pairs.len() {
+            let name = pairs[i].0.clone()
+            let d = pairs[i].1.clone()
+            let status = json_compact_string_field(d, "status")
+            let lines = json_compact_number_field(d, "lines")
+            let inw = json_compact_number_field(d, "inWindow")
+            let mal = json_compact_number_field(d, "malformed")
+            let und = json_compact_number_field(d, "invalidTimestamp")
+            let of = json_compact_string_or_null_field(d, "observedFirst")
+            let ol = json_compact_string_or_null_field(d, "observedLast")
+            out.push("Source $name: $status; $lines lines, $inw in window, $mal malformed, $und undated; observed $of through $ol\n")
+        }
+    }
+    for limit in usage_limitations_sorted() {
+        out.push("Limit: $limit\n")
+    }
+    out.trim_end().clone()
+}
+
+priv fn usage_limitations_sorted() -> Vec<str> {
+    let out = Vec.new<str>()
+    let lim = usage_limitations()
+    // The third limit was trimmed in the original list; see README parity gap.
+    for i in 0..lim.len() {
+        out.push(lim[i].clone())
+    }
+    out
+}
+
+priv fn json_plain_value(j: Json) -> str {
+    match j {
+        .Str(s) => s.clone(),
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .UInt(n) => {
+            let out = ""
+            std.text.push_u64(mut out, n)
+            out
+        },
+        .Int(n) => {
+            let out = ""
+            std.text.push_i64(mut out, n)
+            out
+        },
+        .Float(x) => js_number_text(x),
+        _ => json_compact(j),
+    }
+}
+
+priv fn json_compact_number_field(obj: Json, key: str) -> str {
+    json_compact(json_obj_child(obj, key))
+}
+
+priv fn json_compact_string_field(obj: Json, key: str) -> str {
+    match json_obj_child(obj, key) {
+        .Str(s) => s.clone(),
+        .Null => "null",
+        _ => "",
+    }
+}
+
+priv fn json_compact_string_or_null_field(obj: Json, key: str) -> str {
+    match json_obj_child(obj, key) {
+        .Str(s) => s.clone(),
+        .Null => "none",
+        _ => "none",
+    }
+}

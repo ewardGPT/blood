@@ -1,0 +1,8 @@
+/// `fleet_icm_verify`: validate filesystem references inside an ICM workspace.
+Package {
+    name: "fleet_icm_verify"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_icm_verify.main"
+    caps: [.Fs, .Env, .Stdio]
+}

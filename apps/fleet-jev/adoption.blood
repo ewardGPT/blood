@@ -1,0 +1,1327 @@
+namespace fleet_jev
+
+priv fn is_decision_tool(value: str) -> bool {
+    value == "jev_work" || value == "jev_batch" || value == "jev_rerank"
+        || value == "jev_verify" || value == "jev_route" || value == "jev_evaluate"
+        || value == "jev_ask" || value == "jev_file" || value == "jev_files"
+        || value == "jev_find_tools" || value == "jev_find_skill" || value == "jev_cascade"
+        || value == "jev_audit"
+}
+
+priv fn is_work_kind(v: str) -> bool {
+    v == "investigate" || v == "implement" || v == "synthesize"
+}
+
+priv fn is_decision_kind(v: str) -> bool {
+    v == "classify" || v == "rank" || v == "verify"
+}
+
+priv fn is_jev_tool_name(v: str) -> bool {
+    if !starts_at(v, 0, "jev_") || v.len() < 5 {
+        return false
+    }
+    let i: u64 = 4
+    while i < v.len() {
+        let b = v.byte(i)
+        if !((b >= 'a' && b <= 'z') || b == '_') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn adoption_tool_name(value: Option<str>) -> Option<str> {
+    match value {
+        .None => .None,
+        .Some(raw) => {
+            let name: str = if starts_at(raw, 0, "functions.") {
+                raw[10..].clone()
+            } else {
+                raw.clone()
+            }
+            if name == "task" || name == "write" || is_jev_tool_name(name) {
+                .Some(name)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn adoption_tool_name_value(value: std.json.Value) -> Option<str> {
+    match value_as_string(value) {
+        .Some(s) => adoption_tool_name(.Some(s)),
+        .None => .None,
+    }
+}
+
+priv fn match_xd_jev(path: str) -> Option<str> {
+    if !starts_at(path, 0, "xd://") {
+        return .None
+    }
+    let rest = path[5..]
+    if is_jev_tool_name(rest) {
+        .Some(rest.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn adoption_target(tool: Option<str>, input: std.json.Value) -> Option<str> {
+    let name_opt = adoption_tool_name(tool)
+    let name = match name_opt {
+        .None => return .None,
+        .Some(s) => s,
+    }
+    if name != "write" {
+        return .Some(name)
+    }
+    if !input.is_object() {
+        return .None
+    }
+    match jv_get(input, "path") {
+        .Some(pv) => match value_as_string(pv) {
+            .Some(path) => match_xd_jev(path),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv struct AdoptionMeta {
+    mode: str
+    decision_kind: Option<str>
+    work_kinds: Vec<str>
+    item_count: u64
+}
+
+priv fn unknown_meta() -> AdoptionMeta {
+    AdoptionMeta {
+        mode: "unknown",
+        decision_kind: .None,
+        work_kinds: Vec.new<str>(),
+        item_count: 0,
+    }
+}
+
+priv fn meta_eq(a: AdoptionMeta, b: AdoptionMeta) -> bool {
+    if a.mode != b.mode || a.item_count != b.item_count || a.work_kinds.len() != b.work_kinds.len() {
+        return false
+    }
+    if !option_str_eq(a.decision_kind, b.decision_kind) {
+        return false
+    }
+    for i in 0..a.work_kinds.len() {
+        if a.work_kinds[i] != b.work_kinds[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn option_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(x) => match b {
+            .None => false,
+            .Some(y) => x == y,
+        },
+    }
+}
+
+priv fn json_object_from_value(v: std.json.Value) -> Option<std.json.Value> {
+    match value_as_string(v) {
+        .None => .None,
+        .Some(s) => {
+            let parsed = std.json.Value.parse(s) catch { std.json.Bad { .. } => std.json.Value.Null }
+            if parsed.is_object() {
+                .Some(parsed)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn json_object_from_string_value(v: Option<std.json.Value>) -> Option<std.json.Value> {
+    match v {
+        .None => .None,
+        .Some(x) => json_object_from_value(x),
+    }
+}
+
+priv fn is_safe_nonneg_integer(v: std.json.Value) -> Option<u64> {
+    let f = match value_as_f64(v) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if f != f || f < 0.0 || f > 9007199254740991.0 {
+        return .None
+    }
+    let i = f.to_i64()
+    if i.to_f64() != f {
+        return .None
+    }
+    .Some(i.to_u64())
+}
+
+priv fn observe_adoption(tool: Option<str>, input: std.json.Value) -> Option<AdoptionMeta> {
+    let target_opt = adoption_target(tool, input)
+    let target = match target_opt {
+        .None => return .None,
+        .Some(t) => t,
+    }
+    if target != "task" && !is_decision_tool(target) {
+        return .None
+    }
+    let unknown = unknown_meta()
+    if target == "task" {
+        if !input.is_object() {
+            return .Some(unknown)
+        }
+        if jv_has_key(input, "decision_job") {
+            for k in jv_keys(input) {
+                if k != "decision_job" {
+                    return .Some(unknown)
+                }
+            }
+            let job: Option<std.json.Value> = match jv_get(input, "decision_job") {
+                .Some(v) => json_object_from_value(v),
+                .None => .None,
+            }
+            match job {
+                .Some(j) => match jv_get(j, "kind") {
+                    .Some(kv) => match value_as_string(kv) {
+                        .Some(kind) => {
+                            if is_decision_kind(kind) {
+                                return .Some(AdoptionMeta {
+                                    mode: "decision",
+                                    decision_kind: .Some(kind),
+                                    work_kinds: Vec.new<str>(),
+                                    item_count: 0,
+                                })
+                            }
+                            return .Some(unknown)
+                        },
+                        .None => return .Some(unknown),
+                    },
+                    .None => return .Some(unknown),
+                },
+                .None => return .Some(unknown),
+            }
+        }
+        if jv_has_key(input, "tasks") {
+            let tasks_val = match jv_get(input, "tasks") {
+                .Some(v) => v,
+                .None => return .Some(unknown),
+            }
+            if !tasks_val.is_array() || jv_len(tasks_val) < 1 || jv_has_key(input, "work_kind") {
+                return .Some(unknown)
+            }
+            let items = jv_items(tasks_val)
+            let work_kinds = Vec.new<str>()
+            for item in items {
+                if !item.is_object() || jv_has_key(item, "decision_job") {
+                    return .Some(unknown)
+                }
+                let wk = match jv_get(item, "work_kind") {
+                    .Some(v) => match value_as_string(v) {
+                        .Some(s) => s,
+                        .None => return .Some(unknown),
+                    },
+                    .None => return .Some(unknown),
+                }
+                if !is_work_kind(wk) {
+                    return .Some(unknown)
+                }
+                let seen = for existing in work_kinds.view_of() {
+                    if existing == wk {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !seen {
+                    work_kinds.push(wk)
+                }
+            }
+            return .Some(AdoptionMeta {
+                mode: "generative",
+                decision_kind: .None,
+                work_kinds,
+                item_count: items.len(),
+            })
+        }
+        match jv_get(input, "work_kind") {
+            .Some(v) => match value_as_string(v) {
+                .Some(wk) => {
+                    if is_work_kind(wk) {
+                        let kinds = Vec.new<str>()
+                        kinds.push(wk)
+                        return .Some(AdoptionMeta {
+                            mode: "generative",
+                            decision_kind: .None,
+                            work_kinds: kinds,
+                            item_count: 1,
+                        })
+                    }
+                    return .Some(unknown)
+                },
+                .None => return .Some(unknown),
+            },
+            .None => return .Some(unknown),
+        }
+    }
+    if target == "jev_work" {
+        let tool_name = adoption_tool_name(tool)
+        let args: Option<std.json.Value> = if tool_name is .Some(tn) && tn == "write" && input.is_object() {
+            match jv_get(input, "content") {
+                .Some(cv) => json_object_from_value(cv),
+                .None => .None,
+            }
+        } else {
+            .Some(input.clone())
+        }
+        let job: Option<std.json.Value> = match args {
+            .None => .None,
+            .Some(a) => if a.is_object() {
+                match jv_get(a, "job_json") {
+                    .Some(jv) => json_object_from_value(jv),
+                    .None => .None,
+                }
+            } else {
+                .None
+            },
+        }
+        match job {
+            .Some(j) => match jv_get(j, "kind") {
+                .Some(kv) => match value_as_string(kv) {
+                    .Some(kind) => {
+                        if is_decision_kind(kind) {
+                            return .Some(AdoptionMeta {
+                                mode: "decision",
+                                decision_kind: .Some(kind),
+                                work_kinds: Vec.new<str>(),
+                                item_count: 0,
+                            })
+                        }
+                        return .Some(unknown)
+                    },
+                    .None => return .Some(unknown),
+                },
+                .None => return .Some(unknown),
+            },
+            .None => return .Some(unknown),
+        }
+    }
+    let kind_opt: Option<str> = if target == "jev_batch" {
+        .Some("classify")
+    } else if target == "jev_rerank" {
+        .Some("rank")
+    } else if target == "jev_verify" {
+        .Some("verify")
+    } else {
+        .None
+    }
+    .Some(AdoptionMeta {
+        mode: "decision",
+        decision_kind: kind_opt,
+        work_kinds: Vec.new<str>(),
+        item_count: 0,
+    })
+}
+
+priv fn allowed_adoption_key(k: str) -> bool {
+    k == "version" || k == "mode" || k == "decisionKind" || k == "workKinds" || k == "itemCount"
+}
+
+priv fn read_adoption(value: std.json.Value) -> Option<AdoptionMeta> {
+    if !value.is_object() {
+        return .None
+    }
+    match jv_get(value, "version") {
+        .Some(vv) => match value_as_f64(vv) {
+            .Some(x) => if x != 1.0 { return .None },
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    for k in jv_keys(value) {
+        if !allowed_adoption_key(k) {
+            return .None
+        }
+    }
+    let mode = match jv_get(value, "mode") {
+        .Some(mv) => match value_as_string(mv) {
+            .Some(s) => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let key_count = jv_len(value)
+    if mode == "unknown" {
+        if key_count == 2 {
+            return .Some(unknown_meta())
+        }
+        return .None
+    }
+    if mode == "decision" {
+        if jv_has_key(value, "workKinds") || jv_has_key(value, "itemCount") {
+            return .None
+        }
+        let dk: Option<str> = if jv_has_key(value, "decisionKind") {
+            match jv_get(value, "decisionKind") {
+                .Some(dv) => match value_as_string(dv) {
+                    .Some(s) => {
+                        if is_decision_kind(s) {
+                            .Some(s)
+                        } else {
+                            return .None
+                        }
+                    },
+                    .None => return .None,
+                },
+                .None => return .None,
+            }
+        } else {
+            .None
+        }
+        return .Some(AdoptionMeta {
+            mode: "decision",
+            decision_kind: dk,
+            work_kinds: Vec.new<str>(),
+            item_count: 0,
+        })
+    }
+    if mode == "generative" {
+        if jv_has_key(value, "decisionKind") {
+            return .None
+        }
+        let wk_val = match jv_get(value, "workKinds") {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if !wk_val.is_array() {
+            return .None
+        }
+        let items = jv_items(wk_val)
+        if items.len() < 1 || items.len() > 3 {
+            return .None
+        }
+        let wks = Vec.new<str>()
+        for item in items {
+            let wk = match value_as_string(item) {
+                .Some(s) => s,
+                .None => return .None,
+            }
+            if !is_work_kind(wk) {
+                return .None
+            }
+            for existing in wks.view_of() {
+                if existing == wk {
+                    return .None
+                }
+            }
+            wks.push(wk)
+        }
+        let count_val = match jv_get(value, "itemCount") {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let count = match is_safe_nonneg_integer(count_val) {
+            .Some(n) => n,
+            .None => return .None,
+        }
+        if count < wks.len() {
+            return .None
+        }
+        return .Some(AdoptionMeta {
+            mode: "generative",
+            decision_kind: .None,
+            work_kinds: wks,
+            item_count: count,
+        })
+    }
+    .None
+}
+
+priv fn envelope_status(value: std.json.Value) -> Option<str> {
+    if !value.is_object() {
+        return .None
+    }
+    match jv_get(value, "kind") {
+        .Some(kv) => match value_as_string(kv) {
+            .Some(k) => if !is_decision_kind(k) { return .None },
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    match jv_get(value, "decisionId") {
+        .Some(v) => if value_as_string(v) is .None { return .None },
+        .None => return .None,
+    }
+    match jv_get(value, "inputDigest") {
+        .Some(v) => if value_as_string(v) is .None { return .None },
+        .None => return .None,
+    }
+    match jv_get(value, "allowedUses") {
+        .Some(v) => if !v.is_array() { return .None },
+        .None => return .None,
+    }
+    match jv_get(value, "identities") {
+        .Some(v) => if !v.is_array() { return .None },
+        .None => return .None,
+    }
+    match jv_get(value, "reviewReasons") {
+        .Some(v) => if !v.is_array() { return .None },
+        .None => return .None,
+    }
+    if !jv_has_key(value, "payload") {
+        return .None
+    }
+    let status = match jv_get(value, "status") {
+        .Some(v) => match value_as_string(v) {
+            .Some(s) => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if status != "ready" && status != "review" && status != "error" {
+        return .None
+    }
+    let needs_review: Option<bool> = match jv_get(value, "needsReview") {
+        .Some(v) => value_as_bool(v),
+        .None => .None,
+    }
+    match needs_review {
+        .Some(nr) => {
+            if nr == (status != "ready") {
+                .Some(status)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn observe_decision_status(result: std.json.Value) -> Option<str> {
+    if !result.is_object() {
+        return .None
+    }
+    match envelope_status(result) {
+        .Some(s) => return .Some(s),
+        .None => (),
+    }
+    match jv_get(result, "details") {
+        .Some(d) => match envelope_status(d) {
+            .Some(s) => return .Some(s),
+            .None => (),
+        },
+        .None => (),
+    }
+    let content = match jv_get(result, "content") {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    if !content.is_array() {
+        return .None
+    }
+    for part in jv_items(content) {
+        if !part.is_object() {
+            continue
+        }
+        let ptype: Option<str> = match jv_get(part, "type") {
+            .Some(t) => value_as_string(t),
+            .None => .None,
+        }
+        match ptype {
+            .Some(t) => if t != "text" { continue },
+            .None => continue,
+        }
+        let text = match jv_get(part, "text") {
+            .Some(tv) => tv,
+            .None => continue,
+        }
+        match json_object_from_value(text) {
+            .Some(envelope) => match envelope_status(envelope) {
+                .Some(s) => return .Some(s),
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn observation_id(value: Option<std.json.Value>) -> Option<str> {
+    match value {
+        .None => .None,
+        .Some(v) => match value_as_string(v) {
+            .Some(s) => {
+                if s.len() > 0 && s.len() <= 512 {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+    }
+}
+
+priv fn coalesce_value(row: std.json.Value, key: str) -> Option<std.json.Value> {
+    match jv_get(row, key) {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn adoption_identity(row: std.json.Value, harness: str, mut st: AdoptionState) -> Option<str> {
+    let id_opt: Option<std.json.Value> = match coalesce_value(row, "toolCallId") {
+        .Some(v) => .Some(v),
+        .None => match coalesce_value(row, "callID") {
+            .Some(v) => .Some(v),
+            .None => coalesce_value(row, "callId"),
+        },
+    }
+    let id = observation_id(id_opt)
+    let session1 = observation_id(coalesce_value(row, "sessionId"))
+    let session: Option<str> = match session1 {
+        .Some(s) => .Some(s),
+        .None => observation_id(coalesce_value(row, "session")),
+    }
+    let proc = observation_id(coalesce_value(row, "processId"))
+    let scoped_session: Option<str> = match session {
+        .Some(s) => if s == "unknown" { .None } else { .Some(s) },
+        .None => .None,
+    }
+    let has_id = match id { .Some(_) => true, .None => false }
+    let has_scope = match scoped_session { .Some(_) => true, .None => false } || match proc { .Some(_) => true, .None => false }
+    if !has_id {
+        st.diag_missing_call_ids += 1
+    }
+    if !(match scoped_session { .Some(_) => true, .None => false }) && !(match proc { .Some(_) => true, .None => false }) {
+        st.diag_missing_scopes += 1
+    }
+    if !has_id || !has_scope {
+        return .None
+    }
+    let items = Vec.new<Json>()
+    items.push(jstr(harness))
+    match scoped_session {
+        .Some(s) => items.push(jstr(s)),
+        .None => items.push(Json.Null),
+    }
+    match proc {
+        .Some(p) => items.push(jstr(p)),
+        .None => items.push(Json.Null),
+    }
+    match id {
+        .Some(i) => items.push(jstr(i)),
+        .None => items.push(Json.Null),
+    }
+    .Some(json_compact(jarr(items)))
+}
+
+priv struct AdoptionObs {
+    target: Option<str>
+    wire_tool: Option<str>
+    harness: str
+    adoption: AdoptionMeta
+    is_error: Option<bool>
+    status: Option<str>
+    conflict: bool
+}
+
+priv struct AdoptionEntry {
+    key: str
+    obs: AdoptionObs
+}
+
+@derive(Copy)
+priv struct HarnessCounts {
+    decision: u64
+    generative: u64
+    unknown: u64
+}
+
+priv struct AdoptionState {
+    call_entries: Vec<AdoptionEntry>
+    result_entries: Vec<AdoptionEntry>
+    unidentified_calls: Vec<AdoptionObs>
+    unidentified_results: Vec<AdoptionObs>
+    delivery: Vec<(str, u64)>
+    finished: bool
+
+    calls_observed: u64
+    calls_identified: u64
+    calls_unidentified: u64
+    calls_decision: u64
+    calls_decision_classify: u64
+    calls_decision_rank: u64
+    calls_decision_verify: u64
+    calls_decision_unspecified: u64
+    calls_generative: u64
+    calls_generative_items: u64
+    calls_gen_investigate: u64
+    calls_gen_implement: u64
+    calls_gen_synthesize: u64
+    calls_unknown: u64
+    by_harness: Vec<(str, HarnessCounts)>
+
+    results_matched: u64
+    results_unmatched: u64
+    results_unidentified: u64
+    transport_successes: u64
+    transport_errors: u64
+    transport_unknown: u64
+    decisions_ready: u64
+    decisions_review: u64
+    decisions_error: u64
+    decisions_unknown: u64
+    decision_transport_errors: u64
+
+    diag_duplicate_calls: u64
+    diag_duplicate_results: u64
+    diag_overlapping_alias_calls: u64
+    diag_conflicting_calls: u64
+    diag_conflicting_results: u64
+    diag_missing_result_calls: u64
+    diag_invalid_metadata: u64
+    diag_missing_call_ids: u64
+    diag_missing_scopes: u64
+    diag_unattributed_write_results: u64
+    diag_delivery_summaries: u64
+    diag_unidentified_delivery_summaries: u64
+    diag_reported_dropped_posts: u64
+}
+
+priv fn new_adoption_state() -> AdoptionState {
+    AdoptionState {
+        call_entries: Vec.new<AdoptionEntry>(),
+        result_entries: Vec.new<AdoptionEntry>(),
+        unidentified_calls: Vec.new<AdoptionObs>(),
+        unidentified_results: Vec.new<AdoptionObs>(),
+        delivery: Vec.new<(str, u64)>(),
+        finished: false,
+        calls_observed: 0,
+        calls_identified: 0,
+        calls_unidentified: 0,
+        calls_decision: 0,
+        calls_decision_classify: 0,
+        calls_decision_rank: 0,
+        calls_decision_verify: 0,
+        calls_decision_unspecified: 0,
+        calls_generative: 0,
+        calls_generative_items: 0,
+        calls_gen_investigate: 0,
+        calls_gen_implement: 0,
+        calls_gen_synthesize: 0,
+        calls_unknown: 0,
+        by_harness: Vec.new<(str, HarnessCounts)>(),
+        results_matched: 0,
+        results_unmatched: 0,
+        results_unidentified: 0,
+        transport_successes: 0,
+        transport_errors: 0,
+        transport_unknown: 0,
+        decisions_ready: 0,
+        decisions_review: 0,
+        decisions_error: 0,
+        decisions_unknown: 0,
+        decision_transport_errors: 0,
+        diag_duplicate_calls: 0,
+        diag_duplicate_results: 0,
+        diag_overlapping_alias_calls: 0,
+        diag_conflicting_calls: 0,
+        diag_conflicting_results: 0,
+        diag_missing_result_calls: 0,
+        diag_invalid_metadata: 0,
+        diag_missing_call_ids: 0,
+        diag_missing_scopes: 0,
+        diag_unattributed_write_results: 0,
+        diag_delivery_summaries: 0,
+        diag_unidentified_delivery_summaries: 0,
+        diag_reported_dropped_posts: 0,
+    }
+}
+
+priv fn harness_of(row: std.json.Value) -> str {
+    let source = match jv_get(row, "source") {
+        .Some(v) => value_as_string(v) ?? "",
+        .None => "",
+    }
+    let has_harness = jv_has_key(row, "harness")
+    let harness_val: Option<str> = match jv_get(row, "harness") {
+        .Some(v) => value_as_string(v),
+        .None => .None,
+    }
+    if source == "omp-extension" {
+        let harness_missing = !has_harness
+        let harness_omp = match harness_val {
+            .Some(h) => h == "omp",
+            .None => false,
+        }
+        if harness_missing || harness_omp {
+            return "omp"
+        }
+    }
+    match harness_val {
+        .Some(h) => {
+            if h == "omp" || h == "pi" || h == "codex" || h == "claude-code" || h == "cursor" {
+                h
+            } else {
+                "unknown"
+            }
+        },
+        .None => "unknown",
+    }
+}
+
+priv fn find_entry_index(entries: Vec<AdoptionEntry>, key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn entry_conflicts_calls(prior: AdoptionObs, entry: AdoptionObs) -> bool {
+    option_str_eq(prior.target, entry.target) && !option_str_eq(prior.wire_tool, entry.wire_tool)
+}
+
+priv fn option_bool_differs(a: Option<bool>, b: Option<bool>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x != y,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn option_str_differs(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x != y,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn results_conflict(prior: AdoptionObs, entry: AdoptionObs) -> bool {
+    let conflict = false
+    match prior.target {
+        .Some(pt) => match entry.target {
+            .Some(et) => {
+                if pt.len() > 0 && et.len() > 0 && pt != "write" && et != "write" && pt != et {
+                    conflict = true
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    if option_bool_differs(prior.is_error, entry.is_error) || option_str_differs(prior.status, entry.status) {
+        conflict = true
+    }
+    conflict
+}
+
+priv fn build_synthetic_input(row: std.json.Value) -> std.json.Value {
+    let pairs = Vec.new<(str, Json)>()
+    let subject_str: Option<str> = match jv_get(row, "subject") {
+        .Some(v) => value_as_string(v),
+        .None => .None,
+    }
+    match subject_str {
+        .Some(s) => pairs.push(("path", jstr(s))),
+        .None => pairs.push(("path", Json.Null)),
+    }
+    let text = json_compact(jobj(pairs))
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn observe_adoption_row(row: std.json.Value, mut st: AdoptionState) {
+    let kind = match jv_get(row, "kind") {
+        .Some(v) => value_as_string(v) ?? "",
+        .None => "",
+    }
+    let source = match jv_get(row, "source") {
+        .Some(v) => value_as_string(v) ?? "",
+        .None => "",
+    }
+    if kind == "session_shutdown" && source == "omp-extension" {
+        st.diag_delivery_summaries += 1
+        let proc = observation_id(coalesce_value(row, "processId"))
+        match proc {
+            .None => st.diag_unidentified_delivery_summaries += 1,
+            .Some(p) => {
+                match jv_get(row, "dropped") {
+                    .Some(dv) => match is_safe_nonneg_integer(dv) {
+                        .Some(d) => {
+                            let found: Option<u64> = .None
+                            for i in 0..st.delivery.len() {
+                                if st.delivery[i].0 == p {
+                                    found = .Some(i)
+                                    break
+                                }
+                            }
+                            match found {
+                                .None => st.delivery.push((p, d)),
+                                .Some(i) => {
+                                    if d > st.delivery[i].1 {
+                                        st.delivery[i].1 = d
+                                    }
+                                },
+                            }
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            },
+        }
+        return
+    }
+    if kind != "tool_call" && kind != "tool_result" {
+        return
+    }
+    let tool_raw: Option<std.json.Value> = match coalesce_value(row, "tool") {
+        .Some(v) => .Some(v),
+        .None => coalesce_value(row, "toolName"),
+    }
+    let wire_tool: Option<str> = match tool_raw {
+        .Some(v) => adoption_tool_name_value(v),
+        .None => .None,
+    }
+    let tool_name: Option<str> = match tool_raw {
+        .Some(v) => value_as_string(v),
+        .None => .None,
+    }
+    let input: std.json.Value = match jv_get(row, "input") {
+        .Some(v) => if v.is_object() { v } else { build_synthetic_input(row) },
+        .None => build_synthetic_input(row),
+    }
+    let target = adoption_target(tool_name, input)
+    let target_is_task = match target {
+        .Some(t) => t == "task",
+        .None => false,
+    }
+    let target_is_decision = match target {
+        .Some(t) => is_decision_tool(t),
+        .None => false,
+    }
+    let wire_is_write = match wire_tool {
+        .Some(w) => w == "write",
+        .None => false,
+    }
+    if !target_is_task && !target_is_decision && !wire_is_write {
+        return
+    }
+    let relevant = target_is_task || target_is_decision
+    if kind == "tool_call" && !relevant {
+        return
+    }
+    let harness = harness_of(row)
+    let entry = AdoptionObs {
+        target: target.clone(),
+        wire_tool: wire_tool.clone(),
+        harness: harness.clone(),
+        adoption: unknown_meta(),
+        is_error: .None,
+        status: .None,
+        conflict: false,
+    }
+    let obs = entry
+    if kind == "tool_call" {
+        if jv_has_key(row, "adoption") {
+            let av = match jv_get(row, "adoption") {
+                .Some(v) => v,
+                .None => std.json.Value.Null,
+            }
+            let parsed_meta = read_adoption(av)
+            let expected_kind: Option<str> = match target {
+                .Some(t) => {
+                    if t == "jev_batch" {
+                        .Some("classify")
+                    } else if t == "jev_rerank" {
+                        .Some("rank")
+                    } else if t == "jev_verify" {
+                        .Some("verify")
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            match parsed_meta {
+                .Some(m) => {
+                    let is_task_target = target_is_task
+                    let reject = false
+                    if !is_task_target {
+                        if m.mode == "generative" {
+                            reject = true
+                        }
+                        match expected_kind {
+                            .Some(ek) => match m.decision_kind {
+                                .Some(dk) => if dk != ek { reject = true },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                    }
+                    if reject {
+                        parsed_meta = .None
+                    }
+                },
+                .None => (),
+            }
+            match parsed_meta {
+                .Some(m) => obs.adoption = m,
+                .None => {
+                    st.diag_invalid_metadata += 1
+                    obs.adoption = unknown_meta()
+                },
+            }
+        } else {
+            obs.adoption = match observe_adoption(tool_name, input) {
+                .Some(m) => m,
+                .None => unknown_meta(),
+            }
+        }
+    } else {
+        let ie: Option<bool> = match jv_get(row, "isError") {
+            .Some(v) => value_as_bool(v),
+            .None => .None,
+        }
+        obs.is_error = ie
+        let ds: Option<str> = match jv_get(row, "decisionStatus") {
+            .Some(v) => value_as_string(v),
+            .None => .None,
+        }
+        match ds {
+            .Some(s) => {
+                if s == "ready" || s == "review" || s == "error" {
+                    obs.status = .Some(s)
+                } else {
+                    let res = match jv_get(row, "result") {
+                        .Some(v) => v,
+                        .None => std.json.Value.Null,
+                    }
+                    obs.status = observe_decision_status(res)
+                }
+            },
+            .None => {
+                let res = match jv_get(row, "result") {
+                    .Some(v) => v,
+                    .None => std.json.Value.Null,
+                }
+                obs.status = observe_decision_status(res)
+            },
+        }
+    }
+    let key_opt = adoption_identity(row, harness, mut st)
+    let key = match key_opt {
+        .None => {
+            if kind == "tool_call" {
+                st.unidentified_calls.push(obs)
+            } else if relevant {
+                st.unidentified_results.push(obs)
+            } else {
+                st.diag_unattributed_write_results += 1
+            }
+            return
+        },
+        .Some(k) => k,
+    }
+    if kind == "tool_call" {
+        match find_entry_index(st.call_entries, key) {
+            .None => st.call_entries.push(AdoptionEntry { key, obs }),
+            .Some(idx) => {
+                st.diag_duplicate_calls += 1
+                if entry_conflicts_calls(st.call_entries[idx].obs, obs) {
+                    st.diag_overlapping_alias_calls += 1
+                }
+                let prior = st.call_entries[idx].obs
+                let conflict = !option_str_eq(prior.target, obs.target) || !meta_eq(prior.adoption, obs.adoption)
+                if conflict {
+                    st.diag_conflicting_calls += 1
+                    st.call_entries[idx].obs.adoption = unknown_meta()
+                    st.call_entries[idx].obs.conflict = true
+                }
+            },
+        }
+    } else {
+        match find_entry_index(st.result_entries, key) {
+            .None => st.result_entries.push(AdoptionEntry { key, obs }),
+            .Some(idx) => {
+                st.diag_duplicate_results += 1
+                let prior = st.result_entries[idx].obs.clone()
+                if results_conflict(prior, obs) {
+                    st.diag_conflicting_results += 1
+                    st.result_entries[idx].obs.conflict = true
+                }
+                let updated = st.result_entries[idx].obs.clone()
+                if updated.is_error is .None {
+                    updated.is_error = obs.is_error
+                }
+                if updated.status is .None {
+                    updated.status = obs.status
+                }
+                if updated.target is .None {
+                    updated.target = obs.target
+                }
+                st.result_entries[idx].obs = updated
+            },
+        }
+    }
+}
+
+priv fn ensure_harness(mut st: AdoptionState, harness: str) -> u64 {
+    for i in 0..st.by_harness.len() {
+        if st.by_harness[i].0 == harness {
+            return i
+        }
+    }
+    st.by_harness.push((harness.clone(), HarnessCounts { decision: 0, generative: 0, unknown: 0 }))
+    st.by_harness.len() - 1
+}
+
+priv fn count_call(mut st: AdoptionState, call: AdoptionObs, result: Option<AdoptionObs>) {
+    let meta = call.adoption
+    st.calls_observed += 1
+    let mode = meta.mode
+    if mode == "decision" {
+        st.calls_decision += 1
+    } else if mode == "generative" {
+        st.calls_generative += 1
+    } else {
+        st.calls_unknown += 1
+    }
+    let h_idx = ensure_harness(mut st, call.harness)
+    if mode == "decision" {
+        st.by_harness[h_idx].1.decision += 1
+    } else if mode == "generative" {
+        st.by_harness[h_idx].1.generative += 1
+    } else {
+        st.by_harness[h_idx].1.unknown += 1
+    }
+    if mode == "decision" {
+        match meta.decision_kind {
+            .Some(dk) => {
+                if dk == "classify" {
+                    st.calls_decision_classify += 1
+                } else if dk == "rank" {
+                    st.calls_decision_rank += 1
+                } else if dk == "verify" {
+                    st.calls_decision_verify += 1
+                } else {
+                    st.calls_decision_unspecified += 1
+                }
+            },
+            .None => st.calls_decision_unspecified += 1,
+        }
+    }
+    if mode == "generative" {
+        st.calls_generative_items += meta.item_count
+        for wk in meta.work_kinds {
+            if wk == "investigate" {
+                st.calls_gen_investigate += 1
+            } else if wk == "implement" {
+                st.calls_gen_implement += 1
+            } else if wk == "synthesize" {
+                st.calls_gen_synthesize += 1
+            }
+        }
+    }
+    match result {
+        .None => {
+            st.diag_missing_result_calls += 1
+            if mode == "decision" {
+                st.decisions_unknown += 1
+            }
+        },
+        .Some(res) => {
+            st.results_matched += 1
+            let mismatch = match res.target {
+                .Some(rt) => match call.target {
+                    .Some(ct) => rt != ct,
+                    .None => true,
+                },
+                .None => false,
+            }
+            if mismatch {
+                st.diag_conflicting_results += 1
+            }
+            let conflict = call.conflict || res.conflict || mismatch
+            match res.is_error {
+                .Some(err) => {
+                    if conflict {
+                        st.transport_unknown += 1
+                    } else if err {
+                        st.transport_errors += 1
+                    } else {
+                        st.transport_successes += 1
+                    }
+                },
+                .None => st.transport_unknown += 1,
+            }
+            if mode == "decision" {
+                if res.is_error is .Some(true) && !conflict {
+                    st.decision_transport_errors += 1
+                }
+                if conflict {
+                    st.decisions_unknown += 1
+                } else {
+                    let stname = match res.status {
+                        .Some(s) => s,
+                        .None => "unknown",
+                    }
+                    if stname == "ready" {
+                        st.decisions_ready += 1
+                    } else if stname == "review" {
+                        st.decisions_review += 1
+                    } else if stname == "error" {
+                        st.decisions_error += 1
+                    } else {
+                        st.decisions_unknown += 1
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn adoption_finish(mut st: AdoptionState) -> Json {
+    if !st.finished {
+        st.finished = true
+        st.calls_identified = st.call_entries.len()
+        st.calls_unidentified = st.unidentified_calls.len()
+        for i in 0..st.call_entries.len() {
+            let key = st.call_entries[i].key.clone()
+            let call = st.call_entries[i].obs.clone()
+            let result: Option<AdoptionObs> = match find_entry_index(st.result_entries, key) {
+                .Some(ri) => .Some(st.result_entries[ri].obs.clone()),
+                .None => .None,
+            }
+            count_call(mut st, call, result)
+        }
+        for i in 0..st.unidentified_calls.len() {
+            let call = st.unidentified_calls[i].clone()
+            count_call(mut st, call, .None)
+        }
+        for i in 0..st.result_entries.len() {
+            let key = st.result_entries[i].key.clone()
+            if find_entry_index(st.call_entries, key) is .Some(_) {
+                continue
+            }
+            let res = st.result_entries[i].obs.clone()
+            let write_like = match res.target {
+                .None => true,
+                .Some(t) => t == "write",
+            }
+            if write_like {
+                st.diag_unattributed_write_results += 1
+            } else {
+                st.results_unmatched += 1
+            }
+        }
+        st.results_unidentified = st.unidentified_results.len()
+        let dropped_total: u64 = 0
+        for i in 0..st.delivery.len() {
+            dropped_total += st.delivery[i].1
+        }
+        st.diag_reported_dropped_posts = dropped_total
+    }
+    let decision_kinds = Vec.new<(str, Json)>()
+    decision_kinds.push(("classify", jnum(st.calls_decision_classify)))
+    decision_kinds.push(("rank", jnum(st.calls_decision_rank)))
+    decision_kinds.push(("verify", jnum(st.calls_decision_verify)))
+    decision_kinds.push(("unspecified", jnum(st.calls_decision_unspecified)))
+    let gen_cats = Vec.new<(str, Json)>()
+    gen_cats.push(("investigate", jnum(st.calls_gen_investigate)))
+    gen_cats.push(("implement", jnum(st.calls_gen_implement)))
+    gen_cats.push(("synthesize", jnum(st.calls_gen_synthesize)))
+    let by_harness_pairs = Vec.new<(str, Json)>()
+    for i in 0..st.by_harness.len() {
+        let name = st.by_harness[i].0.clone()
+        let hc = st.by_harness[i].1
+        let hp = Vec.new<(str, Json)>()
+        hp.push(("decision", jnum(hc.decision)))
+        hp.push(("generative", jnum(hc.generative)))
+        hp.push(("unknown", jnum(hc.unknown)))
+        by_harness_pairs.push((name, jobj(hp)))
+    }
+    let calls_pairs = Vec.new<(str, Json)>()
+    calls_pairs.push(("observed", jnum(st.calls_observed)))
+    calls_pairs.push(("identified", jnum(st.calls_identified)))
+    calls_pairs.push(("unidentified", jnum(st.calls_unidentified)))
+    calls_pairs.push(("decision", jnum(st.calls_decision)))
+    calls_pairs.push(("decisionKinds", jobj(decision_kinds)))
+    calls_pairs.push(("generative", jnum(st.calls_generative)))
+    calls_pairs.push(("generativeItems", jnum(st.calls_generative_items)))
+    calls_pairs.push(("generativeCategoryCalls", jobj(gen_cats)))
+    calls_pairs.push(("unknown", jnum(st.calls_unknown)))
+    calls_pairs.push(("byHarness", jobj(by_harness_pairs)))
+
+    let transport_pairs = Vec.new<(str, Json)>()
+    transport_pairs.push(("successes", jnum(st.transport_successes)))
+    transport_pairs.push(("errors", jnum(st.transport_errors)))
+    transport_pairs.push(("unknown", jnum(st.transport_unknown)))
+    let decision_pairs = Vec.new<(str, Json)>()
+    decision_pairs.push(("ready", jnum(st.decisions_ready)))
+    decision_pairs.push(("review", jnum(st.decisions_review)))
+    decision_pairs.push(("error", jnum(st.decisions_error)))
+    decision_pairs.push(("unknown", jnum(st.decisions_unknown)))
+    let results_pairs = Vec.new<(str, Json)>()
+    results_pairs.push(("matched", jnum(st.results_matched)))
+    results_pairs.push(("unmatched", jnum(st.results_unmatched)))
+    results_pairs.push(("unidentified", jnum(st.results_unidentified)))
+    results_pairs.push(("transport", jobj(transport_pairs)))
+    results_pairs.push(("decisions", jobj(decision_pairs)))
+    results_pairs.push(("decisionTransportErrors", jnum(st.decision_transport_errors)))
+
+    let diag_pairs = Vec.new<(str, Json)>()
+    diag_pairs.push(("duplicateCalls", jnum(st.diag_duplicate_calls)))
+    diag_pairs.push(("duplicateResults", jnum(st.diag_duplicate_results)))
+    diag_pairs.push(("overlappingAliasCalls", jnum(st.diag_overlapping_alias_calls)))
+    diag_pairs.push(("conflictingCalls", jnum(st.diag_conflicting_calls)))
+    diag_pairs.push(("conflictingResults", jnum(st.diag_conflicting_results)))
+    diag_pairs.push(("missingResultCalls", jnum(st.diag_missing_result_calls)))
+    diag_pairs.push(("invalidMetadata", jnum(st.diag_invalid_metadata)))
+    diag_pairs.push(("missingCallIds", jnum(st.diag_missing_call_ids)))
+    diag_pairs.push(("missingScopes", jnum(st.diag_missing_scopes)))
+    diag_pairs.push(("unattributedWriteResults", jnum(st.diag_unattributed_write_results)))
+    diag_pairs.push(("deliverySummaries", jnum(st.diag_delivery_summaries)))
+    diag_pairs.push(("unidentifiedDeliverySummaries", jnum(st.diag_unidentified_delivery_summaries)))
+    diag_pairs.push(("reportedDroppedPosts", jnum(st.diag_reported_dropped_posts)))
+
+    let root = Vec.new<(str, Json)>()
+    root.push(("version", jnum(1)))
+    root.push(("cohort", jstr("captured declared requests, not exhaustive eligibility")))
+    root.push(("calls", jobj(calls_pairs)))
+    root.push(("results", jobj(results_pairs)))
+    root.push(("diagnostics", jobj(diag_pairs)))
+    root.push(("exhaustiveOpportunityCount", Json.Null))
+    root.push(("adoptionRate", Json.Null))
+    jobj(root)
+}
+
+priv fn json_obj_child(obj: Json, key: str) -> Json {
+    match obj {
+        .Obj(pairs) => {
+            for i in 0..pairs.len() {
+                if pairs[i].0 == key {
+                    return pairs[i].1.clone()
+                }
+            }
+            Json.Null
+        },
+        _ => Json.Null,
+    }
+}

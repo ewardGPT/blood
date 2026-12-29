@@ -1,0 +1,8 @@
+/// `fleet_secret_scan`: scan fleet repos and plain dirs for secrets.
+Package {
+    name: "fleet_secret_scan"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_secret_scan.main"
+    caps: [.Fs, .Env, .Process, .Clock, .Stdio]
+}
