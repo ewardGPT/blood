@@ -1,0 +1,79 @@
+namespace fleet_ops_shell
+
+pub const DOCKTEST_USAGE: str = "Usage: docktest.sh <project-dir> [py-version] [-- command...]"
+
+pub struct DocktestArgs {
+    pub project_dir: Option<str>
+    pub py_version: str
+    pub command: Vec<str>
+    pub error: Option<str>
+}
+
+pub fn is_supported_py_version(text: str) -> bool {
+    text == "3.10" || text == "3.11" || text == "3.12" || text == "3.13"
+}
+
+pub fn parse_docktest_args(args: [str]) -> DocktestArgs {
+    if args.len() == 0 {
+        return DocktestArgs {
+            project_dir: .None,
+            py_version: "3.11",
+            command: Vec.new<str>(),
+            error: .Some(DOCKTEST_USAGE),
+        }
+    }
+    let project = args[0].clone()
+    let py_version: str = "3.11"
+    let command = Vec.new<str>()
+    let i: u64 = 1
+    if i < args.len() && is_supported_py_version(args[i]) {
+        py_version = args[i].clone()
+        i += 1
+    }
+    if i < args.len() {
+        if args[i] == "--" {
+            i += 1
+        }
+        while i < args.len() {
+            command.push(args[i].clone())
+            i += 1
+        }
+    } else {
+        command.push("pytest")
+    }
+    DocktestArgs {
+        project_dir: .Some(project),
+        py_version,
+        command,
+        error: .None,
+    }
+}
+
+pub fn docktest_image(py_version: str) -> str {
+    "uv-test:${py_version}"
+}
+
+pub fn docktest_argv(project_dir: str, py_version: str, command: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = [
+        "run", "--rm", "-v", "${project_dir}:/workspace",
+        docktest_image(py_version),
+    ]
+    let out = args
+    for arg in command {
+        out.push(arg.clone())
+    }
+    out
+}
+
+pub fn docktest_plan(parsed: DocktestArgs, resolved_project_dir: str) -> CmdPlan {
+    plan("docker", docktest_argv(resolved_project_dir, parsed.py_version, parsed.command))
+}
+
+pub fn docktest_echo_line(resolved_project_dir: str, py_version: str, command: Vec<str>) -> str {
+    let out: str = "→ docker run --rm -v ${resolved_project_dir}:/workspace "
+    out.push(docktest_image(py_version))
+    out.push(" ")
+    out.push(join_vec_space(command))
+    out.push("\n")
+    out
+}

@@ -1,0 +1,895 @@
+/// Host wiring for `fleet-ops-shell`: one subcommand per ported fleet shell script.
+namespace fleet_ops_shell
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    if text.len() > 0 {
+        let _: bool = std.sys.Stdio.write_out_or_broken_pipe(text) ?? false
+    }
+}
+
+priv fn emit_err(text: str) needs { std.sys.Stdio } {
+    if text.len() > 0 {
+        std.sys.Stdio.write_err_bytes(text) ?? ()
+    }
+}
+
+priv fn emit_err_line(line: str) needs { std.sys.Stdio } {
+    let out: str = line.clone()
+    out.push("\n")
+    emit_err(out)
+}
+
+priv fn exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        _ => 1,
+    }
+}
+
+priv fn exit_is_success(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn run_plan(plan: CmdPlan, cwd: str) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd: std.sys.Command = std.sys.command(plan.program)
+    let i: u64 = 0
+    while i < plan.args.len() {
+        cmd.args.push(plan.args[i].clone())
+        i += 1
+    }
+    if cwd.len() > 0 {
+        cmd.cwd = cwd.clone()
+    }
+    try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { path, kind } => {
+            let message: str = "fleet-ops-shell: ${plan.program}: ${path}: ${kind}\n"
+            emit_err(message)
+            .None
+        },
+    }
+}
+
+priv fn run_ok(plan: CmdPlan, cwd: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    match run_plan(plan, cwd) {
+        .Some(output) => exit_is_success(output.status),
+        .None => false,
+    }
+}
+
+priv fn run_exit(plan: CmdPlan, cwd: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    match run_plan(plan, cwd) {
+        .Some(output) => exit_code(output.status),
+        .None => 1,
+    }
+}
+
+priv fn forward_output(output: std.sys.Output) needs { std.sys.Stdio } {
+    emit(output.stdout)
+    emit_err(output.stderr)
+}
+
+priv fn forward_stdout_stderr_combined(output: std.sys.Output) needs { std.sys.Stdio } {
+    emit(output.stdout)
+    emit_err(output.stderr)
+}
+
+priv fn combined_output(output: std.sys.Output) -> str {
+    let out: str = output.stdout.clone()
+    out.push(output.stderr)
+    out
+}
+
+priv fn run_capture_stdout(plan: CmdPlan, cwd: str) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    match run_plan(plan, cwd) {
+        .Some(output) if exit_is_success(output.status) => .Some(output.stdout.trim().clone()),
+        _ => .None,
+    }
+}
+
+priv fn run_capture_stdout_ignore_status(plan: CmdPlan, cwd: str) -> str needs { std.sys.Process, std.sys.Stdio } {
+    match run_plan(plan, cwd) {
+        .Some(output) => output.stdout.clone(),
+        .None => "",
+    }
+}
+
+priv fn sleep_secs(secs: u64) needs { std.sys.Clock } {
+    let ns = (secs * 1_000_000_000).to_i64()
+    std.sys.Clock.sleep(std.time.Duration { ns })
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let info = std.sys.Fs.stat(path)?
+        info.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn is_file_path(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let info = std.sys.Fs.stat(path)?
+        info.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn make_dir_parents(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() > 0 && path != "." {
+        try {
+            std.sys.Fs.make_dir_all(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    } else {
+        true
+    }
+}
+
+priv fn write_text_best_effort(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn append_line_best_effort(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let existing = read_text_opt(path) ?? ""
+    let content: str = existing.clone()
+    content.push(line)
+    write_text_best_effort(path, content)
+}
+
+priv fn try_remove_tree(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn try_remove(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn run_warren_health(args: [str]) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+} {
+    let parsed = parse_health_args(args)
+    if parsed.error is .Some(message) {
+        emit_err_line(message)
+        return 2
+    }
+    if parsed.help {
+        emit(command_help(Command.WarrenHealth))
+        return 0
+    }
+    let raw = HealthEnvRaw {
+        home: std.sys.Env.var("HOME"),
+        warren_db: std.sys.Env.var("WARREN_DB"),
+        warren_container: std.sys.Env.var("WARREN_CONTAINER"),
+        warren_health_state: std.sys.Env.var("WARREN_HEALTH_STATE"),
+        warren_health_log: std.sys.Env.var("WARREN_HEALTH_LOG"),
+        warren_health_topic: std.sys.Env.var("WARREN_HEALTH_TOPIC"),
+        aws_region: std.sys.Env.var("AWS_REGION"),
+        window_min: std.sys.Env.var("WINDOW_MIN"),
+        ns_threshold: std.sys.Env.var("NS_THRESHOLD"),
+        fail_ratio_threshold: std.sys.Env.var("FAIL_RATIO_THRESHOLD"),
+        fail_min_runs: std.sys.Env.var("FAIL_MIN_RUNS"),
+        stuck_min: std.sys.Env.var("STUCK_MIN"),
+    }
+    let cfg = resolve_health_env(raw, parsed)
+    let now_ts = std.sys.Clock.wall()
+    let now_text = utc_now_text(now_ts)
+    if parsed.self_test {
+        let message = self_test_message(now_text)
+        let spec = PublishSpec {
+            aws_region: cfg.aws_region.clone(),
+            topic_arn: cfg.topic_arn.clone(),
+            subject: "warren-health self-test",
+            message,
+        }
+        let plan = publish_plan(spec)
+        if run_ok(plan, "") {
+            emit("self-test published\n")
+            return 0
+        }
+        emit_err_line("self-test publish FAILED")
+        return 1
+    }
+    let _ = make_dir_parents(dirname(cfg.state_file))
+    let _ = make_dir_parents(dirname(cfg.log_file))
+    let metrics_text = run_capture_stdout(
+        sqlite_query_plan(cfg.db, health_metrics_query(cfg.window_min)),
+        "",
+    ) ?? ""
+    let reasons_text = run_capture_stdout(
+        sqlite_query_plan(cfg.db, health_reasons_query(cfg.window_min)),
+        "",
+    ) ?? ""
+    let stuck_text = run_capture_stdout(
+        sqlite_query_plan(cfg.db, health_stuck_query(cfg.stuck_min)),
+        "",
+    ) ?? ""
+    let metrics = parse_metrics_output(metrics_text, reasons_text)
+    let stuck_ids = parse_stuck_ids(stuck_text)
+    let projects_text = run_capture_stdout(
+        sqlite_query_plan(cfg.db, health_projects_query()),
+        "",
+    ) ?? ""
+    let project_rows = parse_project_rows(projects_text)
+    let projects = Vec.new<ConfiguredProject>()
+    for pair in project_rows {
+        let owner = owner_repo_from_git_url(pair.1)
+        if owner.len() > 0 {
+            let yaml_text = run_capture_stdout(
+                docker_trigger_grep_plan(cfg.container, owner),
+                "",
+            ) ?? ""
+            let ids = parse_trigger_ids(yaml_text)
+            projects.push(ConfiguredProject {
+                project_id: pair.0.clone(),
+                owner_repo: owner,
+                trigger_ids: ids,
+            })
+        }
+    }
+    let configured = configured_entries(projects.view_of())
+    let trigger_rows_text = run_capture_stdout(
+        sqlite_query_plan(cfg.db, health_triggers_query()),
+        "",
+    ) ?? ""
+    let trigger_rows = parse_trigger_rows(trigger_rows_text)
+    let now_seconds = now_ts.ns / 1_000_000_000
+    let trigger_health = classify_triggers(configured, trigger_rows, now_seconds)
+    let active = evaluate_conditions(metrics, stuck_ids.len(), trigger_health, cfg)
+    let reasons = reasons_display(metrics.reasons)
+    let summary = summary_line(cfg, metrics, stuck_ids.len(), trigger_health, reasons)
+    if !parsed.quiet {
+        emit(summary)
+        emit("\n")
+    }
+    let mut_log_line: str = now_text.clone()
+    mut_log_line.push(" ")
+    mut_log_line.push(summary)
+    mut_log_line.push("\n")
+    let _ = append_line_best_effort(cfg.log_file, mut_log_line)
+    let previous_text = read_text_opt(cfg.state_file) ?? ""
+    let previous = parse_active_state(previous_text)
+    let delta = condition_delta(previous, active)
+    if delta.added.len() > 0 {
+        let subject = alert_subject(delta.added)
+        let message = breach_message(
+            now_text,
+            delta.added,
+            summary,
+            reasons,
+            stuck_ids,
+            trigger_health,
+            cfg,
+        )
+        publish_alert(cfg, parsed.dry_run, subject, message)
+    }
+    if delta.cleared.len() > 0 {
+        let message = recovery_message(now_text, delta.cleared, summary)
+        publish_alert(cfg, parsed.dry_run, "warren health: recovered", message)
+    }
+    write_text_best_effort(cfg.state_file, active_state_text(active))
+    let snapshot_path = json_log_path(cfg.log_file)
+    let snapshot = HealthSnapshot {
+        now_text,
+        env: cfg,
+        metrics,
+        stuck_count: stuck_ids.len(),
+        triggers: trigger_health,
+        active,
+    }
+    let snapshot_text = snapshot_json(snapshot)
+    write_text_best_effort(snapshot_path, snapshot_text)
+    0
+}
+
+priv fn publish_alert(cfg: HealthEnv, dry_run: bool, subject: str, message: str) needs { std.sys.Process, std.sys.Stdio } {
+    if dry_run {
+        emit("[dry-run] sns publish subject='${subject}'\n")
+        emit(message)
+        emit("\n")
+        return
+    }
+    let spec = PublishSpec {
+        aws_region: cfg.aws_region.clone(),
+        topic_arn: cfg.topic_arn.clone(),
+        subject: subject.clone(),
+        message: message.clone(),
+    }
+    let plan = publish_plan(spec)
+    if !run_ok(plan, "") {
+        emit_err_line("warren-health: sns publish failed")
+    }
+}
+
+priv fn java_backup_ok(plan: CmdPlan) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    match run_plan(plan, "") {
+        .Some(output) => exit_is_success(output.status),
+        .None => false,
+    }
+}
+
+priv fn run_warren_backup(args: [str]) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+} {
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+        emit(command_help(Command.WarrenBackup))
+        return 0
+    }
+    let raw = BackupEnvRaw {
+        home: std.sys.Env.var("HOME"),
+        warren_backup_dest: std.sys.Env.var("WARREN_BACKUP_DEST"),
+        warren_container: std.sys.Env.var("WARREN_CONTAINER"),
+        warren_image: std.sys.Env.var("WARREN_IMAGE"),
+        warren_db_container: std.sys.Env.var("WARREN_DB_CONTAINER"),
+        warren_backup_keep: std.sys.Env.var("WARREN_BACKUP_KEEP"),
+    }
+    let cfg = resolve_backup_config(raw)
+    try {
+        std.sys.Fs.make_dir_all(cfg.dest)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            emit_err_line("warren-backup: ${path}: ${kind}")
+            return 1
+        },
+    }
+    let ts = compact_utc_text(std.sys.Clock.wall())
+    if !java_backup_ok(backup_docker_plan(cfg, ts)) {
+        return 1
+    }
+    let paths = backup_paths(cfg.dest, ts)
+    if !run_ok(gzip_plan(paths.db), "") {
+        return 1
+    }
+    let size = parse_du_size(run_capture_stdout_ignore_status(du_plan(paths.gz), ""))
+    let files = Vec.new<BackupFile>()
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(cfg.dest)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if entries_opt is .Some(entries) {
+        for entry in entries {
+            if is_backup_gz_name(entry.name) {
+                let full = join_path(cfg.dest, entry.name)
+                if stat_opt(full) is .Some(info) {
+                    files.push(BackupFile { name: entry.name.clone(), mtime_ns: info.modified.ns })
+                }
+            }
+        }
+    }
+    let removals = retention_removals(files, cfg.keep)
+    for name in removals {
+        let full = join_path(cfg.dest, name)
+        let _ = try_remove(full)
+    }
+    emit(backup_success_line(paths.gz, size))
+    0
+}
+
+priv fn run_warren_deploy(args: [str]) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+} {
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+        emit(command_help(Command.WarrenDeploy))
+        return 0
+    }
+    let raw = DeployEnvRaw {
+        home: std.sys.Env.var("HOME"),
+        warren_deploy_build: std.sys.Env.var("WARREN_DEPLOY_BUILD"),
+        warren_fork_url: std.sys.Env.var("WARREN_FORK_URL"),
+        warren_dir: std.sys.Env.var("WARREN_DIR"),
+        warren_image: std.sys.Env.var("WARREN_IMAGE"),
+        warren_health_url: std.sys.Env.var("WARREN_HEALTH_URL"),
+        warren_deploy_attempts: std.sys.Env.var("WARREN_DEPLOY_ATTEMPTS"),
+        warren_deploy_interval: std.sys.Env.var("WARREN_DEPLOY_INTERVAL"),
+    }
+    let cfg = resolve_deploy_config(raw)
+    let _ = try_remove_tree(cfg.build_dir)
+    if !run_ok(deploy_clone_plan(cfg), "") {
+        return 1
+    }
+    let short_head = run_capture_stdout(deploy_rev_parse_plan(cfg), "") ?? ""
+    emit(deploy_cloned_line(short_head))
+    emit(deploy_build_banner())
+    match run_plan(deploy_build_plan(cfg), cfg.build_dir) {
+        .Some(output) => {
+            emit(tail_lines(combined_output(output), 2))
+            if !exit_is_success(output.status) { return exit_code(output.status) }
+        },
+        .None => return 1,
+    }
+    emit(deploy_recreate_banner())
+    match run_plan(deploy_compose_plan(), cfg.warren_dir) {
+        .Some(output) => {
+            emit(tail_lines(combined_output(output), 2))
+            if !exit_is_success(output.status) { return exit_code(output.status) }
+        },
+        .None => return 1,
+    }
+    let i: u64 = 1
+    while i <= cfg.attempts {
+        let health_plan = curl_health_plan(cfg.health_url, 5, true)
+        if run_ok(health_plan, "") {
+            emit(deploy_deployed_line(i * cfg.interval_secs))
+            return 0
+        }
+        sleep_secs(cfg.interval_secs)
+        i += 1
+    }
+    emit_err(deploy_failed_line(cfg))
+    1
+}
+
+priv fn resolve_project_dir(project: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Some(std.path.resolve(project)?)
+    } catch {
+        std.sys.IoError { path, kind } => {
+            emit_err_line("cd: ${project}: ${path}: ${kind}")
+            .None
+        },
+    }
+}
+
+priv fn run_warren_restart(args: [str]) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+} {
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+        emit(command_help(Command.WarrenRestart))
+        return 0
+    }
+    let dry = args.len() > 0 && args[0] == "--dry-run"
+    let raw = RestartEnvRaw {
+        home: std.sys.Env.var("HOME"),
+        warren_container_env: std.sys.Env.var("WARREN_CONTAINER_ENV"),
+        warren_container_name: std.sys.Env.var("WARREN_CONTAINER_NAME"),
+        warren_image: std.sys.Env.var("WARREN_IMAGE"),
+        warren_startup_timeout_seconds: std.sys.Env.var("WARREN_STARTUP_TIMEOUT_SECONDS"),
+        warren_db: std.sys.Env.var("WARREN_DB"),
+        warren_sapling_src: std.sys.Env.var("WARREN_SAPLING_SRC"),
+        warren_burrow_src: std.sys.Env.var("WARREN_BURROW_SRC"),
+        warren_restart_url: std.sys.Env.var("WARREN_RESTART_URL"),
+    }
+    let cfg = resolve_restart_config(raw)
+    if !path_exists(cfg.env_file) {
+        emit_err_line("warren-restart: missing ${cfg.env_file}")
+        return 1
+    }
+    let live_output = run_plan(restart_live_query_plan(cfg.db), "")
+    let live = match live_output {
+        .Some(output) if exit_is_success(output.status) => output.stdout.trim().clone(),
+        _ => "?",
+    }
+    if live != "0" {
+        emit(restart_interrupted_line(live))
+    }
+    if dry {
+        emit(restart_dry_run_text(cfg))
+        return 0
+    }
+    run_ok(restart_stop_plan(cfg.name), "")
+    run_ok(restart_rm_plan(cfg.name), "")
+    match run_plan(restart_run_plan(cfg), "") {
+        .Some(output) => {
+            forward_output(output)
+            if !exit_is_success(output.status) { return exit_code(output.status) }
+        },
+        .None => return 1,
+    }
+    let i: u64 = 1
+    while i <= cfg.startup_timeout_seconds {
+        if run_ok(restart_health_plan(cfg), "") {
+            emit(restart_up_line(i))
+            emit(run_capture_stdout_ignore_status(restart_version_plan(cfg), ""))
+            emit("\n")
+            return 0
+        }
+        sleep_secs(1)
+        i += 1
+    }
+    emit_err(restart_timeout_line(cfg))
+    1
+}
+
+priv fn run_warren_watchdog(args: [str]) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio,
+} {
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+        emit(command_help(Command.WarrenWatchdog))
+        return 0
+    }
+    let raw = WatchdogEnvRaw {
+        warren_health_url: std.sys.Env.var("WARREN_HEALTH_URL"),
+        warren_container: std.sys.Env.var("WARREN_CONTAINER"),
+    }
+    let cfg = resolve_watchdog_config(raw)
+    if run_ok(watchdog_health_plan(cfg), "") {
+        return 0
+    }
+    emit(watchdog_down_line(utc_now_text(std.sys.Clock.wall())))
+    let ps_out = run_capture_stdout_ignore_status(watchdog_ps_plan(), "")
+    if container_present(ps_out, cfg.container) {
+        run_ok(watchdog_start_plan(cfg), "")
+        sleep_secs(15)
+        if run_ok(watchdog_health_plan(cfg), "") {
+            emit(watchdog_recovered_line(utc_now_text(std.sys.Clock.wall())))
+        } else {
+            emit(watchdog_still_down_line(utc_now_text(std.sys.Clock.wall())))
+            match run_plan(watchdog_logs_plan(cfg), "") {
+                .Some(output) => emit(tail_lines(combined_output(output), 15)),
+                .None => (),
+            }
+        }
+    } else {
+        emit(watchdog_missing_line())
+    }
+    0
+}
+
+priv fn run_warren_upgrade_upstream(args: [str]) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+} {
+    let parsed = parse_upgrade_args(args)
+    if parsed.help {
+        emit(command_help(Command.WarrenUpgradeUpstream))
+        return 0
+    }
+    let raw = UpgradeEnvRaw {
+        home: std.sys.Env.var("HOME"),
+        warren_env_file: std.sys.Env.var("WARREN_ENV_FILE"),
+        warren_container_name: std.sys.Env.var("WARREN_CONTAINER_NAME"),
+        warren_upstream_repo: std.sys.Env.var("WARREN_UPSTREAM_REPO"),
+        warren_upgrade_build_prefix: std.sys.Env.var("WARREN_UPGRADE_BUILD_PREFIX"),
+        warren_sapling_src: std.sys.Env.var("WARREN_SAPLING_SRC"),
+        warren_burrow_src: std.sys.Env.var("WARREN_BURROW_SRC"),
+        warren_health_url: std.sys.Env.var("WARREN_HEALTH_URL"),
+        warren_image: std.sys.Env.var("WARREN_IMAGE"),
+    }
+    let cfg = resolve_upgrade_config(raw, parsed.tag)
+    if !path_exists(cfg.env_file) {
+        emit_err_line("missing ${cfg.env_file}")
+        return 1
+    }
+    let ps_out = run_capture_stdout_ignore_status(upgrade_ps_plan(), "")
+    if container_present(ps_out, cfg.name) {
+        emit(upstream_backup_line(cfg.name))
+        match run_plan(upgrade_inspect_plan(cfg), "") {
+            .Some(output) => emit(output.stdout),
+            .None => (),
+        }
+    }
+    let _ = try_remove_tree(cfg.build_dir)
+    emit(upstream_clone_line(cfg.tag))
+    match run_plan(upgrade_clone_plan(cfg), "") {
+        .Some(output) => {
+            emit_err(output.stderr)
+            if !exit_is_success(output.status) { return exit_code(output.status) }
+        },
+        .None => return 1,
+    }
+    let short_head = run_capture_stdout(upgrade_rev_parse_plan(cfg), "") ?? ""
+    emit(upstream_head_line(short_head))
+    emit(upstream_build_line())
+    match run_plan(upgrade_build_plan(cfg), "") {
+        .Some(output) => {
+            forward_output(output)
+            if !exit_is_success(output.status) { return exit_code(output.status) }
+        },
+        .None => return 1,
+    }
+    emit(upstream_recreate_line(cfg.name))
+    run_ok(upgrade_rm_plan(cfg), "")
+    match run_plan(upgrade_run_plan(cfg), "") {
+        .Some(output) => {
+            forward_output(output)
+            if !exit_is_success(output.status) { return exit_code(output.status) }
+        },
+        .None => return 1,
+    }
+    let i: u64 = 1
+    while i <= 60 {
+        if run_ok(upgrade_health_plan(cfg), "") {
+            emit(upstream_healthy_line(i * 5))
+            match run_plan(upgrade_version_plan(), "") {
+                .Some(output) => emit(output.stdout),
+                .None => (),
+            }
+            emit("\n")
+            match run_plan(upgrade_doctor_plan(cfg), "") {
+                .Some(output) => emit(head_lines(output.stdout, 15)),
+                .None => (),
+            }
+            return 0
+        }
+        sleep_secs(5)
+        i += 1
+    }
+    emit_err(upstream_failed_line())
+    match run_plan(upgrade_logs_plan(cfg), "") {
+        .Some(output) => emit(combined_output(output)),
+        .None => (),
+    }
+    1
+}
+
+priv fn run_docktest(args: [str]) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio,
+} {
+    let parsed = parse_docktest_args(args)
+    if parsed.error is .Some(message) {
+        emit_err_line(message)
+        return 1
+    }
+    let .Some(project) = parsed.project_dir.clone() else {
+        emit_err_line(DOCKTEST_USAGE)
+        return 1
+    }
+    let .Some(resolved) = resolve_project_dir(project) else { return 1 }
+    emit(docktest_echo_line(resolved, parsed.py_version, parsed.command))
+    match run_plan(docktest_plan(parsed, resolved), "") {
+        .Some(output) => {
+            forward_output(output)
+            exit_code(output.status)
+        },
+        .None => 1,
+    }
+}
+
+priv fn run_evalh_docker(args: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+} {
+    let parsed = parse_evalh_args(args)
+    if parsed.error is .Some(message) {
+        emit_err_line(message)
+        return 1
+    }
+    let .Some(project) = parsed.project_dir.clone() else {
+        emit_err_line(EVALH_USAGE)
+        return 1
+    }
+    let .Some(resolved) = resolve_project_dir(project) else { return 1 }
+    let images_out = run_capture_stdout_ignore_status(evalh_images_query_plan(), "")
+    if evalh_needs_build(images_out) {
+        emit(evalh_building_line())
+        match run_plan(evalh_build_plan(resolved), "") {
+            .Some(output) => {
+                forward_output(output)
+                if !exit_is_success(output.status) { return exit_code(output.status) }
+            },
+            .None => return 1,
+        }
+    }
+    let ci = std.sys.Env.var("CI") ?? ""
+    emit(evalh_echo_line(resolved, parsed.eval_args))
+    match run_plan(evalh_run_plan(resolved, parsed.eval_args, ci), "") {
+        .Some(output) => {
+            forward_output(output)
+            exit_code(output.status)
+        },
+        .None => 1,
+    }
+}
+
+priv fn run_backup_to_proxmox(args: [str]) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio,
+} {
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+        emit(command_help(Command.BackupToProxmox))
+        return 0
+    }
+    let raw = ProxmoxEnvRaw {
+        home: std.sys.Env.var("HOME"),
+        proxmox_target: std.sys.Env.var("PROXMOX_TARGET"),
+        proxmox_backup_dest: std.sys.Env.var("PROXMOX_BACKUP_DEST"),
+    }
+    let cfg = resolve_proxmox_config(raw)
+    let now_ts = std.sys.Clock.wall()
+    let local_dt = try {
+        std.time.local(now_ts)?
+    } catch {
+        std.sys.IoError { .. } => std.time.utc(now_ts),
+    }
+    let date = std.time.format_civil(local_dt, "%Y-%m-%d")
+    let stamp = std.time.format_civil(local_dt, "%Y-%m-%d %H:%M:%S")
+    emit(proxmox_start_line(stamp))
+    match run_plan(proxmox_mkdir_plan(cfg, date), "") {
+        .Some(output) => {
+            forward_output(output)
+            if !exit_is_success(output.status) { return exit_code(output.status) }
+        },
+        .None => return 1,
+    }
+    let plans = proxmox_rsync_plans(cfg, date)
+    let i: u64 = 0
+    while i < plans.len() {
+        match run_plan(plans[i], "") {
+            .Some(output) => {
+                emit(output.stdout)
+                if i < 2 { emit_err(output.stderr) }
+                if !exit_is_success(output.status) { return exit_code(output.status) }
+            },
+            .None => return 1,
+        }
+        i += 1
+    }
+    emit(proxmox_complete_line(stamp))
+    match run_plan(proxmox_du_plan(cfg, date), "") {
+        .Some(output) => {
+            forward_output(output)
+            exit_code(output.status)
+        },
+        .None => 1,
+    }
+}
+
+priv fn audit_repo_info(workspace: str, rel: str) -> RepoInfo needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio,
+} {
+    let full = audit_path_for(workspace, rel)
+    let has_git = is_dir_path(join_path(full, ".git"))
+    let has_gitignore = is_file_path(join_path(full, ".gitignore"))
+    let branch: str = if has_git {
+        let cmd_plan: CmdPlan = plan(
+            "git",
+            [
+                "-C", full.clone(), "branch", "--show-current",
+            ],
+        )
+        match run_plan(cmd_plan, "") {
+            .Some(output) if exit_is_success(output.status) => output.stdout.trim().clone(),
+            _ => "(detached)",
+        }
+    } else {
+        "(no git)"
+    }
+    let remotes: str = if has_git {
+        let cmd_plan: CmdPlan = plan(
+            "git",
+            ["-C", full.clone(), "remote", "-v"],
+        )
+        match run_plan(cmd_plan, "") {
+            .Some(output) => parse_remotes_output(output.stdout),
+            .None => "none",
+        }
+    } else {
+        "none"
+    }
+    let dirty: str = if has_git {
+        let cmd_plan: CmdPlan = plan(
+            "git",
+            ["-C", full.clone(), "status", "--porcelain"],
+        )
+        match run_plan(cmd_plan, "") {
+            .Some(output) => std.text.show(count_porcelain_lines(output.stdout)),
+            .None => "N/A",
+        }
+    } else {
+        "N/A"
+    }
+    let size = parse_du_size(run_capture_stdout_ignore_status(
+        plan("du", ["-sh", full.clone()]),
+        "",
+    ))
+    make_repo_info(RepoRaw {
+        path: rel.clone(),
+        branch,
+        remotes,
+        dirty,
+        has_gitignore,
+        size,
+        repo_is_git: has_git,
+    })
+}
+
+priv fn run_audit_git_repos(args: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+} {
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+        emit(command_help(Command.AuditGitRepos))
+        return 0
+    }
+    let parsed = parse_audit_args(args)
+    let cfg = resolve_audit_config(
+        std.sys.Env.var("AUDIT_WORKSPACE"),
+        std.sys.Env.var("HOME"),
+    )
+    let rels = if parsed.discover {
+        let out = run_capture_stdout_ignore_status(audit_discover_plan(cfg.workspace), "")
+        parse_find_output(out, cfg.workspace)
+    } else {
+        audit_static_repos()
+    }
+    let infos = Vec.new<RepoInfo>()
+    for rel in rels {
+        infos.push(audit_repo_info(cfg.workspace, rel))
+    }
+    emit(render_audit(parsed, infos))
+    0
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+} {
+    let args = std.os.args()
+    let cli = parse_cli(args)
+    if cli.error is .Some(message) {
+        emit_err_line(message)
+        return 2
+    }
+    match cli.command {
+        .WarrenHealth => run_warren_health(cli.args),
+        .WarrenBackup => run_warren_backup(cli.args),
+        .WarrenDeploy => run_warren_deploy(cli.args),
+        .WarrenRestart => run_warren_restart(cli.args),
+        .WarrenWatchdog => run_warren_watchdog(cli.args),
+        .WarrenUpgradeUpstream => run_warren_upgrade_upstream(cli.args),
+        .Docktest => run_docktest(cli.args),
+        .EvalhDocker => run_evalh_docker(cli.args),
+        .BackupToProxmox => run_backup_to_proxmox(cli.args),
+        .AuditGitRepos => run_audit_git_repos(cli.args),
+        .Help => {
+            emit(USAGE)
+            0
+        },
+        .Version => {
+            emit(VERSION_LINE)
+            0
+        },
+        .Unknown => {
+            emit_err(USAGE)
+            2
+        },
+        .Missing => {
+            emit_err(USAGE)
+            2
+        },
+    }
+}

@@ -1,0 +1,111 @@
+/// Pure VM tests for CLI parsing and help.
+namespace fleet_sd_run
+
+test "defaults match the original sd-run flags" {
+    let options: Options = default_options()
+    assert options.agent == "pi-bridge"
+    assert options.provider == ""
+    assert options.model == ""
+    assert options.project == ""
+    assert options.max_cost_usd == "2"
+    assert options.prompt == ""
+    assert options.timeout == "1800"
+    assert options.wait
+    assert !options.dry_run
+    assert !options.reconcile
+    assert !options.apply
+    assert options.limit == "25"
+    assert options.seed == ""
+}
+
+test "empty args returns run defaults and help flags return help" {
+    match parse_cli([]) {
+        .Run { options } => assert options.seed == "" && options.agent == "pi-bridge",
+        _ => assert false,
+    }
+    assert parse_cli(["-h"]) is .Help
+    assert parse_cli(["--help"]) is .Help
+}
+
+test "all value and boolean flags parse in any order" {
+    let result: CliResult = parse_cli([
+        "ubuntu-295d",
+        "--agent", "pi",
+        "--provider", "bridge",
+        "--model", "deepseek-v4-flash",
+        "--project", "prj_custom",
+        "--max-cost-usd", "0.5",
+        "--prompt", "do it",
+        "--timeout", "60",
+        "--no-wait",
+        "--dry-run",
+        "--reconcile",
+        "--apply",
+        "--limit", "7",
+    ])
+    match result {
+        .Run { options } => {
+            assert options.seed == "ubuntu-295d"
+            assert options.agent == "pi"
+            assert options.provider == "bridge"
+            assert options.model == "deepseek-v4-flash"
+            assert options.project == "prj_custom"
+            assert options.max_cost_usd == "0.5"
+            assert options.prompt == "do it"
+            assert options.timeout == "60"
+            assert !options.wait
+            assert options.dry_run
+            assert options.reconcile
+            assert options.apply
+            assert options.limit == "7"
+        },
+        _ => assert false,
+    }
+}
+
+test "repeated flags and positionals take the last value" {
+    match parse_cli(["first", "--agent", "a", "second", "--agent", "b", "--project", "p1", "--project", "p2"]) {
+        .Run { options } => {
+            assert options.seed == "second"
+            assert options.agent == "b"
+            assert options.project == "p2"
+        },
+        _ => assert false,
+    }
+}
+
+test "value flags consume the next token even when it looks like a flag" {
+    match parse_cli(["--agent", "--dry-run", "ubuntu-1"]) {
+        .Run { options } => {
+            assert options.agent == "--dry-run"
+            assert options.seed == "ubuntu-1"
+            assert !options.dry_run
+        },
+        _ => assert false,
+    }
+}
+
+test "unknown flags and missing values report errors" {
+    match parse_cli(["ubuntu-1", "--bogus"]) {
+        .Error { message } => assert message == "unknown flag --bogus",
+        _ => assert false,
+    }
+    match parse_cli(["--agent"]) {
+        .Error { message } => assert message == "missing value for --agent",
+        _ => assert false,
+    }
+    match parse_cli(["--prompt"]) {
+        .Error { message } => assert message == "missing value for --prompt",
+        _ => assert false,
+    }
+}
+
+test "help text preserves usage examples and neutral env defaults" {
+    let text: str = help_text()
+    assert text.starts_with("sd-run — drive one seeds issue through warren, with closure (seed ubuntu-6ab8).\n")
+    assert text.contains("sd-run --reconcile [--apply] [--limit N]")
+    assert text.contains("sd-run ubuntu-295d --agent pi --max-cost-usd 0.5")
+    assert text.contains("WARREN_API_URL")
+    assert text.contains("$$HOME/warren/.env")
+    assert text.ends_with("\n")
+}

@@ -1,0 +1,423 @@
+/// Host wiring for `fleet_sd_run`: process calls, SQLite CLI queries, HTTP dispatch, logs.
+namespace fleet_sd_run
+
+priv enum HttpOutcome {
+    Response { body: str }
+    Error { message: str }
+}
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    let _: bool = std.sys.Stdio.write_out_or_broken_pipe(text) ?? false
+}
+
+priv fn emit_err(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn die(message: str) needs { std.sys.Stdio } {
+    emit_err("sd-run: $message")
+}
+
+priv fn exit_zero(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn run_capture(argv: Argv) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(argv.program)
+    for arg in argv.args {
+        std.sys.arg(mut cmd, arg)
+    }
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => .Some(out),
+        .Err(_) => .None,
+    }
+}
+
+priv fn run_ok(argv: Argv) -> bool needs { std.sys.Process } {
+    match run_capture(argv) {
+        .Some(out) => exit_zero(out.status),
+        .None => false,
+    }
+}
+
+priv fn sql_query(db: str, sql: str) -> Option<str> needs { std.sys.Process } {
+    let .Some(out) = run_capture(sqlite_argv(db, sql)) else { return .None }
+    .Some(strip_trailing_newlines(out.stdout))
+}
+
+priv fn sd_show_seed(seed: str) -> Option<str> needs { std.sys.Process } {
+    match run_capture(sd_show_argv(seed)) {
+        .Some(out) => if exit_zero(out.status) {
+            .Some(out.stdout)
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn wall_seconds() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+priv fn append_log(log_file: str, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    let dir: str = log_dirname(log_file)
+    let _made: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let line: str = format_log_entry(wall_seconds(), message)
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(log_file, std.sys.OpenHow.Append)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match opened {
+        .Some(fd) => {
+            defer std.sys.close_quiet(move fd)
+            let bytes: Vec<u8> = std.bytes.of_str(line)
+            let _ = try {
+                std.sys.Fs.write_all(fd, bytes.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn execute_http(base_url: str, token: str, body: str) -> HttpOutcome needs { http.Client } {
+    let url: str = base_url.clone()
+    url.push("/runs")
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+    let req: http.ClientRequest = try {
+        let cur: http.ClientRequest = req
+        cur = cur.with_header("Authorization", "Bearer $token")?
+        cur = cur.with_header("Content-Type", "application/json")?
+        cur
+    } catch {
+        e => return .Error { message: "${e}" },
+    }
+    let req: http.ClientRequest = req.with_json_body(body)
+    let req: http.ClientRequest = req.with_timeout(http.ClientTimeout { total_ms: 60_000u64 })
+    let result: Result<http.ClientResponse, http.ClientError> = try {
+        .Ok(http.Client.execute(req)?)
+    } catch {
+        e => .Err(e),
+    }
+    match result {
+        .Err(e) => .Error { message: "${e}" },
+        .Ok(resp) => {
+            let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+            .Response { body: strip_trailing_newlines(text) }
+        },
+    }
+}
+
+priv fn run_reconcile(options: Options, paths: Paths) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let .Some(limit) = parse_limit(options.limit) else {
+        emit("sd-run: no seed-linked PRs to reconcile\n")
+        return 0
+    }
+    let rows_text: str = sql_query(paths.db, reconcile_sql(limit)) ?? ""
+    let rows: Vec<ReconcileRow> = parse_reconcile_rows(rows_text)
+    if rows.len() == 0 {
+        emit("sd-run: no seed-linked PRs to reconcile\n")
+        return 0
+    }
+    emit(checking_header(rows.len()))
+    let acted: u64 = 0
+    for row in rows {
+        if row.seed.len() == 0 {
+            continue
+        }
+        let seed_out: Option<std.sys.Output> = run_capture(sd_show_argv(row.seed))
+        let status: Option<str> = match seed_out {
+            .Some(out) => parse_issue_status(out.stdout),
+            .None => .None,
+        }
+        let is_open: bool = match status {
+            .Some(value) => value == "open",
+            .None => false,
+        }
+        if !is_open {
+            continue
+        }
+        let gh_state: str = match run_capture(gh_pr_view_argv(row.pr)) {
+            .Some(out) => strip_trailing_newlines(out.stdout),
+            .None => "",
+        }
+        match reconcile_action(row.seed, row.pr, status, gh_state, options.apply) {
+            .Skip => (),
+            .WouldClose { seed, pr, merged_detail } => {
+                emit(format_would_close_line(seed, pr, merged_detail))
+                acted += 1
+            },
+            .Close { seed, pr } => {
+                if run_ok(sd_close_argv(seed, pr)) {
+                    emit(format_closed_line(seed, pr))
+                } else {
+                    emit_err(format_close_failed_line(seed))
+                }
+                acted += 1
+            },
+        }
+    }
+    emit(reconcile_footer(acted, options.apply))
+    0
+}
+
+priv fn run_dispatch(options: Options, paths: Paths) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, http.Client } {
+    if options.seed.len() == 0 {
+        die("usage: sd-run <seed-id> [...]  |  sd-run --reconcile [--apply]")
+        return 1
+    }
+    let seed_json: str = match sd_show_seed(options.seed) {
+        .Some(json) => json,
+        .None => {
+            die("unknown seed ${options.seed}")
+            return 1
+        },
+    }
+    let seed: Seed = match parse_seed(seed_json) {
+        .Some(parsed) => parsed,
+        .None => {
+            die("could not read seed ${options.seed}")
+            return 1
+        },
+    }
+    if seed.title.len() == 0 {
+        die("could not read seed ${options.seed}")
+        return 1
+    }
+    match status_admission_error(options.seed, seed.status) {
+        .Some(message) => {
+            die(message)
+            return 1
+        },
+        .None => (),
+    }
+    let live_runs: str = sql_query(paths.db, live_runs_sql(options.seed)) ?? ""
+    match live_run_error(options.seed, live_runs) {
+        .Some(message) => {
+            die(message)
+            return 1
+        },
+        .None => (),
+    }
+    let open_pr: str = sql_query(paths.db, open_pr_sql(options.seed)) ?? ""
+    match unmerged_pr_error(options.seed, open_pr) {
+        .Some(message) => {
+            die(message)
+            return 1
+        },
+        .None => (),
+    }
+    let pr_search: str = match run_capture(gh_search_prs_argv(options.seed)) {
+        .Some(out) => strip_trailing_newlines(out.stdout),
+        .None => "",
+    }
+    match pr_search_error(options.seed, pr_search) {
+        .Some(message) => {
+            die(message)
+            return 1
+        },
+        .None => (),
+    }
+    let project_override: Option<str> = if options.project.len() > 0 {
+        .Some(options.project.clone())
+    } else {
+        .None
+    }
+    let .Some(project) = resolve_project(options.seed, project_override) else {
+        die("no project mapped for ${options.seed} — pass --project prj_xxx")
+        return 1
+    }
+    let prompt: str = match compose_prompt(seed, options.prompt) {
+        .Some(value) => value,
+        .None => {
+            die("could not compose a prompt for ${options.seed}")
+            return 1
+        },
+    }
+    emit(format_dispatch_header(HeaderInfo {
+        seed: options.seed.clone(),
+        title: display_title(seed.title),
+        project: project.clone(),
+        agent: options.agent.clone(),
+        max_cost_raw: options.max_cost_usd.clone(),
+    }))
+    if options.dry_run {
+        emit(format_dry_run_preview(prompt))
+        return 0
+    }
+    if !fs_exists(paths.env_file) {
+        die("missing ${paths.env_file}")
+        return 1
+    }
+    let token_text: str = read_text_opt(paths.env_file) ?? ""
+    let token: str = parse_warren_token(token_text) ?? ""
+    if token.len() == 0 {
+        die("no WARREN_API_TOKEN in ${paths.env_file}")
+        return 1
+    }
+    let body: str = match build_dispatch_payload(DispatchInput {
+        agent: options.agent.clone(),
+        project: project.clone(),
+        prompt: prompt.clone(),
+        seed: options.seed.clone(),
+        max_cost_raw: options.max_cost_usd.clone(),
+        provider_override: options.provider.clone(),
+        model_override: options.model.clone(),
+    }) {
+        .Ok(encoded) => encoded,
+        .Err(PayloadError.InvalidCost { raw }) => {
+            die("invalid --max-cost-usd value: $raw")
+            return 1
+        },
+    }
+    let response_body: str = match execute_http(paths.api_url, token, body) {
+        .Response { body: text } => text,
+        .Error { message } => {
+            die("dispatch request failed: $message")
+            return 1
+        },
+    }
+    let run_id: str = match parse_run_id(response_body) {
+        .Some(value) => value,
+        .None => {
+            die("no run id in response: ${head_bytes(response_body, 300)}")
+            return 1
+        },
+    }
+    emit("run      : $run_id\n")
+    append_log(
+        paths.log_file,
+        dispatch_log_message(DispatchLogInfo {
+            seed: options.seed.clone(),
+            run_id: run_id.clone(),
+            agent: options.agent.clone(),
+            project: project.clone(),
+            max_cost_raw: options.max_cost_usd.clone(),
+        }),
+    )
+    if !options.wait {
+        emit(format_no_wait_line(run_id))
+        return 0
+    }
+    let timeout_secs: u64 = match parse_timeout(options.timeout) {
+        .Some(value) => value,
+        .None => {
+            die("invalid --timeout value: ${options.timeout}")
+            return 1
+        },
+    }
+    let deadline: i64 = wall_seconds() + timeout_secs.to_i64()
+    let final_state: str = loop {
+        let current: str = sql_query(paths.db, run_state_sql(run_id)) ?? ""
+        if current == "succeeded" || current == "failed" || current == "cancelled" {
+            break current
+        }
+        if wall_seconds() >= deadline {
+            emit(format_timeout_line(options.timeout, current))
+            break "timeout"
+        }
+        std.time.sleep(std.time.seconds(15))
+    }
+    let pr_url: str = sql_query(paths.db, run_pr_url_sql(run_id)) ?? ""
+    let reason: str = sql_query(paths.db, run_reason_sql(run_id)) ?? ""
+    emit(format_outcome_line(final_state, reason, pr_url))
+    append_log(
+        paths.log_file,
+        outcome_log_message(OutcomeLogInfo {
+            seed: options.seed.clone(),
+            run_id: run_id.clone(),
+            state: final_state.clone(),
+            reason: reason.clone(),
+            pr_url: pr_url.clone(),
+        }),
+    )
+    if final_state == "succeeded" {
+        let record: PassRecord = PassRecord {
+            seed: options.seed.clone(),
+            run_id: run_id.clone(),
+            agent: options.agent.clone(),
+            project: project.clone(),
+            pr_url: pr_url.clone(),
+        }
+        let _: Option<std.sys.Output> = run_capture(ml_task_log_pass_argv(record))
+        emit(format_succeeded_recorded_line())
+        0
+    } else {
+        let record: FailRecord = FailRecord {
+            seed: options.seed.clone(),
+            run_id: run_id.clone(),
+            agent: options.agent.clone(),
+            project: project.clone(),
+            state: final_state.clone(),
+            reason: reason.clone(),
+        }
+        let _: Option<std.sys.Output> = run_capture(ml_task_log_fail_argv(record))
+        let _: Option<std.sys.Output> = run_capture(ml_patterns_fail_argv(record))
+        emit(format_failed_recorded_line(run_id))
+        1
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    std.sys.Process.ignore_sigpipe()
+    let args: Vec<str> = std.os.args()
+    match parse_cli(args.view_of()) {
+        .Help => {
+            emit(help_text())
+            0
+        },
+        .Error { message } => {
+            die(message)
+            1
+        },
+        .Run { options } => {
+            let paths: Paths = resolve_paths(
+                std.sys.Env.var("WARREN_API_URL"),
+                std.sys.Env.var("WARREN_ENV_FILE"),
+                std.sys.Env.var("WARREN_DB"),
+                std.sys.Env.var("SD_RUN_LOG"),
+                std.sys.Env.var("SD_RUN_REPO"),
+                std.sys.Env.var("HOME"),
+            )
+            if options.reconcile {
+                run_reconcile(options, paths)
+            } else {
+                let config: http.ClientFetchConfig = http.ClientFetchConfig {
+                    allow_http: true,
+                    allow_private_ips: true,
+                }
+                provide { http.DnsLookup, http.ClientFetch(config) } {
+                    run_dispatch(options, paths)
+                }
+            }
+        },
+    }
+}

@@ -1,0 +1,646 @@
+namespace fleet_ops_shell
+
+pub const DEFAULT_WARREN_DB: str = "/var/lib/docker/volumes/warren_warren_data/_data/warren.db"
+pub const DEFAULT_TOPIC_ARN: str = "arn:aws:sns:us-east-1:111242152784:system-alerts"
+pub const DEFAULT_HEALTH_STATE: str = ".local/state/warren-health.state"
+pub const DEFAULT_HEALTH_LOG: str = "logs/warren-health.log"
+
+pub struct HealthEnvRaw {
+    pub home: Option<str> = .None
+    pub warren_db: Option<str> = .None
+    pub warren_container: Option<str> = .None
+    pub warren_health_state: Option<str> = .None
+    pub warren_health_log: Option<str> = .None
+    pub warren_health_topic: Option<str> = .None
+    pub aws_region: Option<str> = .None
+    pub window_min: Option<str> = .None
+    pub ns_threshold: Option<str> = .None
+    pub fail_ratio_threshold: Option<str> = .None
+    pub fail_min_runs: Option<str> = .None
+    pub stuck_min: Option<str> = .None
+}
+
+pub struct HealthEnv {
+    pub db: str
+    pub container: str
+    pub state_file: str
+    pub log_file: str
+    pub topic_arn: str
+    pub aws_region: str
+    pub window_min: u64
+    pub ns_threshold: u64
+    pub fail_ratio_threshold_text: str
+    pub fail_ratio_threshold: f64
+    pub fail_min_runs: u64
+    pub stuck_min: u64
+}
+
+pub struct HealthArgs {
+    pub window_min_override: Option<u64>
+    pub dry_run: bool
+    pub quiet: bool
+    pub self_test: bool
+    pub help: bool
+    pub error: Option<str>
+}
+
+pub fn default_health_args() -> HealthArgs {
+    HealthArgs {
+        window_min_override: .None,
+        dry_run: false,
+        quiet: false,
+        self_test: false,
+        help: false,
+        error: .None,
+    }
+}
+
+pub fn parse_health_args(args: [str]) -> HealthArgs {
+    let out = default_health_args()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--window-min" {
+            if i + 1 >= args.len() {
+                out.error = .Some("--window-min requires a value")
+                return out
+            }
+            let raw: str = args[i + 1].clone()
+            match parse_u64_option(raw) {
+                .Some(value) => out.window_min_override = .Some(value),
+                .None => {
+                    out.error = .Some("--window-min expects a non-negative integer, got: $raw")
+                    return out
+                },
+            }
+            i += 1
+        } else if arg == "--dry-run" {
+            out.dry_run = true
+        } else if arg == "--quiet" {
+            out.quiet = true
+        } else if arg == "--self-test" {
+            out.self_test = true
+        } else if arg == "-h" || arg == "--help" {
+            out.help = true
+            return out
+        } else {
+            out.error = .Some("warren-health: unknown arg $arg")
+            return out
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn env_u64(value: Option<str>, fallback: u64) -> u64 {
+    match value {
+        .Some(text) => parse_u64_option(text) ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn env_text_or(value: Option<str>, fallback: str) -> str {
+    match value {
+        .Some(text) if text.len() > 0 => text.clone(),
+        _ => fallback.clone(),
+    }
+}
+
+pub fn resolve_health_env(raw: HealthEnvRaw, args: HealthArgs) -> HealthEnv {
+    let home = home_or(raw.home, "/tmp")
+    let ratio_text = env_text_or(raw.fail_ratio_threshold, "0.8").trim().clone()
+    let ratio = parse_f64_option(ratio_text) ?? 0.8
+    let window_from_env = env_u64(raw.window_min, 60)
+    let window = args.window_min_override ?? window_from_env
+    HealthEnv {
+        db: env_text_or(raw.warren_db, DEFAULT_WARREN_DB),
+        container: env_text_or(raw.warren_container, "warren"),
+        state_file: env_text_or(raw.warren_health_state, join_path(home, DEFAULT_HEALTH_STATE)),
+        log_file: env_text_or(raw.warren_health_log, join_path(home, DEFAULT_HEALTH_LOG)),
+        topic_arn: env_text_or(raw.warren_health_topic, DEFAULT_TOPIC_ARN),
+        aws_region: env_text_or(raw.aws_region, "us-east-1"),
+        window_min: window,
+        ns_threshold: env_u64(raw.ns_threshold, 5),
+        fail_ratio_threshold_text: ratio_text,
+        fail_ratio_threshold: ratio,
+        fail_min_runs: env_u64(raw.fail_min_runs, 5),
+        stuck_min: env_u64(raw.stuck_min, 45),
+    }
+}
+
+pub fn health_metrics_query(window_min: u64) -> str {
+    "select count(*), sum(case when state='succeeded' then 1 else 0 end), sum(case when state='failed' then 1 else 0 end), sum(case when failure_reason='never_started' then 1 else 0 end) from runs where julianday(coalesce(started_at, datetime(created_at/1000,'unixepoch'))) > julianday('now','-${window_min} minutes');"
+}
+
+pub fn health_reasons_query(window_min: u64) -> str {
+    "select failure_reason || '=' || count(*) from runs where state='failed' and julianday(coalesce(started_at, datetime(created_at/1000,'unixepoch'))) > julianday('now','-${window_min} minutes') group by failure_reason order by count(*) desc limit 5;"
+}
+
+pub fn health_stuck_query(stuck_min: u64) -> str {
+    "select id from runs where state in ('queued','running') and julianday(coalesce(started_at, datetime(created_at/1000,'unixepoch'))) < julianday('now','-${stuck_min} minutes') limit 10;"
+}
+
+pub fn health_projects_query() -> str {
+    "select id || '|' || coalesce(git_url,'') from projects where git_url like '%github.com%';"
+}
+
+pub fn health_triggers_query() -> str {
+    "select project_id || '|' || trigger_id || '|' || coalesce(next_fire_at,'') || '|' || coalesce(last_fired_at,'') from triggers;"
+}
+
+pub fn sqlite_query_plan(db: str, sql: str) -> CmdPlan {
+    let args: Vec<str> = ["-n", "sqlite3", "-readonly", db.clone(), sql.clone()]
+    plan("sudo", args)
+}
+
+pub fn docker_trigger_grep_plan(container: str, owner_repo: str) -> CmdPlan {
+    let path = "/data/projects/${owner_repo}/.warren/triggers.yaml"
+    let args: Vec<str> = [
+        "-n", "docker", "exec", container.clone(), "sh", "-lc",
+        "grep -E '^\\s*-\\s*id:' ${path} 2>/dev/null | sed -E 's/.*id:\\s*//'",
+    ]
+    plan("sudo", args)
+}
+
+pub struct HealthMetrics {
+    pub started: u64
+    pub ok: u64
+    pub failed: u64
+    pub never_started: u64
+    pub ratio: str
+    pub reasons: Vec<str>
+    pub reason_lines: Vec<str>
+}
+
+pub fn parse_metrics_output(text: str, reasons_text: str) -> HealthMetrics {
+    let fields = split_ws(text.replace("|", " "))
+    let started = if fields.len() > 0 { n0(fields[0]) } else { 0 }
+    let ok = if fields.len() > 1 { n0(fields[1]) } else { 0 }
+    let failed = if fields.len() > 2 { n0(fields[2]) } else { 0 }
+    let never = if fields.len() > 3 { n0(fields[3]) } else { 0 }
+    let ratio = ratio2(failed, started)
+    let reason_lines = Vec.new<str>()
+    for line in reasons_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() > 0 {
+            reason_lines.push(trimmed.clone())
+        }
+    }
+    let tokens = split_ws(reasons_text)
+    HealthMetrics {
+        started,
+        ok,
+        failed,
+        never_started: never,
+        ratio,
+        reasons: tokens,
+        reason_lines,
+    }
+}
+
+pub fn parse_line_list(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() > 0 {
+            out.push(trimmed.clone())
+        }
+    }
+    out
+}
+
+pub fn parse_stuck_ids(text: str) -> Vec<str> {
+    parse_line_list(text)
+}
+
+/// Extract values from `triggers.yaml` lines matching `^\s*-\s*id:\s*(.*)$`.
+pub fn parse_trigger_ids(yaml_text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in yaml_text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("-") { continue }
+        let after_dash: view str = trimmed[1..]
+        let rest = after_dash.trim()
+        if !rest.starts_with("id:") { continue }
+        let value = rest[3..].trim()
+        if value.len() > 0 {
+            out.push(value.clone())
+        }
+    }
+    out
+}
+
+/// `sed -E 's#.*github\\.com[:/]##; s#\\.git$##'` for project git URLs.
+pub fn owner_repo_from_git_url(url: str) -> str {
+    let marker = "github.com"
+    let tail: str = ""
+    match index_of(url, marker) {
+        .Some(at) => {
+            let pos = at + marker.len()
+            if pos < url.len() {
+                let sep = url.byte(pos)
+                if sep == ':' || sep == '/' {
+                    pos += 1
+                }
+            }
+            tail = url[pos..].clone()
+        },
+        .None => {
+            tail = url.clone()
+        },
+    }
+    if tail.ends_with(".git") {
+        let n = tail.len() - 4
+        tail = tail[0..n].clone()
+    }
+    tail
+}
+
+pub struct ConfiguredProject {
+    pub project_id: str
+    pub owner_repo: str
+    pub trigger_ids: Vec<str>
+}
+
+pub fn configured_entries(projects: [ConfiguredProject]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for project in projects {
+        for tid in project.trigger_ids {
+            out.push("${project.project_id}:${tid}")
+        }
+    }
+    out
+}
+
+pub struct TriggerRow {
+    pub project_id: str
+    pub trigger_id: str
+    pub next_fire_at: str
+    pub last_fired_at: str
+}
+
+pub fn parse_project_rows(text: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 { continue }
+        match index_of(trimmed, "|") {
+            .Some(at) => {
+                let pid = trimmed[0..at].clone()
+                let url = trimmed[at + 1..].clone()
+                if url.len() > 0 {
+                    out.push((pid, url))
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn parse_trigger_rows(text: str) -> Vec<TriggerRow> {
+    let out = Vec.new<TriggerRow>()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 { continue }
+        let parts = trimmed.split("|")
+        if parts.len() < 3 { continue }
+        let pid = parts[0].trim().clone()
+        let tid = parts[1].trim().clone()
+        let next_fire = parts[2].trim().clone()
+        let last_fire = if parts.len() > 3 { parts[3].trim().clone() } else { "" }
+        if tid.len() > 0 {
+            out.push(TriggerRow {
+                project_id: pid,
+                trigger_id: tid,
+                next_fire_at: next_fire,
+                last_fired_at: last_fire,
+            })
+        }
+    }
+    out
+}
+
+/// Parse a timestamp like `date -u -d` for common sqlite/RFC3339 forms.
+/// Returns 0 on malformed input, matching the original `|| echo 0`.
+pub fn parse_timestamp_seconds(text: str) -> i64 {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 { return 0 }
+    let normalized: str = if trimmed.contains("T") {
+        trimmed.clone()
+    } else if trimmed.contains(" ") {
+        let replaced = trimmed.replace(" ", "T")
+        replaced.push("Z")
+        replaced
+    } else {
+        return 0
+    }
+    let parsed: Option<std.time.Timestamp> = try {
+        .Some(std.time.parse_rfc3339(normalized)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(ts) => ts.ns / 1_000_000_000,
+        .None => 0,
+    }
+}
+
+pub fn parse_next_fire_seconds(text: str) -> i64 {
+    parse_timestamp_seconds(text)
+}
+
+pub struct TriggerHealth {
+    pub overdue_conf: Vec<str>
+    pub overdue_ids: Vec<str>
+    pub unscheduled: Vec<str>
+    pub stale_rows: Vec<str>
+    pub overdue_count: u64
+    pub unscheduled_count: u64
+    pub stale_count: u64
+}
+
+pub fn classify_triggers(configured: Vec<str>, rows: Vec<TriggerRow>, now_seconds: i64) -> TriggerHealth {
+    let overdue = Vec.new<str>()
+    let unscheduled = Vec.new<str>()
+    let stale = Vec.new<str>()
+    let configured_copy = configured.clone()
+    for row in rows {
+        let key = "${row.project_id}:${row.trigger_id}"
+        if configured_copy.contains(key) {
+            if row.next_fire_at.len() > 0 &&
+                parse_next_fire_seconds(row.next_fire_at) < now_seconds {
+                overdue.push("${key}(next=${row.next_fire_at})")
+            }
+        } else {
+            stale.push(key)
+        }
+    }
+    let row_keys = Vec.new<str>()
+    for row in rows {
+        row_keys.push("${row.project_id}:${row.trigger_id}")
+    }
+    for entry in configured {
+        if !row_keys.contains(entry) {
+            unscheduled.push(entry.clone())
+        }
+    }
+    let overdue_count = overdue.len()
+    let unscheduled_count = unscheduled.len()
+    let stale_count = stale.len()
+    TriggerHealth {
+        overdue_conf: overdue.clone(),
+        overdue_ids: overdue,
+        unscheduled,
+        stale_rows: stale,
+        overdue_count,
+        unscheduled_count,
+        stale_count,
+    }
+}
+
+pub fn evaluate_conditions(metrics: HealthMetrics, stuck_count: u64, triggers: TriggerHealth, env: HealthEnv) -> Vec<str> {
+    let out = Vec.new<str>()
+    if metrics.never_started >= env.ns_threshold {
+        out.push("never_started")
+    }
+    if metrics.started >= env.fail_min_runs {
+        if (metrics.failed.to_f64() / metrics.started.to_f64()) >= env.fail_ratio_threshold {
+            out.push("failure_ratio")
+        }
+    }
+    if stuck_count > 0 {
+        out.push("stuck_runs")
+    }
+    if triggers.overdue_count > 0 {
+        out.push("overdue_configured_triggers")
+    }
+    if triggers.unscheduled_count > 0 {
+        out.push("unscheduled_configured_triggers")
+    }
+    out
+}
+
+pub fn parse_active_state(text: str) -> Vec<str> {
+    split_ws(text)
+}
+
+pub struct ConditionDelta {
+    pub added: Vec<str>
+    pub cleared: Vec<str>
+}
+
+pub fn condition_delta(previous: Vec<str>, active: Vec<str>) -> ConditionDelta {
+    let added = Vec.new<str>()
+    let cleared = Vec.new<str>()
+    for c in active {
+        if !previous.contains(c) {
+            added.push(c.clone())
+        }
+    }
+    for c in previous {
+        if !active.contains(c) {
+            cleared.push(c.clone())
+        }
+    }
+    ConditionDelta { added, cleared }
+}
+
+pub fn reasons_display(reasons: Vec<str>) -> str {
+    let out: str = ""
+    for reason in reasons {
+        out.push(reason)
+        out.push(" ")
+    }
+    out
+}
+
+pub fn summary_line(env: HealthEnv, metrics: HealthMetrics, stuck_count: u64, triggers: TriggerHealth, reasons_display_text: str) -> str {
+    let out: str = "warren ${env.window_min}m: started=${metrics.started} ok=${metrics.ok} failed=${metrics.failed} ratio=${metrics.ratio} never_started=${metrics.never_started} stuck=${stuck_count} overdue=${triggers.overdue_count} unscheduled=${triggers.unscheduled_count} stale_trigger_rows=${triggers.stale_count}"
+    if reasons_display_text.len() > 0 {
+        out.push(" | ")
+        out.push(reasons_display_text)
+    }
+    out
+}
+
+pub fn utc_now_text(ts: std.time.Timestamp) -> str {
+    let dt = std.time.utc(ts)
+    std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%SZ")
+}
+
+pub fn compact_utc_text(ts: std.time.Timestamp) -> str {
+    let dt = std.time.utc(ts)
+    std.time.format_civil(dt, "%Y%m%dT%H%M%SZ")
+}
+
+priv fn date_utc_text(ts: std.time.Timestamp) -> str {
+    let dt = std.time.utc(ts)
+    std.time.format_civil(dt, "%Y-%m-%d")
+}
+
+pub fn self_test_message(now_text: str) -> str {
+    "warren-health self-test at ${now_text}: the alert path (SNS system-alerts -> system-sns-telegram -> Telegram) is wired. No breach; delivery check from fleet-ops-shell warren-health."
+}
+
+pub struct PublishSpec {
+    pub aws_region: str
+    pub topic_arn: str
+    pub subject: str
+    pub message: str
+}
+
+pub fn publish_plan(spec: PublishSpec) -> CmdPlan {
+    let args: Vec<str> = [
+        "sns", "publish",
+        "--region", spec.aws_region.clone(),
+        "--topic-arn", spec.topic_arn.clone(),
+        "--subject", spec.subject.clone(),
+        "--message", spec.message.clone(),
+    ]
+    plan("aws", args)
+}
+
+pub fn alert_subject(added: Vec<str>) -> str {
+    let out: str = "warren health: "
+    out.push(join_vec_space(added))
+    out
+}
+
+fn prefixed_list(items: Vec<str>) -> str {
+    let out: str = ""
+    for item in items {
+        out.push(" ")
+        out.push(item)
+    }
+    out
+}
+
+fn display_or_none(text: str) -> str {
+    if text.len() == 0 { "none" } else { text.clone() }
+}
+
+pub fn breach_message(now_text: str, added: Vec<str>, summary: str, reasons_text: str, stuck_ids: Vec<str>, triggers: TriggerHealth, env: HealthEnv) -> str {
+    let out: str = "warren run-health breach at ${now_text}\n\ntriggered:${prefixed_list(added)}\n\n${summary}\n\nrecent failure reasons: ${display_or_none(reasons_text)}\nstuck run ids: ${display_or_none(join_vec_space(stuck_ids))}\noverdue configured triggers: "
+    if triggers.overdue_conf.len() == 0 {
+        out.push("none")
+    } else {
+        out.push(" ")
+        out.push(join_vec_space(triggers.overdue_conf))
+    }
+    out.push("\nconfigured but unscheduled:")
+    if triggers.unscheduled.len() == 0 {
+        out.push(" none")
+    } else {
+        out.push(prefixed_list(triggers.unscheduled))
+    }
+    out.push("\n\nthresholds: never_started>=${env.ns_threshold}, failure_ratio>=${env.fail_ratio_threshold_text} over >=${env.fail_min_runs} runs, stuck>${env.stuck_min}m")
+    out
+}
+
+pub fn recovery_message(now_text: str, cleared: Vec<str>, summary: str) -> str {
+    "warren run-health recovered at ${now_text}\n\ncleared:${prefixed_list(cleared)}\n\n${summary}"
+}
+
+pub fn active_state_text(active: Vec<str>) -> str {
+    let out: str = join_vec_space(active)
+    out.push("\n")
+    out
+}
+
+pub fn json_log_path(log_file: str) -> str {
+    if log_file.ends_with(".log") {
+        let n = log_file.len() - 4
+        let out: str = log_file[0..n].clone()
+        out.push(".json")
+        out
+    } else {
+        let out: str = log_file.clone()
+        out.push(".json")
+        out
+    }
+}
+
+fn json_escape(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else {
+            let start = i
+            let next = i + 1
+            if b < 0x80 {
+                out.push(text[start..next].clone())
+            } else {
+                let j = next
+                while j < text.len() && !text.is_char_boundary(j) {
+                    j += 1
+                }
+                out.push(text[start..j].clone())
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn json_string_array(mut out: str, indent: str, key: str, items: Vec<str>, last: bool) {
+    out.push("${indent}\"${key}\": ")
+    if items.len() == 0 {
+        out.push("[]")
+    } else {
+        out.push("[\n")
+        let i: u64 = 0
+        while i < items.len() {
+            out.push("${indent}  \"${json_escape(items[i])}\"")
+            if i + 1 < items.len() { out.push(",") }
+            out.push("\n")
+            i += 1
+        }
+        out.push("${indent}]")
+    }
+    if !last { out.push(",") }
+    out.push("\n")
+}
+
+pub struct HealthSnapshot {
+    pub now_text: str
+    pub env: HealthEnv
+    pub metrics: HealthMetrics
+    pub stuck_count: u64
+    pub triggers: TriggerHealth
+    pub active: Vec<str>
+}
+
+pub fn snapshot_json(snap: HealthSnapshot) -> str {
+    let out: str = "{\n"
+    out.push("  \"checked_at\": \"${json_escape(snap.now_text)}\",\n")
+    out.push("  \"window_minutes\": ${snap.env.window_min},\n")
+    out.push("  \"runs_started\": ${snap.metrics.started},\n")
+    out.push("  \"runs_succeeded\": ${snap.metrics.ok},\n")
+    out.push("  \"runs_failed\": ${snap.metrics.failed},\n")
+    out.push("  \"failure_ratio\": ${json_float_from_ratio(snap.metrics.ratio)},\n")
+    out.push("  \"never_started\": ${snap.metrics.never_started},\n")
+    out.push("  \"stuck_runs\": ${snap.stuck_count},\n")
+    out.push("  \"overdue_configured_triggers\": ${snap.triggers.overdue_count},\n")
+    out.push("  \"unscheduled_configured_triggers\": ${snap.triggers.unscheduled_count},\n")
+    out.push("  \"stale_trigger_rows\": ${snap.triggers.stale_count},\n")
+    json_string_array(mut out, "  ", "failure_reasons", snap.metrics.reasons, false)
+    json_string_array(mut out, "  ", "overdue_ids", snap.triggers.overdue_ids, false)
+    json_string_array(mut out, "  ", "unscheduled_ids", snap.triggers.unscheduled, false)
+    json_string_array(mut out, "  ", "active_conditions", snap.active, true)
+    out.push("}\n")
+    out
+}

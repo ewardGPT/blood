@@ -1,0 +1,139 @@
+/// Configuration, env-file token parsing and seed-to-project mapping.
+namespace fleet_sd_run
+
+pub const DEFAULT_WARREN_API_URL: str = "http://127.0.0.1:8084"
+pub const DEFAULT_AGENT: str = "pi-bridge"
+pub const DEFAULT_MAX_COST: str = "2"
+pub const DEFAULT_TIMEOUT: str = "1800"
+pub const DEFAULT_LIMIT: str = "25"
+pub const DEFAULT_ENV_REL: str = "warren/.env"
+pub const DEFAULT_DB_REL: str = "warren/data/warren.db"
+pub const DEFAULT_LOG_REL: str = "logs/sd-run.log"
+
+@derive(Eq, Show)
+pub struct Paths {
+    pub api_url: str
+    pub env_file: str
+    pub db: str
+    pub log_file: str
+    pub repo_root: str
+}
+
+priv fn non_empty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => if text.len() == 0 { .None } else { .Some(text.clone()) },
+        .None => .None,
+    }
+}
+
+pub fn resolve_value(override: Option<str>, fallback: str) -> str {
+    match non_empty(override) {
+        .Some(text) => text,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn home_path(override: Option<str>, home: Option<str>, relative: str) -> str {
+    match non_empty(override) {
+        .Some(path) => path,
+        .None => match non_empty(home) {
+            .Some(home_dir) => std.path.join(home_dir, relative),
+            .None => relative.clone(),
+        },
+    }
+}
+
+/// Resolves `WARREN_API_URL`, `WARREN_ENV_FILE`, `WARREN_DB`, `SD_RUN_LOG` and
+/// `SD_RUN_REPO`; unset or empty values fall back to neutral paths under `$HOME`.
+pub fn resolve_paths(
+    api_url: Option<str>,
+    env_file: Option<str>,
+    db: Option<str>,
+    log_file: Option<str>,
+    repo_root: Option<str>,
+    home: Option<str>,
+) -> Paths {
+    let root: str = resolve_value(repo_root, match non_empty(home) {
+        .Some(dir) => dir,
+        .None => ".",
+    })
+    Paths {
+        api_url: resolve_value(api_url, DEFAULT_WARREN_API_URL),
+        env_file: home_path(env_file, home, DEFAULT_ENV_REL),
+        db: home_path(db, home, DEFAULT_DB_REL),
+        log_file: home_path(log_file, home, DEFAULT_LOG_REL),
+        repo_root: root,
+    }
+}
+
+/// Reads the first line starting exactly with `WARREN_API_TOKEN=`, takes the text after
+/// the first `=`, and removes every single and double quote (matching the original
+/// `grep -m1 | cut -d= -f2- | tr -d '"'"'"'`).
+pub fn parse_warren_token(text: str) -> Option<str> {
+    for line in text.lines() {
+        if line.starts_with("WARREN_API_TOKEN=") {
+            let raw: str = line[17..].clone()
+            let no_single: str = raw.replace("'", "")
+            let no_quotes: str = no_single.replace("\"", "")
+            return .Some(no_quotes)
+        }
+    }
+    .None
+}
+
+/// Seed-id prefix to Warren project id. Unknown prefixes need an explicit `--project`.
+pub fn project_for_seed(seed: str) -> Option<str> {
+    if seed.starts_with("ubuntu-") {
+        .Some("prj_ypk3x2nzztdd")
+    } else if seed.starts_with("robinhood-") || seed.starts_with("quant-") {
+        .Some("prj_8nh1jacrrqd6")
+    } else if seed.starts_with("trading-") || seed.starts_with("research-") {
+        .Some("prj_fas654qr2r68")
+    } else if seed.starts_with("openclaw-") {
+        .Some("prj_dt10wfqwgr66")
+    } else if seed.starts_with("agentic-") || seed.starts_with("spam-") || seed.starts_with("inbox-") {
+        .Some("prj_r7qfr4a924y0")
+    } else if seed.starts_with("nexusgate-") || seed.starts_with("ng-") {
+        .Some("prj_qv4y5mckxzfq")
+    } else if seed.starts_with("warren-") {
+        .Some("prj_j0skmpa5caac")
+    } else {
+        .None
+    }
+}
+
+pub fn resolve_project(seed: str, override_project: Option<str>) -> Option<str> {
+    match non_empty(override_project) {
+        .Some(project) => .Some(project),
+        .None => project_for_seed(seed),
+    }
+}
+
+/// POSIX `dirname` for the log path (`a.log` -> `.`, `/a.log` -> `/`, `/a/b` -> `/a`).
+pub fn log_dirname(path: str) -> str {
+    if path.len() == 0 {
+        return "."
+    }
+    let end: u64 = path.len()
+    while end > 0 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return "/"
+    }
+    let cut: u64 = std.u64.MAX
+    let i: u64 = 0
+    while i < end {
+        if path.byte(i) == '/' {
+            cut = i
+        }
+        i += 1
+    }
+    if cut == std.u64.MAX {
+        "."
+    } else if cut == 0 {
+        "/"
+    } else {
+        path[0..cut].clone()
+    }
+}

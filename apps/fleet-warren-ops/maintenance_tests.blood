@@ -16,7 +16,7 @@ test "retention_code_for embeds the configured db path and bounded SQL loop" {
     assert custom.contains("sqlite3.connect(\"/tmp/a'b.db\")")
 }
 
-test "container_python_argv passes code via python3 -c" {
+test "container_python_argv passes code via python3 code arg" {
     let argv = container_python_argv("warren-test", "print(1)\n")
     assert argv.len() == 5
     assert argv[0] == "exec"

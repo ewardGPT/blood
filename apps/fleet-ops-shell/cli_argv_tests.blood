@@ -1,0 +1,237 @@
+namespace fleet_ops_shell
+
+test "cli maps subcommands and aliases" {
+    assert parse_cli(["warren-health", "--dry-run"]).command is .WarrenHealth
+    assert parse_cli(["warren-backup.sh"]).command is .WarrenBackup
+    assert parse_cli(["warren-deploy"]).command is .WarrenDeploy
+    assert parse_cli(["warren-restart", "--dry-run"]).command is .WarrenRestart
+    assert parse_cli(["warren-watchdog"]).command is .WarrenWatchdog
+    assert parse_cli(["warren-upgrade-upstream", "v1"]).command is .WarrenUpgradeUpstream
+    assert parse_cli(["docktest.sh", "/tmp/p"]).command is .Docktest
+    assert parse_cli(["evalh-docker.sh", "/tmp/e"]).command is .EvalhDocker
+    assert parse_cli(["backup_to_proxmox.sh"]).command is .BackupToProxmox
+    assert parse_cli(["audit_git_repos.sh", "--json"]).command is .AuditGitRepos
+}
+
+test "cli forwards args and reports unknown or missing" {
+    let cli = parse_cli(["warren-health", "--quiet", "--window-min", "15"])
+    assert cli.args.len() == 3
+    assert cli.args[0] == "--quiet"
+    assert cli.args[2] == "15"
+    assert cli.error is .None
+    assert parse_cli([]).command is .Missing
+    assert parse_cli(["-h"]).command is .Help
+    assert parse_cli(["--version"]).command is .Version
+    let unknown = parse_cli(["nope"])
+    assert unknown.command is .Unknown
+    assert unknown.error is .Some(message) && message.contains("nope")
+}
+
+test "docktest parses defaults and python versions" {
+    let a = parse_docktest_args(["/tmp/proj"])
+    assert a.error is .None
+    assert a.py_version == "3.11"
+    assert a.command.len() == 1
+    assert a.command[0] == "pytest"
+    let b = parse_docktest_args(["/tmp/proj", "3.10", "--", "python", "run.py"])
+    assert b.py_version == "3.10"
+    assert join_vec_space(b.command) == "python run.py"
+    let c = parse_docktest_args(["/tmp/proj", "not-a-version"])
+    assert c.py_version == "3.11"
+    assert join_vec_space(c.command) == "not-a-version"
+    let d = parse_docktest_args([])
+    assert d.error is .Some(message) && message == DOCKTEST_USAGE
+}
+
+test "docktest builds docker argv and echo line" {
+    let parsed = parse_docktest_args(["/home/u/proj", "3.13", "--", "python", "x.py"])
+    let argv = docktest_argv("/home/u/proj", parsed.py_version, parsed.command)
+    assert join_vec_space(argv) == "run --rm -v /home/u/proj:/workspace uv-test:3.13 python x.py"
+    let cmd = docktest_plan(parsed, "/home/u/proj")
+    assert cmd.program == "docker"
+    assert cmd.args.len() == 7
+    let line = docktest_echo_line("/home/u/proj", "3.13", parsed.command)
+    assert line == "→ docker run --rm -v /home/u/proj:/workspace uv-test:3.13 python x.py\n"
+}
+
+test "evalh parses default single arg and builds argv" {
+    let a = parse_evalh_args(["/home/u/eval-harness"])
+    assert a.error is .None
+    assert a.eval_args.len() == 1
+    assert a.eval_args[0] == "run --all --profile fast"
+    let b = parse_evalh_args(["/home/u/eval-harness", "list", "--json"])
+    assert b.eval_args.len() == 2
+    assert b.eval_args[0] == "list"
+    let missing = parse_evalh_args([])
+    assert missing.error is .Some(message) && message == EVALH_USAGE
+    let argv = evalh_run_argv("/w", b.eval_args, "true")
+    let joined = join_vec_space(argv)
+    assert joined.contains("-e EVAL_HARNESS_ROOT=/workspace")
+    assert joined.contains("-e EVAL_STORE_TRACES_DIR=/workspace/stores/traces")
+    assert joined.contains("-e EVAL_HARNESS_IMAGE=1")
+    assert joined.contains("-e CI=true")
+    assert joined.ends_with("eval-harness list --json")
+    let plan = evalh_run_plan("/w", b.eval_args, "false")
+    assert plan.program == "docker"
+    assert evalh_echo_line("/w", b.eval_args) == "→ docker run --rm -v /w:/workspace eval-harness list --json\n"
+}
+
+test "evalh image query and build gating" {
+    let q = evalh_images_query_plan()
+    assert q.program == "docker"
+    assert join_vec_space(q.args) == "images -q eval-harness"
+    let b = evalh_build_plan("/src/eval")
+    assert join_vec_space(b.args) == "build -t eval-harness /src/eval"
+    assert evalh_needs_build("") == true
+    assert evalh_needs_build("  \n") == true
+    assert evalh_needs_build("abc123\n") == false
+    assert evalh_building_line() == "→ Building eval-harness Docker image...\n"
+}
+
+test "backup resolves defaults, overrides and retention" {
+    let cfg = resolve_backup_config(BackupEnvRaw { home: .Some("/home/u") })
+    assert cfg.dest == "/home/u/backups/warren"
+    assert cfg.container == "warren"
+    assert cfg.image == "warren:local"
+    assert cfg.container_db == "/data/warren.db"
+    assert cfg.keep == 3
+    let over = resolve_backup_config(BackupEnvRaw {
+        home: .Some("/home/u"),
+        warren_backup_dest: .Some("/backup"),
+        warren_container: .Some("w2"),
+        warren_image: .Some("w2:dev"),
+        warren_db_container: .Some("/db.sqlite"),
+        warren_backup_keep: .Some("5"),
+    })
+    assert over.dest == "/backup"
+    assert over.keep == 5
+    let paths = backup_paths(over.dest, "20260102T030405Z")
+    assert paths.filename == "warren-20260102T030405Z.db"
+    assert paths.gz == "/backup/warren-20260102T030405Z.db.gz"
+    let payload = backup_python_payload("/db.sqlite", paths.filename)
+    assert payload.contains("sqlite3.connect('/db.sqlite')")
+    assert payload.contains("VACUUM INTO '/backups/warren-20260102T030405Z.db'")
+    let docker = backup_docker_plan(over, "20260102T030405Z")
+    let joined = join_vec_space(docker.args)
+    assert joined.contains("--volumes-from w2")
+    assert joined.contains("-v /backup:/backups")
+    assert joined.contains("w2:dev -c import sqlite3")
+    let files: Vec<BackupFile> = [
+        BackupFile { name: "a.gz", mtime_ns: 10 },
+        BackupFile { name: "b.gz", mtime_ns: 50 },
+        BackupFile { name: "c.gz", mtime_ns: 30 },
+        BackupFile { name: "d.gz", mtime_ns: 40 },
+        BackupFile { name: "e.gz", mtime_ns: 20 },
+    ]
+    let removals = retention_removals(files, 3)
+    assert removals.len() == 2
+    assert removals[0] == "e.gz"
+    assert removals[1] == "a.gz"
+    assert is_backup_gz_name("warren-1.gz")
+    assert !is_backup_gz_name("other.gz")
+    assert parse_du_size("12M\t/file\n") == "12M"
+    assert backup_success_line("/b/x.gz", "12M") == "warren backup ok: /b/x.gz (12M)\n"
+}
+
+test "deploy plans commands and formats loop output" {
+    let cfg = resolve_deploy_config(DeployEnvRaw { home: .Some("/home/u") })
+    assert cfg.build_dir == "/tmp/warren-deploy"
+    assert cfg.warren_dir == "/home/u/warren"
+    assert cfg.health_url == "http://localhost:8084/healthz"
+    assert cfg.attempts == 30
+    assert cfg.interval_secs == 5
+    let clone = deploy_clone_plan(cfg)
+    assert clone.program == "git"
+    assert join_vec_space(clone.args) == "clone --depth 1 https://github.com/ewardGPT/warren.git /tmp/warren-deploy"
+    assert join_vec_space(deploy_rev_parse_plan(cfg).args) == "-C /tmp/warren-deploy rev-parse --short HEAD"
+    assert join_vec_space(deploy_build_plan(cfg).args) == "build -t warren:local ."
+    assert join_vec_space(deploy_compose_plan().args) == "compose up -d --no-deps --no-build --force-recreate warren"
+    let curl = curl_health_plan(cfg.health_url, 5, true)
+    assert curl.program == "curl"
+    assert join_vec_space(curl.args) == "-fsS -m 5 http://localhost:8084/healthz"
+    assert tail_lines("l1\nl2\nl3\n", 2) == "l2\nl3\n"
+    assert head_lines("l1\nl2\nl3\n", 2) == "l1\nl2\n"
+    assert deploy_cloned_line("abc123") == "cloned fork main: abc123\n"
+    assert deploy_deployed_line(15) == "warren deployed: healthy after 15s\n"
+    assert deploy_failed_line(cfg) == "DEPLOY FAILED: no healthz after 150s\n"
+}
+
+test "restart resolves env paths and builds exact run args" {
+    let cfg = resolve_restart_config(RestartEnvRaw { home: .Some("/home/u") })
+    assert cfg.env_file == "/home/u/.warren/warren-container.env"
+    assert cfg.sapling_src == "/home/u/.bun/install/global/node_modules/@os-eco/sapling-cli/src"
+    assert cfg.burrow_src == "/home/u/projects/burrow/src"
+    assert cfg.startup_timeout_seconds == 600
+    let args = join_vec_space(restart_run_args(cfg))
+    assert args.starts_with("-d --name warren --restart unless-stopped -p 8084:8084")
+    assert args.contains("--security-opt apparmor=unconfined")
+    assert args.contains("--cap-add SYS_ADMIN")
+    assert args.contains("--add-host host.docker.internal:host-gateway")
+    assert args.contains("-v /home/u/projects/burrow/src:/app/node_modules/@os-eco/burrow-cli/src")
+    assert args.contains("--env-file /home/u/.warren/warren-container.env warren:local")
+    let dry = restart_dry_run_text(cfg)
+    assert dry.starts_with("docker stop warren && docker rm warren\ndocker run -d --name warren")
+    assert dry.ends_with("warren:local\n")
+    let query = restart_live_query_plan(cfg.db)
+    assert query.program == "sudo"
+    assert join_vec_space(query.args) == "-n sqlite3 -readonly /var/lib/docker/volumes/warren_warren_data/_data/warren.db select count(*) from runs where state in ('queued','running');"
+    assert restart_interrupted_line("?") == "warren-restart: ? run(s) non-terminal will be interrupted\n"
+    assert restart_up_line(4) == "warren-restart: up after 4s\n"
+    assert restart_timeout_line(cfg).contains("within 600s — check 'docker logs warren'")
+    assert join_vec_space(restart_health_plan(cfg).args) == "-sf -m 3 http://127.0.0.1:8084/healthz"
+    assert join_vec_space(restart_version_plan(cfg).args) == "-s http://127.0.0.1:8084/version"
+}
+
+test "watchdog plans and message formatting" {
+    let cfg = resolve_watchdog_config(WatchdogEnvRaw {})
+    assert cfg.health_url == "http://localhost:8084/healthz"
+    assert cfg.container == "warren"
+    assert join_vec_space(watchdog_health_plan(cfg).args) == "-fsS -m 5 http://localhost:8084/healthz"
+    assert join_vec_space(watchdog_ps_plan().args) == "ps -a --format {{.Names}}"
+    assert join_vec_space(watchdog_start_plan(cfg).args) == "start warren"
+    assert join_vec_space(watchdog_logs_plan(cfg).args) == "logs warren --tail 15"
+    assert container_present("other\nwarren\n", "warren")
+    assert !container_present("warren-old\n", "warren")
+    assert watchdog_down_line("2026-01-01T00:00:00Z") == "WARREN DOWN 2026-01-01T00:00:00Z — healthz failed\n"
+    assert watchdog_recovered_line("t").contains("WARREN RECOVERED — auto-restarted at t")
+    assert watchdog_still_down_line("t").contains("manual intervention")
+    assert watchdog_missing_line() == "warren container MISSING — check docker daemon\n"
+}
+
+test "upgrade plans configurable build and container run" {
+    assert parse_upgrade_args([]).tag == "v0.19.3"
+    assert parse_upgrade_args(["v1.2.3"]).tag == "v1.2.3"
+    assert parse_upgrade_args(["--help"]).help
+    let cfg = resolve_upgrade_config(UpgradeEnvRaw { home: .Some("/home/u") }, "v1.2.3")
+    assert cfg.build_dir == "/tmp/warren-upstream-v1.2.3"
+    assert cfg.env_file == "/home/u/warren/.env"
+    assert cfg.repo_url == "https://github.com/jayminwest/warren.git"
+    assert join_vec_space(upgrade_clone_plan(cfg).args).contains("--branch v1.2.3 https://github.com/jayminwest/warren.git /tmp/warren-upstream-v1.2.3")
+    assert join_vec_space(upgrade_inspect_plan(cfg).args) == "inspect warren --format image={{.Config.Image}} ports={{json .HostConfig.PortBindings}}"
+    assert join_vec_space(upgrade_doctor_plan(cfg).args) == "exec warren warren doctor"
+    assert join_vec_space(upgrade_logs_plan(cfg).args) == "logs warren --tail 40"
+    let run = join_vec_space(upgrade_run_args(cfg))
+    assert run.contains("-p 8084:8084 -v warren_warren_data:/data")
+    assert run.contains("-v /home/u/.bun/install/global/node_modules/@os-eco/sapling-cli/src:/usr/local/install/global/node_modules/@os-eco/sapling-cli/src")
+    assert upstream_recreate_line("warren") == "recreating warren ...\n"
+    assert upstream_healthy_line(300) == "warren healthy after 300s\n"
+    assert upstream_failed_line() == "DEPLOY FAILED: no /healthz on :8084 after 300s\n"
+}
+
+test "proxmox backup plan covers all rsync sources" {
+    let cfg = resolve_proxmox_config(ProxmoxEnvRaw { home: .Some("/home/u") })
+    assert cfg.target == "root@100.94.96.120"
+    assert cfg.dest == "/mnt/vzsnap0/backups"
+    let mkdir = proxmox_mkdir_plan(cfg, "2026-01-02")
+    assert mkdir.program == "ssh"
+    assert mkdir.args[0] == "root@100.94.96.120"
+    assert mkdir.args[1] == "mkdir -p /mnt/vzsnap0/backups/daily/2026-01-02 /mnt/vzsnap0/backups/config /mnt/vzsnap0/backups/hopper-research"
+    let plans = proxmox_rsync_plans(cfg, "2026-01-02")
+    assert plans.len() == 5
+    assert join_vec_space(plans[0].args) == "-avz --no-owner --no-group /home/u/scrape/leads.db root@100.94.96.120:/mnt/vzsnap0/backups/daily/2026-01-02/"
+    assert join_vec_space(plans[2].args) == "-avz --no-owner --no-group /home/u/scrape/config/ root@100.94.96.120:/mnt/vzsnap0/backups/config/"
+    assert join_vec_space(plans[3].args) == "-avz --no-owner --no-group /home/u/hopper-research/ root@100.94.96.120:/mnt/vzsnap0/backups/hopper-research/"
+    assert join_vec_space(proxmox_du_plan(cfg, "2026-01-02").args) == "root@100.94.96.120 du -sh /mnt/vzsnap0/backups/daily/2026-01-02/"
+    assert proxmox_start_line("t") == "[t] Starting backup...\n"
+    assert proxmox_complete_line("t") == "[t] Backup complete. Size:\n"
+}

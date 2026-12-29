@@ -57,7 +57,7 @@ test "container_query_code embeds python string literals for db path and SQL" {
     assert multiline.contains("c.execute(\"\\nSELECT 'x'\\n\")")
 }
 
-test "container_query_argv builds docker exec python3 -c invocation" {
+test "container_query_argv builds docker exec python3 code invocation" {
     let argv = container_query_argv("warren-test", "/data/warren.db", "SELECT 1")
     assert argv.len() == 5
     assert argv[0] == "exec"

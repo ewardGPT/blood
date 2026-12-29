@@ -1,0 +1,450 @@
+/// Pure VM tests for workflow parsing, admission, payloads, formatting and reconcile planning.
+namespace fleet_sd_run
+
+priv fn rules_suffix() -> str {
+    std.text.join([
+        "Rules:",
+        "- This run covers this seed and nothing else. Do not pick up other seeds.",
+        "- Run the project quality gate before committing; a failing gate is not done.",
+        "- Commit your work; warren pushes the branch and opens the PR.",
+        "- In the commit body write exactly: (refs ubuntu-295d)",
+    ], "\n")
+}
+
+test "newline stripping and byte truncation keep boundaries" {
+    assert strip_trailing_newlines("a\n\n") == "a"
+    assert strip_trailing_newlines("a\r\n") == "a\r"
+    assert strip_trailing_newlines("") == ""
+    assert head_bytes("short", 300) == "short"
+    assert head_bytes("héllo", 2) == "h"
+    assert head_bytes("héllo", 3) == "hé"
+    assert head_bytes("hello", 3) == "hel"
+}
+
+test "whitespace collapse matches unquoted shell expansion" {
+    assert collapse_whitespace("  run_1\nrun_2\t run_3 \n") == "run_1 run_2 run_3"
+    assert collapse_whitespace(" \n\t") == ""
+}
+
+test "seed parsing reads title status type design and acceptance" {
+    let json: str = r#"{"issue":{"id":"ubuntu-295d","title":"Fix | pipes","status":"open","type":"task","design":"Design body","description":"Description body","acceptance":"Acceptance body"}}"#
+    let .Some(seed) = parse_seed(json) else { assert false; return }
+    assert seed.id == .Some("ubuntu-295d")
+    assert seed.title == "Fix | pipes"
+    assert seed.status == "open"
+    assert seed.kind == "task"
+    assert seed.design == "Design body"
+    assert seed.acceptance == "Acceptance body"
+    assert display_title(seed.title) == "Fix   pipes"
+}
+
+test "design falls back to description on missing empty or null design" {
+    let missing: str = r#"{"issue":{"id":"s","title":"T","description":"Desc"}}"#
+    let .Some(a) = parse_seed(missing) else { assert false; return }
+    assert a.design == "Desc"
+    let empty: str = r#"{"issue":{"id":"s","title":"T","design":"","description":"Desc"}}"#
+    let .Some(b) = parse_seed(empty) else { assert false; return }
+    assert b.design == "Desc"
+    let nulled: str = r#"{"issue":{"id":"s","title":"T","design":null,"description":"Desc"}}"#
+    let .Some(c) = parse_seed(nulled) else { assert false; return }
+    assert c.design == "Desc"
+    let no_design: str = r#"{"issue":{"id":"s","title":"T","status":"closed"}}"#
+    let .Some(d) = parse_seed(no_design) else { assert false; return }
+    assert d.design == "" && d.acceptance == "" && d.kind == ""
+}
+
+test "malformed or non-seed payloads fail parsing" {
+    assert parse_seed("not json") is .None
+    assert parse_seed("[]") is .None
+    assert parse_seed("{}") is .None
+    assert parse_seed(r#"{"issue":"nope"}"#) is .None
+    let .Some(missing_id) = parse_seed(r#"{"issue":{"title":"T"}}"#) else { assert false; return }
+    assert missing_id.id is .None
+    let .Some(missing_title) = parse_seed(r#"{"issue":{"id":"s","status":"open"}}"#) else { assert false; return }
+    assert missing_title.title == ""
+}
+
+test "issue status extraction requires issue.status" {
+    assert parse_issue_status(r#"{"issue":{"status":"open"}}"#) == .Some("open")
+    assert parse_issue_status(r#"{"issue":{"status":"closed"}}"#) == .Some("closed")
+    assert parse_issue_status(r#"{"issue":{}}"#) is .None
+    assert parse_issue_status(r#"{"status":"open"}"#) is .None
+    assert parse_issue_status("bad") is .None
+}
+
+test "admission decisions mirror the duplicate-PR gate" {
+    assert status_admission_error("ubuntu-1", "open") is .None
+    assert status_admission_error("ubuntu-1", "closed") == .Some("seed ubuntu-1 is 'closed', not open — refusing to dispatch")
+    assert status_admission_error("ubuntu-1", "") == .Some("seed ubuntu-1 is '', not open — refusing to dispatch")
+    assert live_run_error("ubuntu-1", "") is .None
+    assert live_run_error("ubuntu-1", "run_a\nrun_b\n") == .Some("seed ubuntu-1 already has a live run: run_a run_b")
+    assert unmerged_pr_error("ubuntu-1", "") is .None
+    assert unmerged_pr_error("ubuntu-1", "https://github.com/x/y/pull/1") == .Some("seed ubuntu-1 already has an unmerged PR: https://github.com/x/y/pull/1 — review or close it before dispatching again")
+    assert pr_search_error("ubuntu-1", "") is .None
+    assert pr_search_error("ubuntu-1", "[]") is .None
+    assert pr_search_error("ubuntu-1", r#"[{"number":1}]"#) == .Some(r#"an open PR already references ubuntu-1: [{"number":1}]"#)
+}
+
+test "PR search error truncates preview at 300 bytes" {
+    let long: str = ""
+    for _ in 0..90 {
+        long.push("abcd")
+    }
+    let expected: str = "an open PR already references ubuntu-1: ${head_bytes(long, 300)}"
+    assert pr_search_error("ubuntu-1", long) == .Some(expected)
+}
+
+test "prompt composition matches the original multiline prompt" {
+    let seed: Seed = Seed {
+        id: .Some("ubuntu-295d"),
+        title: "Fix | pipes",
+        status: "open",
+        kind: "task",
+        design: "Design body",
+        acceptance: "Acceptance body",
+    }
+    let expected: str = std.text.join([
+        "Work seed ubuntu-295d: Fix | pipes",
+        "",
+        "Design / acceptance:",
+        "Design body",
+        "",
+        "Acceptance criteria:",
+        "Acceptance body",
+        "",
+        rules_suffix(),
+    ], "\n")
+    assert compose_prompt(seed, "") == .Some(expected)
+}
+
+test "prompt composition omits absent sections and needs an id" {
+    let seed: Seed = Seed {
+        id: .Some("ubuntu-295d"),
+        title: "Only title",
+        status: "open",
+        kind: "",
+        design: "",
+        acceptance: "",
+    }
+    let expected: str = "Work seed ubuntu-295d: Only title\n\n${rules_suffix()}"
+    assert compose_prompt(seed, "") == .Some(expected)
+    let no_id: Seed = Seed {
+        id: .None,
+        title: "T",
+        status: "open",
+        kind: "",
+        design: "",
+        acceptance: "",
+    }
+    assert compose_prompt(no_id, "") is .None
+    assert compose_prompt(no_id, "override") == .Some("override")
+}
+
+test "prompt override is used verbatim" {
+    let seed: Seed = Seed {
+        id: .Some("s"),
+        title: "T",
+        status: "open",
+        kind: "",
+        design: "",
+        acceptance: "",
+    }
+    assert compose_prompt(seed, "  custom\nprompt  ") == .Some("  custom\nprompt  ")
+}
+
+test "dispatch payload has the original keys and omits empty overrides" {
+    let body: str = try {
+        build_dispatch_payload(DispatchInput {
+            agent: "pi-bridge",
+            project: "prj_ypk3x2nzztdd",
+            prompt: "do work",
+            seed: "ubuntu-295d",
+            max_cost_raw: "2",
+            provider_override: "",
+            model_override: "",
+        })?
+    } catch {
+        e => {
+            assert false
+            ""
+        },
+    }
+    assert body == r#"{"agent":"pi-bridge","project":"prj_ypk3x2nzztdd","prompt":"do work","seedId":"ubuntu-295d","maxCostUsd":2.0,"trigger":"cli"}"#
+}
+
+test "dispatch payload includes provider and model overrides" {
+    let body: str = try {
+        build_dispatch_payload(DispatchInput {
+            agent: "pi",
+            project: "prj_1",
+            prompt: "line1\n\"quoted\"",
+            seed: "ubuntu-1",
+            max_cost_raw: "0.5",
+            provider_override: "bridge",
+            model_override: "deepseek-v4-flash",
+        })?
+    } catch {
+        e => {
+            assert false
+            ""
+        },
+    }
+    assert body == r#"{"agent":"pi","project":"prj_1","prompt":"line1\n\"quoted\"","seedId":"ubuntu-1","maxCostUsd":0.5,"trigger":"cli","providerOverride":"bridge","modelOverride":"deepseek-v4-flash"}"#
+}
+
+test "dispatch payload rejects invalid cost" {
+    assert build_dispatch_payload(DispatchInput {
+        agent: "a",
+        project: "p",
+        prompt: "x",
+        seed: "s",
+        max_cost_raw: "nope",
+        provider_override: "",
+        model_override: "",
+    }) is .Err(.InvalidCost { raw: "nope" })
+    assert build_dispatch_payload(DispatchInput {
+        agent: "a",
+        project: "p",
+        prompt: "x",
+        seed: "s",
+        max_cost_raw: "inf",
+        provider_override: "",
+        model_override: "",
+    }) is .Err(.InvalidCost { raw: "inf" })
+    assert build_dispatch_payload(DispatchInput {
+        agent: "a",
+        project: "p",
+        prompt: "x",
+        seed: "s",
+        max_cost_raw: "nan",
+        provider_override: "",
+        model_override: "",
+    }) is .Err(.InvalidCost { raw: "nan" })
+}
+
+test "run id extraction handles nested and root response shapes" {
+    assert parse_run_id(r#"{"run":{"id":"run_123"}}"#) == .Some("run_123")
+    assert parse_run_id(r#"{"id":"run_root"}"#) == .Some("run_root")
+    assert parse_run_id(r#"{"run":{"id":"run_1"},"id":"run_2"}"#) == .Some("run_1")
+    assert parse_run_id(r#"{"run":{"id":"run_1"},"error":"x"}"#) == .Some("run_1")
+    assert parse_run_id(r#"{"run":null,"id":"root"}"#) is .None
+    assert parse_run_id(r#"{"run":{"id":""}}"#) is .None
+    assert parse_run_id(r#"{"run":{"id":0}}"#) == .Some("0")
+    assert parse_run_id(r#"{"id":"ok"}"#) == .Some("ok")
+    assert parse_run_id("[]") is .None
+    assert parse_run_id("not json") is .None
+    assert parse_run_id("") is .None
+}
+
+test "dispatch header formatting matches the CLI transcript" {
+    let text: str = format_dispatch_header(HeaderInfo {
+        seed: "ubuntu-295d",
+        title: "Fix  pipes",
+        project: "prj_ypk3x2nzztdd",
+        agent: "pi-bridge",
+        max_cost_raw: "0.5",
+    })
+    assert text == "seed     : ubuntu-295d — Fix  pipes\nproject  : prj_ypk3x2nzztdd\nagent    : pi-bridge\ncost cap : $0.5\nadmission: open seed, no live run, no open PR\n"
+}
+
+test "dry run preview prints at most 20 prompt lines" {
+    let prompt: str = ""
+    for i in 0..25 {
+        if i > 0 {
+            prompt.push("\n")
+        }
+        prompt.push("line")
+        prompt.push_u64(i)
+    }
+    let preview: str = format_dry_run_preview(prompt)
+    assert preview.starts_with("--- prompt ---\nline0\nline1\n")
+    assert preview.contains("\nline19\n--- (dry run: nothing dispatched) ---\n")
+    assert !preview.contains("line20")
+    assert preview.ends_with("--- (dry run: nothing dispatched) ---\n")
+    assert format_dry_run_preview("") == "--- prompt ---\n\n--- (dry run: nothing dispatched) ---\n"
+    assert format_dry_run_preview("a\nb") == "--- prompt ---\na\nb\n--- (dry run: nothing dispatched) ---\n"
+    assert format_dry_run_preview("a\n") == "--- prompt ---\na\n\n--- (dry run: nothing dispatched) ---\n"
+}
+
+test "timeout and outcome lines match the shell interpolation" {
+    assert format_timeout_line("60", "running") == "timeout after 60s (state=running)\n"
+    assert format_timeout_line("1800", "") == "timeout after 1800s (state=)\n"
+    assert format_outcome_line("succeeded", "", "") == "outcome  : succeeded\n"
+    assert format_outcome_line("failed", "boom", "") == "outcome  : failed (boom)\n"
+    assert format_outcome_line("succeeded", "", "https://github.com/a/b/pull/1") == "outcome  : succeeded — https://github.com/a/b/pull/1\n"
+    assert format_outcome_line("cancelled", "why", "https://x/pull/2") == "outcome  : cancelled (why) — https://x/pull/2\n"
+}
+
+test "no-wait and recorded lines are verbatim" {
+    assert format_no_wait_line("run_1") == "dispatched (not waiting). track with: warren show run_1\n"
+    assert format_succeeded_recorded_line() == "recorded to mulch task-log. next: review the PR, then 'sd-run --reconcile --apply' once merged.\n"
+    assert format_failed_recorded_line("run_1") == "recorded failure to mulch. inspect: warren show run_1\n"
+}
+
+test "log messages and UTC timestamp formatting" {
+    assert dispatch_log_message(DispatchLogInfo {
+        seed: "ubuntu-1",
+        run_id: "run_1",
+        agent: "pi-bridge",
+        project: "prj_x",
+        max_cost_raw: "2",
+    }) == "dispatch seed=ubuntu-1 run=run_1 agent=pi-bridge project=prj_x cap=2"
+    assert outcome_log_message(OutcomeLogInfo {
+        seed: "ubuntu-1",
+        run_id: "run_1",
+        state: "failed",
+        reason: "",
+        pr_url: "",
+    }) == "outcome seed=ubuntu-1 run=run_1 state=failed reason= pr="
+    assert outcome_log_message(OutcomeLogInfo {
+        seed: "ubuntu-1",
+        run_id: "run_1",
+        state: "succeeded",
+        reason: "",
+        pr_url: "https://github.com/a/b/pull/3",
+    }) == "outcome seed=ubuntu-1 run=run_1 state=succeeded reason= pr=https://github.com/a/b/pull/3"
+    assert format_log_entry(0, "hello") == "1970-01-01T00:00:00Z hello\n"
+    assert format_log_entry(1700000000, "hello") == "2023-11-14T22:13:20Z hello\n"
+}
+
+test "mulch descriptions and argv preserve pass records" {
+    let with_pr: PassRecord = PassRecord {
+        seed: "ubuntu-1",
+        run_id: "run_1",
+        agent: "pi-bridge",
+        project: "prj_x",
+        pr_url: "https://github.com/a/b/pull/1",
+    }
+    assert task_log_pass_description(with_pr) == "OUTCOME=pass. seed=ubuntu-1 run=run_1 agent=pi-bridge project=prj_x state=succeeded pr=https://github.com/a/b/pull/1"
+    let argv: Argv = ml_task_log_pass_argv(with_pr)
+    assert argv.program == "ml"
+    assert argv.args == ["record", "task-log", "--type", "reference", "--name", "sd-run ubuntu-1", "--description", "OUTCOME=pass. seed=ubuntu-1 run=run_1 agent=pi-bridge project=prj_x state=succeeded pr=https://github.com/a/b/pull/1"]
+    let no_pr: PassRecord = PassRecord {
+        seed: "ubuntu-1",
+        run_id: "run_1",
+        agent: "pi-bridge",
+        project: "prj_x",
+        pr_url: "",
+    }
+    assert task_log_pass_description(no_pr) == "OUTCOME=pass. seed=ubuntu-1 run=run_1 agent=pi-bridge project=prj_x state=succeeded pr=none"
+}
+
+test "mulch descriptions and argv preserve failure records" {
+    let failed: FailRecord = FailRecord {
+        seed: "ubuntu-1",
+        run_id: "run_2",
+        agent: "pi",
+        project: "prj_x",
+        state: "timeout",
+        reason: "slow",
+    }
+    assert task_log_fail_description(failed) == "OUTCOME=fail. seed=ubuntu-1 run=run_2 agent=pi project=prj_x state=timeout reason=slow"
+    assert pattern_fail_description(failed) == "seed-drain run for ubuntu-1 reached state=timeout (reason=slow) via agent=pi on prj_x (run run_2)."
+    assert pattern_fail_resolution("run_2") == "Inspect the run events (warren show run_2), fix the cause, dispatch again."
+    let log_argv: Argv = ml_task_log_fail_argv(failed)
+    assert log_argv.program == "ml"
+    assert log_argv.args == ["record", "task-log", "--type", "reference", "--name", "sd-run ubuntu-1", "--description", "OUTCOME=fail. seed=ubuntu-1 run=run_2 agent=pi project=prj_x state=timeout reason=slow"]
+    let pattern_argv: Argv = ml_patterns_fail_argv(failed)
+    assert pattern_argv.program == "ml"
+    assert pattern_argv.args == ["record", "patterns", "--type", "failure", "--name", "sd-run ubuntu-1 failed", "--description", "seed-drain run for ubuntu-1 reached state=timeout (reason=slow) via agent=pi on prj_x (run run_2).", "--resolution", "Inspect the run events (warren show run_2), fix the cause, dispatch again."]
+    let empty: FailRecord = FailRecord {
+        seed: "ubuntu-1",
+        run_id: "run_2",
+        agent: "pi",
+        project: "prj_x",
+        state: "failed",
+        reason: "",
+    }
+    assert task_log_fail_description(empty) == "OUTCOME=fail. seed=ubuntu-1 run=run_2 agent=pi project=prj_x state=failed reason=none"
+    assert pattern_fail_description(empty) == "seed-drain run for ubuntu-1 reached state=failed (reason=none) via agent=pi on prj_x (run run_2)."
+}
+
+test "SQL builders quote literal values and escape injection" {
+    assert sql_quote("abc") == "'abc'"
+    assert sql_quote("a'b") == "'a''b'"
+    assert reconcile_sql(25) == "select seed_id || '|' || pr_url from runs\n             where seed_id is not null and pr_url is not null\n             group by seed_id, pr_url\n             order by max(started_at) desc limit 25;"
+    assert live_runs_sql("ubuntu-1") == "select id from runs where seed_id='ubuntu-1' and state in ('queued','running');"
+    assert live_runs_sql("ubuntu-'1") == "select id from runs where seed_id='ubuntu-''1' and state in ('queued','running');"
+    assert open_pr_sql("ubuntu-1") == "select pr_url from runs where seed_id='ubuntu-1' and pr_url is not null and pr_state is not 'merged' limit 1;"
+    assert run_state_sql("run'1") == "select state from runs where id='run''1';"
+    assert run_pr_url_sql("run_1") == "select coalesce(pr_url,'') from runs where id='run_1';"
+    assert run_reason_sql("run_1") == "select coalesce(failure_reason,'') from runs where id='run_1';"
+}
+
+test "external command argvs preserve exact arguments" {
+    assert sqlite_argv("/tmp/w.db", "select 1;") == Argv {
+        program: "sudo",
+        args: ["-n", "sqlite3", "-readonly", "/tmp/w.db", "select 1;"],
+    }
+    assert sd_show_argv("ubuntu-1") == Argv { program: "sd", args: ["show", "ubuntu-1", "--json"] }
+    assert sd_close_argv("ubuntu-1", "https://x/pull/1") == Argv {
+        program: "sd",
+        args: ["close", "ubuntu-1", "--reason", "merged in https://x/pull/1"],
+    }
+    assert gh_pr_view_argv("https://x/pull/1") == Argv {
+        program: "gh",
+        args: ["pr", "view", "https://x/pull/1", "--json", "state,mergedAt", "--jq", ".state + \" \" + (.mergedAt // \"\")"],
+    }
+    assert gh_search_prs_argv("ubuntu-1") == Argv {
+        program: "gh",
+        args: ["search", "prs", "--owner", "ewardGPT", "--state", "open", "ubuntu-1", "--json", "number,repository,title", "--limit", "5"],
+    }
+}
+
+test "limit and timeout parsers accept only unsigned decimals" {
+    assert parse_limit("25") == .Some(25)
+    assert parse_limit("0") == .Some(0)
+    assert parse_limit("") is .None
+    assert parse_limit("abc") is .None
+    assert parse_limit("-1") is .None
+    assert parse_limit(" 5") is .None
+    assert parse_limit("18446744073709551616") is .None
+    assert parse_timeout("1800") == .Some(1800)
+    assert parse_timeout("x") is .None
+}
+
+test "reconcile rows split on the first pipe and skip empty output" {
+    assert parse_reconcile_rows("").len() == 0
+    assert parse_reconcile_rows("\n\n").len() == 0
+    let rows: Vec<ReconcileRow> = parse_reconcile_rows("ubuntu-1|https://x/pull/1\nubuntu-2|https://x/pull/2\n")
+    assert rows.len() == 2
+    assert rows[0].seed == "ubuntu-1" && rows[0].pr == "https://x/pull/1"
+    assert rows[1].seed == "ubuntu-2" && rows[1].pr == "https://x/pull/2"
+    let edge: Vec<ReconcileRow> = parse_reconcile_rows("onlyseed\nseed|a|b")
+    assert edge[0].seed == "onlyseed" && edge[0].pr == ""
+    assert edge[1].seed == "seed" && edge[1].pr == "a|b"
+}
+
+test "reconcile actions only close open seeds whose PR merged" {
+    assert reconcile_action("s", "p", .Some("open"), "MERGED 2026-01-02T03:04:05Z", false) == .WouldClose {
+        seed: "s",
+        pr: "p",
+        merged_detail: "2026-01-02T03:04:05Z",
+    }
+    assert reconcile_action("s", "p", .Some("open"), "MERGED 2026-01-02T03:04:05Z", true) == .Close {
+        seed: "s",
+        pr: "p",
+    }
+    assert reconcile_action("s", "p", .Some("open"), "MERGED", false) == .WouldClose {
+        seed: "s",
+        pr: "p",
+        merged_detail: "MERGED",
+    }
+    assert reconcile_action("s", "p", .Some("closed"), "MERGED 2026-01-02", true) is .Skip
+    assert reconcile_action("s", "p", .None, "MERGED 2026-01-02", true) is .Skip
+    assert reconcile_action("s", "p", .Some("open"), "OPEN", true) is .Skip
+    assert reconcile_action("s", "p", .Some("open"), "", true) is .Skip
+    assert reconcile_action("s", "p", .Some("open"), "merged 2026-01-02", true) is .Skip
+}
+
+test "reconcile output lines and footer match bash" {
+    assert format_would_close_line("ubuntu-1", "https://x/pull/1", "2026-01-02T03:04:05Z") == "would close ubuntu-1 — https://x/pull/1 merged 2026-01-02T03:04:05Z\n"
+    assert format_would_close_line("ubuntu-1", "https://x/pull/1", "") == "would close ubuntu-1 — https://x/pull/1 merged \n"
+    assert format_closed_line("ubuntu-1", "https://x/pull/1") == "closed ubuntu-1 (https://x/pull/1 merged)\n"
+    assert format_close_failed_line("ubuntu-1") == "FAILED to close ubuntu-1"
+    assert checking_header(3) == "checking 3 seed-linked PRs\n"
+    assert reconcile_footer(0, false) == "no merged PRs awaiting seed closure\n"
+    assert reconcile_footer(0, true) == "no merged PRs awaiting seed closure\n"
+    assert reconcile_footer(2, false) == "(dry run — re-run with --apply to close)\n"
+    assert reconcile_footer(2, true) == ""
+}

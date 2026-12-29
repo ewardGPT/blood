@@ -1,0 +1,130 @@
+/// CLI parsing and help text for `fleet-ops-shell`.
+namespace fleet_ops_shell
+
+@derive(Copy, Eq)
+pub enum Command {
+    WarrenHealth
+    WarrenBackup
+    WarrenDeploy
+    WarrenRestart
+    WarrenWatchdog
+    WarrenUpgradeUpstream
+    Docktest
+    EvalhDocker
+    BackupToProxmox
+    AuditGitRepos
+    Help
+    Version
+    Unknown
+    Missing
+}
+
+pub struct Cli {
+    pub command: Command
+    pub args: Vec<str>
+    pub error: Option<str>
+}
+
+pub const VERSION_LINE: str = "fleet-ops-shell 0.1.0\n"
+
+pub const USAGE: str = """
+fleet-ops-shell: Blood ports of fleet operations shell scripts.
+
+Usage:
+  fleet-ops-shell <command> [args...]
+  fleet-ops-shell --help | -h | help
+  fleet-ops-shell --version | -V
+
+Commands:
+  warren-health [--window-min N] [--dry-run] [--quiet] [--self-test]
+      Run-health watchdog for the Warren control plane (read-only sqlite + SNS).
+  warren-backup
+      Compact online Warren sqlite backup via VACUUM INTO, gzip, keep 3.
+  warren-deploy
+      Clone fork main, rebuild warren:local, recreate compose service, wait /healthz.
+  warren-restart [--dry-run]
+      Recreate the Warren container from a captured env file and fixed flags.
+  warren-watchdog
+      Silent when healthy; restart container and report when healthz fails.
+  warren-upgrade-upstream [tag]
+      Build warren:local from upstream tag (default v0.19.3) and recreate.
+  docktest <project-dir> [py-version] [-- command...]
+      Run Python tests/scripts in a clean uv Docker container.
+  evalh-docker <eval-harness-dir> [evalh args...]
+      Run eval-harness inside its Docker image.
+  backup-to-proxmox
+      Rsync leads DB, configs, research and Hermes config to Proxmox.
+  audit-git-repos [--json|--csv] [--discover]
+      Enumerate git repos under $$HOME with branch/remote/dirty/visibility/size.
+
+Run `fleet-ops-shell <command> --help` for per-command usage and env overrides.
+No hardcoded user home: paths derive from $$HOME or documented env overrides.
+"""
+
+pub fn parse_cli(args: [str]) -> Cli {
+    let rest = Vec.new<str>()
+    if args.len() == 0 {
+        return Cli { command: Command.Missing, args: rest, error: .None }
+    }
+    let first = args[0]
+    let command: Command = if first == "warren-health" {
+        Command.WarrenHealth
+    } else if first == "warren-backup" || first == "warren-backup.sh" {
+        Command.WarrenBackup
+    } else if first == "warren-deploy" || first == "warren-deploy.sh" {
+        Command.WarrenDeploy
+    } else if first == "warren-restart" || first == "warren-restart.sh" {
+        Command.WarrenRestart
+    } else if first == "warren-watchdog" || first == "warren-watchdog.sh" {
+        Command.WarrenWatchdog
+    } else if first == "warren-upgrade-upstream" || first == "warren-upgrade-upstream.sh" {
+        Command.WarrenUpgradeUpstream
+    } else if first == "docktest" || first == "docktest.sh" {
+        Command.Docktest
+    } else if first == "evalh-docker" || first == "evalh-docker.sh" {
+        Command.EvalhDocker
+    } else if first == "backup-to-proxmox" || first == "backup_to_proxmox.sh" {
+        Command.BackupToProxmox
+    } else if first == "audit-git-repos" || first == "audit_git_repos.sh" {
+        Command.AuditGitRepos
+    } else if first == "help" || first == "-h" || first == "--help" {
+        Command.Help
+    } else if first == "version" || first == "-V" || first == "--version" {
+        Command.Version
+    } else {
+        Command.Unknown
+    }
+    if command is .Help | .Version | .Unknown | .Missing {
+        let error: Option<str> = if command is .Unknown {
+            let message: str = "fleet-ops-shell: unknown command '"
+            message.push(first)
+            message.push("'")
+            .Some(message)
+        } else {
+            .None
+        }
+        return Cli { command, args: rest, error }
+    }
+    let i: u64 = 1
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1
+    }
+    Cli { command, args: rest, error: .None }
+}
+
+pub fn command_help(command: Command) -> str {
+    match command {
+        .WarrenHealth => "usage: warren-health [--window-min N] [--dry-run] [--quiet] [--self-test]\n\nEnv: WARREN_DB WARREN_CONTAINER WARREN_HEALTH_TOPIC WARREN_HEALTH_STATE\n     WARREN_HEALTH_LOG AWS_REGION WINDOW_MIN NS_THRESHOLD\n     FAIL_RATIO_THRESHOLD FAIL_MIN_RUNS STUCK_MIN HOME\n",
+        .WarrenBackup => "usage: warren-backup\n\nEnv: WARREN_BACKUP_DEST (default $$HOME/backups/warren) WARREN_CONTAINER\n     WARREN_IMAGE WARREN_DB_CONTAINER DB_VOLUME WARREN_BACKUP_KEEP HOME\n",
+        .WarrenDeploy => "usage: warren-deploy\n\nEnv: WARREN_DEPLOY_BUILD WARREN_FORK_URL WARREN_DIR WARREN_IMAGE\n     WARREN_HEALTH_URL WARREN_DEPLOY_ATTEMPTS WARREN_DEPLOY_INTERVAL HOME\n",
+        .WarrenRestart => "usage: warren-restart [--dry-run]\n\nEnv: WARREN_CONTAINER_ENV WARREN_CONTAINER_NAME WARREN_IMAGE\n     WARREN_STARTUP_TIMEOUT_SECONDS WARREN_DB WARREN_SAPLING_SRC\n     WARREN_BURROW_SRC WARREN_RESTART_URL HOME\n",
+        .WarrenWatchdog => "usage: warren-watchdog\n\nEnv: WARREN_HEALTH_URL WARREN_CONTAINER\n",
+        .WarrenUpgradeUpstream => "usage: warren-upgrade-upstream [tag]\n\nEnv: WARREN_ENV_FILE WARREN_CONTAINER_NAME WARREN_UPSTREAM_REPO\n     WARREN_UPGRADE_BUILD_PREFIX WARREN_DB WARREN_SAPLING_SRC\n     WARREN_BURROW_SRC WARREN_HEALTH_URL WARREN_IMAGE HOME\n",
+        .Docktest => "usage: docktest <project-dir> [py-version] [-- command...]\n\nDefaults: py=3.11, command=pytest. Image: uv-test:<py>.\n",
+        .EvalhDocker => "usage: evalh-docker <eval-harness-dir> [evalh args...]\n\nImage: eval-harness. Default args: run --all --profile fast (one argument).\nEnv: CI\n",
+        .BackupToProxmox => "usage: backup-to-proxmox\n\nEnv: PROXMOX_TARGET PROXMOX_BACKUP_DEST HOME\n",
+        .AuditGitRepos => "usage: audit-git-repos [--json|--csv] [--discover]\n\nEnv: AUDIT_WORKSPACE HOME\n",
+        .Help | .Version | .Unknown | .Missing => USAGE,
+    }
+}

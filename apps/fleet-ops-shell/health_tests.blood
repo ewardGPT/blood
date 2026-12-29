@@ -1,0 +1,278 @@
+namespace fleet_ops_shell
+
+priv fn default_health_cfg() -> HealthEnv {
+    resolve_health_env(HealthEnvRaw { home: .Some("/home/u") }, default_health_args())
+}
+
+priv fn empty_metrics() -> HealthMetrics {
+    HealthMetrics {
+        started: 0,
+        ok: 0,
+        failed: 0,
+        never_started: 0,
+        ratio: "0.00",
+        reasons: Vec.new<str>(),
+        reason_lines: Vec.new<str>(),
+    }
+}
+
+test "health arg parsing covers flags and errors" {
+    let a = parse_health_args(["--window-min", "15", "--dry-run", "--quiet"])
+    assert a.error is .None
+    assert a.window_min_override == .Some(15)
+    assert a.dry_run && a.quiet && !a.self_test
+    assert parse_health_args(["--self-test"]).self_test
+    assert parse_health_args(["-h"]).help
+    assert parse_health_args(["--window-min"]).error is .Some(_)
+    assert parse_health_args(["--window-min", "abc"]).error is .Some(_)
+    assert parse_health_args(["--bogus"]).error is .Some(message) && message.contains("--bogus")
+}
+
+test "health env resolves defaults and overrides" {
+    let cfg = default_health_cfg()
+    assert cfg.db == "/var/lib/docker/volumes/warren_warren_data/_data/warren.db"
+    assert cfg.container == "warren"
+    assert cfg.state_file == "/home/u/.local/state/warren-health.state"
+    assert cfg.log_file == "/home/u/logs/warren-health.log"
+    assert cfg.topic_arn == "arn:aws:sns:us-east-1:111242152784:system-alerts"
+    assert cfg.aws_region == "us-east-1"
+    assert cfg.window_min == 60
+    assert cfg.ns_threshold == 5
+    assert cfg.fail_ratio_threshold_text == "0.8"
+    assert cfg.fail_ratio_threshold == 0.8
+    assert cfg.fail_min_runs == 5
+    assert cfg.stuck_min == 45
+    let raw = HealthEnvRaw {
+        home: .Some("/h"),
+        warren_db: .Some("/x.db"),
+        warren_container: .Some("w2"),
+        warren_health_state: .Some("/s"),
+        warren_health_log: .Some("/l.log"),
+        warren_health_topic: .Some("arn:x"),
+        aws_region: .Some("eu-west-1"),
+        window_min: .Some("30"),
+        ns_threshold: .Some("2"),
+        fail_ratio_threshold: .Some("0.5"),
+        fail_min_runs: .Some("9"),
+        stuck_min: .Some("10"),
+    }
+    let parsed = parse_health_args(["--window-min", "15"])
+    let over = resolve_health_env(raw, parsed)
+    assert over.db == "/x.db"
+    assert over.container == "w2"
+    assert over.state_file == "/s"
+    assert over.log_file == "/l.log"
+    assert over.topic_arn == "arn:x"
+    assert over.aws_region == "eu-west-1"
+    assert over.window_min == 15
+    assert over.ns_threshold == 2
+    assert over.fail_ratio_threshold == 0.5
+    assert over.fail_min_runs == 9
+    assert over.stuck_min == 10
+    let fallback = resolve_health_env(HealthEnvRaw { home: .None }, default_health_args())
+    assert fallback.state_file == "/tmp/.local/state/warren-health.state"
+}
+
+test "health query plans carry params and SQL" {
+    let plan = sqlite_query_plan("/d/w.db", health_metrics_query(15))
+    assert plan.program == "sudo"
+    assert plan.args[0] == "-n"
+    assert plan.args[1] == "sqlite3"
+    assert plan.args[2] == "-readonly"
+    assert plan.args[3] == "/d/w.db"
+    assert plan.args[4].contains("-15 minutes")
+    assert health_reasons_query(30).contains("-30 minutes")
+    assert health_stuck_query(45).contains("-45 minutes")
+    assert health_projects_query().contains("github.com")
+    assert health_triggers_query().contains("next_fire_at")
+    let docker = docker_trigger_grep_plan("warren", "o/r")
+    assert docker.program == "sudo"
+    assert join_vec_space(docker.args).contains("docker exec warren sh -lc grep -E")
+    assert join_vec_space(docker.args).contains("/data/projects/o/r/.warren/triggers.yaml")
+}
+
+test "health metrics and ratio formatting" {
+    let metrics = parse_metrics_output("10|7|2|1\n", "timeout=2\nnever_started=1\n")
+    assert metrics.started == 10
+    assert metrics.ok == 7
+    assert metrics.failed == 2
+    assert metrics.never_started == 1
+    assert metrics.ratio == "0.20"
+    assert metrics.reasons.len() == 2
+    assert metrics.reasons[0] == "timeout=2"
+    assert reasons_display(metrics.reasons) == "timeout=2 never_started=1 "
+    assert ratio2(0, 0) == "0.00"
+    assert ratio2(4, 5) == "0.80"
+    assert ratio2(1, 3) == "0.33"
+    assert ratio2(2, 3) == "0.67"
+    assert ratio2(1, 1) == "1.00"
+    assert n0(" 12x ") == 12
+    assert n0("x") == 0
+    assert json_float_from_ratio("0.80") == "0.8"
+    assert json_float_from_ratio("0.00") == "0.0"
+    assert json_float_from_ratio("1.00") == "1.0"
+}
+
+test "health parses trigger config and project rows" {
+    let yaml = "triggers:\n  - id: trg_1\n    cron: x\n  - name: skip\n  - id: trg_2\n"
+    let ids = parse_trigger_ids(yaml)
+    assert ids.len() == 2
+    assert ids[0] == "trg_1"
+    assert ids[1] == "trg_2"
+    assert owner_repo_from_git_url("https://github.com/ewardGPT/warren.git") == "ewardGPT/warren"
+    assert owner_repo_from_git_url("git@github.com:foo/bar.git") == "foo/bar"
+    assert owner_repo_from_git_url("https://example.com/x") == "https://example.com/x"
+    let projects = parse_project_rows("p1|https://github.com/a/b.git\np2|\n")
+    assert projects.len() == 1
+    assert projects[0].0 == "p1"
+    assert projects[0].1 == "https://github.com/a/b.git"
+    let rows = parse_trigger_rows("p1|t1|2026-01-01T00:00:00Z|2025-01-01T00:00:00Z\np2|t9||\n")
+    assert rows.len() == 2
+    assert rows[0].trigger_id == "t1"
+    assert rows[1].next_fire_at == ""
+    assert parse_timestamp_seconds("2026-01-01T00:00:00Z") == 1_767_225_600
+    assert parse_timestamp_seconds("2026-01-01 00:00:00") == 1_767_225_600
+    assert parse_timestamp_seconds("garbage") == 0
+}
+
+test "health classifies triggers and counts stale rows" {
+    let cfg = default_health_cfg()
+    let projects: Vec<ConfiguredProject> = [
+        ConfiguredProject {
+            project_id: "p1",
+            owner_repo: "a/b",
+            trigger_ids: ["t1", "t2", "t3"],
+        },
+    ]
+    let configured = configured_entries(projects)
+    assert configured.len() == 3
+    assert configured[0] == "p1:t1"
+    let rows: Vec<TriggerRow> = [
+        TriggerRow { project_id: "p1", trigger_id: "t1", next_fire_at: "2026-01-01T00:00:00Z", last_fired_at: "" },
+        TriggerRow { project_id: "p1", trigger_id: "t2", next_fire_at: "2027-01-01T00:00:00Z", last_fired_at: "" },
+        TriggerRow { project_id: "p2", trigger_id: "t9", next_fire_at: "", last_fired_at: "" },
+    ]
+    let now = parse_timestamp_seconds("2026-06-01T00:00:00Z")
+    let health = classify_triggers(configured, rows, now)
+    assert health.overdue_count == 1
+    assert health.overdue_conf[0] == "p1:t1(next=2026-01-01T00:00:00Z)"
+    assert health.overdue_ids[0] == "p1:t1(next=2026-01-01T00:00:00Z)"
+    assert health.unscheduled_count == 1
+    assert health.unscheduled[0] == "p1:t3"
+    assert health.stale_count == 1
+    assert health.stale_rows[0] == "p2:t9"
+    let empty = classify_triggers(Vec.new<str>(), Vec.new<TriggerRow>(), now)
+    assert empty.overdue_count == 0 && empty.unscheduled_count == 0 && empty.stale_count == 0
+    let _ = cfg
+}
+
+test "health evaluate conditions and threshold boundaries" {
+    let cfg = default_health_cfg()
+    let health_stub = classify_triggers(Vec.new<str>(), Vec.new<TriggerRow>(), 0)
+    let m = parse_metrics_output("5|0|4|5\n", "")
+    let conditions = evaluate_conditions(m, 1, health_stub, cfg)
+    assert conditions.len() == 3
+    assert conditions[0] == "never_started"
+    assert conditions[1] == "failure_ratio"
+    assert conditions[2] == "stuck_runs"
+    let m2 = parse_metrics_output("4|0|4|0\n", "")
+    let c2 = evaluate_conditions(m2, 0, health_stub, cfg)
+    assert c2.len() == 0
+    let m3 = parse_metrics_output("0|0|0|0\n", "")
+    assert evaluate_conditions(m3, 0, health_stub, cfg).len() == 0
+}
+
+test "health state deltas and summaries" {
+    let prev: Vec<str> = ["a", "b"]
+    let curr: Vec<str> = ["b", "c"]
+    let delta = condition_delta(prev, curr)
+    assert delta.added.len() == 1
+    assert delta.added[0] == "c"
+    assert delta.cleared.len() == 1
+    assert delta.cleared[0] == "a"
+    let active: Vec<str> = ["a", "b"]
+    assert active_state_text(active) == "a b\n"
+    assert active_state_text(Vec.new<str>()) == "\n"
+    let parsed = parse_active_state("a b\n")
+    assert parsed.len() == 2
+    assert parsed[1] == "b"
+    let cfg = default_health_cfg()
+    let metrics = parse_metrics_output("10|7|2|1\n", "timeout=2\n")
+    let health = classify_triggers(Vec.new<str>(), Vec.new<TriggerRow>(), 0)
+    let summary = summary_line(cfg, metrics, 3, health, "timeout=2 ")
+    assert summary == "warren 60m: started=10 ok=7 failed=2 ratio=0.20 never_started=1 stuck=3 overdue=0 unscheduled=0 stale_trigger_rows=0 | timeout=2 "
+    let no_reasons = summary_line(cfg, metrics, 3, health, "")
+    assert no_reasons == "warren 60m: started=10 ok=7 failed=2 ratio=0.20 never_started=1 stuck=3 overdue=0 unscheduled=0 stale_trigger_rows=0"
+    assert utc_now_text(std.time.Timestamp { ns: 0 }) == "1970-01-01T00:00:00Z"
+    assert compact_utc_text(std.time.Timestamp { ns: 0 }) == "19700101T000000Z"
+    assert date_utc_text(std.time.Timestamp { ns: 0 }) == "1970-01-01"
+    assert json_log_path("/home/u/logs/warren-health.log") == "/home/u/logs/warren-health.json"
+    assert json_log_path("/tmp/x") == "/tmp/x.json"
+}
+
+test "health alert and recovery message formatting" {
+    let cfg = default_health_cfg()
+    let metrics = parse_metrics_output("10|7|2|1\n", "")
+    let configured_one: Vec<str> = ["p1:t1"]
+    let triggers = classify_triggers(configured_one, [
+        TriggerRow { project_id: "p1", trigger_id: "t1", next_fire_at: "2026-01-01T00:00:00Z", last_fired_at: "" },
+    ], parse_timestamp_seconds("2026-06-01T00:00:00Z"))
+    let added: Vec<str> = ["never_started", "stuck_runs"]
+    assert alert_subject(added) == "warren health: never_started stuck_runs"
+    assert self_test_message("2026-01-01T00:00:00Z").starts_with("warren-health self-test at 2026-01-01T00:00:00Z:")
+    let summary = summary_line(cfg, metrics, 1, triggers, "")
+    let stuck: Vec<str> = ["run_1"]
+    let message = breach_message(
+        "2026-01-02T00:00:00Z",
+        added,
+        summary,
+        "",
+        stuck,
+        triggers,
+        cfg,
+    )
+    assert message.contains("triggered: never_started stuck_runs")
+    assert message.contains("recent failure reasons: none")
+    assert message.contains("stuck run ids: run_1")
+    assert message.contains("overdue configured triggers:  p1:t1(next=2026-01-01T00:00:00Z)")
+    assert message.contains("configured but unscheduled: none")
+    assert message.contains("thresholds: never_started>=5, failure_ratio>=0.8 over >=5 runs, stuck>45m")
+    let cleared_now: Vec<str> = ["never_started", "stuck_runs"]
+    let recovered = recovery_message("2026-01-01T00:00:00Z", cleared_now, summary)
+    assert recovered == "warren run-health recovered at 2026-01-01T00:00:00Z\n\ncleared: never_started stuck_runs\n\n${summary}"
+}
+
+test "health publish plan and snapshot json" {
+    let spec = PublishSpec {
+        aws_region: "us-east-1",
+        topic_arn: "arn:aws:sns:us-east-1:1:topic",
+        subject: "warren health: stuck_runs",
+        message: "body",
+    }
+    let plan = publish_plan(spec)
+    assert plan.program == "aws"
+    assert join_vec_space(plan.args) == "sns publish --region us-east-1 --topic-arn arn:aws:sns:us-east-1:1:topic --subject warren health: stuck_runs --message body"
+    let cfg = default_health_cfg()
+    let metrics = parse_metrics_output("10|7|2|1\n", "timeout=2\n")
+    let configured_two: Vec<str> = ["p1:t1", "p1:t2"]
+    let triggers = classify_triggers(configured_two, [
+        TriggerRow { project_id: "p1", trigger_id: "t1", next_fire_at: "2026-01-01T00:00:00Z", last_fired_at: "" },
+    ], parse_timestamp_seconds("2026-06-01T00:00:00Z"))
+    let snap_active: Vec<str> = ["never_started"]
+    let snap = HealthSnapshot {
+        now_text: "2026-01-01T00:00:00Z",
+        env: cfg,
+        metrics,
+        stuck_count: 1,
+        triggers,
+        active: snap_active,
+    }
+    let json = snapshot_json(snap)
+    assert json.starts_with("{\n  \"checked_at\": \"2026-01-01T00:00:00Z\",\n")
+    assert json.contains("  \"window_minutes\": 60,\n")
+    assert json.contains("  \"failure_ratio\": 0.2,\n")
+    assert json.contains("  \"failure_reasons\": [\n    \"timeout=2\"\n  ],\n")
+    assert json.contains("  \"overdue_ids\": [\n    \"p1:t1(next=2026-01-01T00:00:00Z)\"\n  ],\n")
+    assert json.contains("  \"unscheduled_ids\": [\n    \"p1:t2\"\n  ],\n")
+    assert json.contains("  \"active_conditions\": [\n    \"never_started\"\n  ]\n}\n")
+}

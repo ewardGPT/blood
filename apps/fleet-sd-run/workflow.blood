@@ -1,0 +1,702 @@
+/// Pure workflow rules: seed parsing, admission, prompt composition, payloads, output
+/// formatting, command builders and reconcile planning.
+namespace fleet_sd_run
+
+@derive(Eq, Show)
+pub struct Seed {
+    pub id: Option<str>
+    pub title: str
+    pub status: str
+    pub kind: str
+    pub design: str
+    pub acceptance: str
+}
+
+@derive(Eq, Show)
+pub struct Argv {
+    pub program: str
+    pub args: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum PayloadError {
+    InvalidCost { raw: str }
+}
+
+@derive(Eq, Show)
+pub struct DispatchInput {
+    pub agent: str
+    pub project: str
+    pub prompt: str
+    pub seed: str
+    pub max_cost_raw: str
+    pub provider_override: str
+    pub model_override: str
+}
+
+@derive(Eq, Show)
+pub struct HeaderInfo {
+    pub seed: str
+    pub title: str
+    pub project: str
+    pub agent: str
+    pub max_cost_raw: str
+}
+
+@derive(Eq, Show)
+pub struct DispatchLogInfo {
+    pub seed: str
+    pub run_id: str
+    pub agent: str
+    pub project: str
+    pub max_cost_raw: str
+}
+
+@derive(Eq, Show)
+pub struct OutcomeLogInfo {
+    pub seed: str
+    pub run_id: str
+    pub state: str
+    pub reason: str
+    pub pr_url: str
+}
+
+@derive(Eq, Show)
+pub struct PassRecord {
+    pub seed: str
+    pub run_id: str
+    pub agent: str
+    pub project: str
+    pub pr_url: str
+}
+
+@derive(Eq, Show)
+pub struct FailRecord {
+    pub seed: str
+    pub run_id: str
+    pub agent: str
+    pub project: str
+    pub state: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct DispatchPayload {
+    pub agent: str
+    pub project: str
+    pub prompt: str
+    @std.Json(rename: "seedId")
+    pub seed_id: str
+    @std.Json(rename: "maxCostUsd")
+    pub max_cost_usd: f64
+    pub trigger: str
+    @std.Json(rename: "providerOverride", omit_empty: true)
+    pub provider_override: str
+    @std.Json(rename: "modelOverride", omit_empty: true)
+    pub model_override: str
+}
+
+@derive(Eq, Show)
+pub struct ReconcileRow {
+    pub seed: str
+    pub pr: str
+}
+
+@derive(Eq, Show)
+pub enum ReconcileAction {
+    Skip
+    WouldClose { seed: str, pr: str, merged_detail: str }
+    Close { seed: str, pr: str }
+}
+
+pub fn strip_trailing_newlines(text: str) -> str {
+    let end: u64 = text.len()
+    while end > 0 && text.byte(end - 1) == '\n' {
+        end -= 1
+    }
+    if end == text.len() {
+        text.clone()
+    } else {
+        text[0..end].clone()
+    }
+}
+
+pub fn head_bytes(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let cut: u64 = std.text.floor_char_boundary(text, limit)
+    text[0..cut].clone()
+}
+
+pub fn collapse_whitespace(text: str) -> str {
+    let parts: Vec<str> = std.text.split_whitespace(text)
+    std.text.join(parts, " ")
+}
+
+priv fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Python-like string conversion for the JSON scalars sd uses (str, number, bool, null).
+pub fn json_python_str(json: std.json.Value) -> str {
+    match json {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "True" } else { "False" },
+        .Null => "None",
+        other => std.json.encode<std.json.Value>(other),
+    }
+}
+
+priv fn json_number_truthy(text: str) -> bool {
+    let n: f64 = try { std.num.parse_f64(text)? } catch {
+        std.Malformed { .. } => 0.0,
+    }
+    n != 0.0
+}
+
+priv fn json_truthy(json: std.json.Value) -> bool {
+    match json {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => json_number_truthy(value.text),
+        .Str { value } => value.len() > 0,
+        .List { items } => items.len() > 0,
+        .Object { keys, .. } => keys.len() > 0,
+    }
+}
+
+/// Parses `sd show <seed> --json`. `None` means the payload is not a seed envelope or has
+/// no `issue` object; an empty title means the caller reports `could not read seed`.
+pub fn parse_seed(text: str) -> Option<Seed> {
+    let root: std.json.Value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(issue) = json_field(root, "issue") else { return .None }
+    match issue {
+        .Object { .. } => (),
+        _ => return .None,
+    }
+    let id: Option<str> = match json_field(issue, "id") {
+        .Some(value) => .Some(json_python_str(value)),
+        .None => .None,
+    }
+    let title: str = match json_field(issue, "title") {
+        .Some(value) => json_python_str(value),
+        .None => "",
+    }
+    let status: str = match json_field(issue, "status") {
+        .Some(value) => json_python_str(value),
+        .None => "",
+    }
+    let kind: str = match json_field(issue, "type") {
+        .Some(value) => json_python_str(value),
+        .None => "",
+    }
+    let design: str = match json_field(issue, "design") {
+        .Some(value) => if json_truthy(value) {
+            json_python_str(value)
+        } else {
+            match json_field(issue, "description") {
+                .Some(desc) => if json_truthy(desc) { json_python_str(desc) } else { "" },
+                .None => "",
+            }
+        },
+        .None => match json_field(issue, "description") {
+            .Some(desc) => if json_truthy(desc) { json_python_str(desc) } else { "" },
+            .None => "",
+        },
+    }
+    let acceptance: str = match json_field(issue, "acceptance") {
+        .Some(value) => if json_truthy(value) { json_python_str(value) } else { "" },
+        .None => "",
+    }
+    .Some(Seed { id, title, status, kind, design, acceptance })
+}
+
+/// Extracts `issue.status` from `sd show --json`; `None` when absent or malformed.
+pub fn parse_issue_status(text: str) -> Option<str> {
+    let root: std.json.Value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(issue) = json_field(root, "issue") else { return .None }
+    match json_field(issue, "status") {
+        .Some(value) => .Some(json_python_str(value)),
+        .None => .None,
+    }
+}
+
+pub fn display_title(title: str) -> str {
+    title.replace("|", " ")
+}
+
+pub fn status_admission_error(seed: str, status: str) -> Option<str> {
+    if status == "open" {
+        .None
+    } else {
+        .Some("seed $seed is '$status', not open — refusing to dispatch")
+    }
+}
+
+pub fn live_run_error(seed: str, live_runs: str) -> Option<str> {
+    if live_runs.len() == 0 {
+        .None
+    } else {
+        let ids: str = collapse_whitespace(live_runs)
+        .Some("seed $seed already has a live run: $ids")
+    }
+}
+
+pub fn unmerged_pr_error(seed: str, open_pr: str) -> Option<str> {
+    if open_pr.len() == 0 {
+        .None
+    } else {
+        .Some("seed $seed already has an unmerged PR: $open_pr — review or close it before dispatching again")
+    }
+}
+
+pub fn pr_search_error(seed: str, pr_search: str) -> Option<str> {
+    if pr_search.len() > 0 && pr_search != "[]" {
+        let preview: str = head_bytes(pr_search, 300)
+        .Some("an open PR already references $seed: $preview")
+    } else {
+        .None
+    }
+}
+
+/// Composes the dispatch prompt. A non-empty override wins verbatim. Without an override,
+/// the prompt needs `issue.id`; missing fields otherwise follow the original Python `str()`
+/// and truthiness rules.
+pub fn compose_prompt(seed: Seed, prompt_override: str) -> Option<str> {
+    if prompt_override.len() > 0 {
+        return .Some(prompt_override.clone())
+    }
+    let .Some(sid) = seed.id else { return .None }
+    let parts = Vec.new<str>()
+    let first: str = "Work seed "
+    first.push(sid)
+    first.push(": ")
+    first.push(seed.title)
+    parts.push(first)
+    if seed.design.len() > 0 {
+        let part: str = "Design / acceptance:\n"
+        part.push(seed.design)
+        parts.push(part)
+    }
+    if seed.acceptance.len() > 0 {
+        let part: str = "Acceptance criteria:\n"
+        part.push(seed.acceptance)
+        parts.push(part)
+    }
+    let rules: str = "Rules:\n"
+    rules.push("- This run covers this seed and nothing else. Do not pick up other seeds.\n")
+    rules.push("- Run the project quality gate before committing; a failing gate is not done.\n")
+    rules.push("- Commit your work; warren pushes the branch and opens the PR.\n")
+    rules.push("- In the commit body write exactly: (refs ")
+    rules.push(sid)
+    rules.push(")")
+    parts.push(rules)
+    .Some(std.text.join(parts, "\n\n"))
+}
+
+pub fn build_dispatch_payload(input: DispatchInput) -> Result<str, PayloadError> {
+    let cost: Result<f64, PayloadError> = try {
+        let parsed: f64 = std.num.parse_f64(input.max_cost_raw)?
+        .Ok(parsed)
+    } catch {
+        std.Malformed { .. } => .Err(PayloadError.InvalidCost { raw: input.max_cost_raw.clone() }),
+    }
+    let max_cost_usd: f64 = match cost {
+        .Ok(value) => {
+            if !std.f64.is_finite(value) {
+                return .Err(PayloadError.InvalidCost { raw: input.max_cost_raw.clone() })
+            }
+            value
+        },
+        .Err(err) => return .Err(err),
+    }
+    let payload: DispatchPayload = DispatchPayload {
+        agent: input.agent.clone(),
+        project: input.project.clone(),
+        prompt: input.prompt.clone(),
+        seed_id: input.seed.clone(),
+        max_cost_usd,
+        trigger: "cli",
+        provider_override: input.provider_override.clone(),
+        model_override: input.model_override.clone(),
+    }
+    .Ok(std.json.encode<DispatchPayload>(payload))
+}
+
+/// Extracts `id` from either `{"run":{"id":...}}` or a top-level `{"id":...}` response.
+pub fn parse_run_id(text: str) -> Option<str> {
+    let root: std.json.Value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let r: std.json.Value = match json_field(root, "run") {
+        .Some(value) => value,
+        .None => root,
+    }
+    match r {
+        .Object { .. } => match json_field(r, "id") {
+            .Some(value) => {
+                let id: str = json_python_str(value)
+                if id.len() > 0 { .Some(id) } else { .None }
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+pub fn format_dispatch_header(info: HeaderInfo) -> str {
+    let out: str = "seed     : "
+    out.push(info.seed)
+    out.push(" — ")
+    out.push(info.title)
+    out.push("\nproject  : ")
+    out.push(info.project)
+    out.push("\nagent    : ")
+    out.push(info.agent)
+    out.push("\ncost cap : $")
+    out.push(info.max_cost_raw)
+    out.push("\nadmission: open seed, no live run, no open PR\n")
+    out
+}
+
+/// First `limit` lines as `printf '%s\n' <text> | head -<limit>` would emit.
+pub fn format_prompt_head(prompt: str, limit: u64) -> str {
+    let out: str = ""
+    let lines: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < prompt.len() && lines < limit {
+        if prompt.byte(i) == '\n' {
+            let line: view str = prompt[start..i]
+            out.push(line)
+            out.push("\n")
+            lines += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if lines < limit {
+        let tail: view str = prompt[start..]
+        out.push(tail)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn format_dry_run_preview(prompt: str) -> str {
+    let out: str = "--- prompt ---\n"
+    out.push(format_prompt_head(prompt, 20))
+    out.push("--- (dry run: nothing dispatched) ---\n")
+    out
+}
+
+pub fn format_no_wait_line(run_id: str) -> str {
+    "dispatched (not waiting). track with: warren show $run_id\n"
+}
+
+pub fn format_timeout_line(timeout_raw: str, state: str) -> str {
+    "timeout after ${timeout_raw}s (state=$state)\n"
+}
+
+pub fn format_outcome_line(state: str, reason: str, pr_url: str) -> str {
+    let out: str = "outcome  : "
+    out.push(state)
+    if reason.len() > 0 {
+        out.push(" (")
+        out.push(reason)
+        out.push(")")
+    }
+    if pr_url.len() > 0 {
+        out.push(" — ")
+        out.push(pr_url)
+    }
+    out.push("\n")
+    out
+}
+
+pub fn format_succeeded_recorded_line() -> str {
+    "recorded to mulch task-log. next: review the PR, then 'sd-run --reconcile --apply' once merged.\n"
+}
+
+pub fn format_failed_recorded_line(run_id: str) -> str {
+    "recorded failure to mulch. inspect: warren show $run_id\n"
+}
+
+pub fn dispatch_log_message(info: DispatchLogInfo) -> str {
+    "dispatch seed=${info.seed} run=${info.run_id} agent=${info.agent} project=${info.project} cap=${info.max_cost_raw}"
+}
+
+pub fn outcome_log_message(info: OutcomeLogInfo) -> str {
+    "outcome seed=${info.seed} run=${info.run_id} state=${info.state} reason=${info.reason} pr=${info.pr_url}"
+}
+
+pub fn format_log_entry(epoch_secs: i64, message: str) -> str {
+    let stamp: str = std.time.format_civil(
+        std.time.utc(std.time.Timestamp { ns: epoch_secs * 1_000_000_000i64 }),
+        "%Y-%m-%dT%H:%M:%SZ",
+    )
+    let out: str = stamp
+    out.push(" ")
+    out.push(message)
+    out.push("\n")
+    out
+}
+
+pub fn task_log_pass_description(info: PassRecord) -> str {
+    let pr: str = if info.pr_url.len() > 0 { info.pr_url.clone() } else { "none" }
+    "OUTCOME=pass. seed=${info.seed} run=${info.run_id} agent=${info.agent} project=${info.project} state=succeeded pr=$pr"
+}
+
+pub fn task_log_fail_description(info: FailRecord) -> str {
+    let why: str = if info.reason.len() > 0 { info.reason.clone() } else { "none" }
+    "OUTCOME=fail. seed=${info.seed} run=${info.run_id} agent=${info.agent} project=${info.project} state=${info.state} reason=$why"
+}
+
+pub fn pattern_fail_description(info: FailRecord) -> str {
+    let why: str = if info.reason.len() > 0 { info.reason.clone() } else { "none" }
+    "seed-drain run for ${info.seed} reached state=${info.state} (reason=$why) via agent=${info.agent} on ${info.project} (run ${info.run_id})."
+}
+
+pub fn pattern_fail_resolution(run_id: str) -> str {
+    "Inspect the run events (warren show $run_id), fix the cause, dispatch again."
+}
+
+pub fn sql_quote(value: str) -> str {
+    let out: str = "'"
+    out.push(value.replace("'", "''"))
+    out.push("'")
+    out
+}
+
+pub fn reconcile_sql(limit: u64) -> str {
+    "select seed_id || '|' || pr_url from runs\n             where seed_id is not null and pr_url is not null\n             group by seed_id, pr_url\n             order by max(started_at) desc limit $limit;"
+}
+
+pub fn live_runs_sql(seed: str) -> str {
+    "select id from runs where seed_id=${sql_quote(seed)} and state in ('queued','running');"
+}
+
+pub fn open_pr_sql(seed: str) -> str {
+    "select pr_url from runs where seed_id=${sql_quote(seed)} and pr_url is not null and pr_state is not 'merged' limit 1;"
+}
+
+pub fn run_state_sql(run_id: str) -> str {
+    "select state from runs where id=${sql_quote(run_id)};"
+}
+
+pub fn run_pr_url_sql(run_id: str) -> str {
+    "select coalesce(pr_url,'') from runs where id=${sql_quote(run_id)};"
+}
+
+pub fn run_reason_sql(run_id: str) -> str {
+    "select coalesce(failure_reason,'') from runs where id=${sql_quote(run_id)};"
+}
+
+pub fn parse_limit(raw: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_timeout(raw: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn sqlite_argv(db: str, sql: str) -> Argv {
+    Argv {
+        program: "sudo",
+        args: ["-n", "sqlite3", "-readonly", db.clone(), sql.clone()],
+    }
+}
+
+pub fn sd_show_argv(seed: str) -> Argv {
+    Argv { program: "sd", args: ["show", seed.clone(), "--json"] }
+}
+
+pub fn sd_close_argv(seed: str, pr: str) -> Argv {
+    Argv {
+        program: "sd",
+        args: [
+            "close",
+            seed.clone(),
+            "--reason",
+            "merged in $pr",
+        ],
+    }
+}
+
+pub fn gh_pr_view_argv(pr: str) -> Argv {
+    Argv {
+        program: "gh",
+        args: [
+            "pr",
+            "view",
+            pr.clone(),
+            "--json",
+            "state,mergedAt",
+            "--jq",
+            ".state + \" \" + (.mergedAt // \"\")",
+        ],
+    }
+}
+
+pub fn gh_search_prs_argv(seed: str) -> Argv {
+    Argv {
+        program: "gh",
+        args: [
+            "search",
+            "prs",
+            "--owner",
+            "ewardGPT",
+            "--state",
+            "open",
+            seed.clone(),
+            "--json",
+            "number,repository,title",
+            "--limit",
+            "5",
+        ],
+    }
+}
+
+pub fn ml_task_log_pass_argv(info: PassRecord) -> Argv {
+    let description: str = task_log_pass_description(info)
+    Argv {
+        program: "ml",
+        args: [
+            "record",
+            "task-log",
+            "--type",
+            "reference",
+            "--name",
+            "sd-run ${info.seed}",
+            "--description",
+            description,
+        ],
+    }
+}
+
+pub fn ml_task_log_fail_argv(info: FailRecord) -> Argv {
+    let description: str = task_log_fail_description(info)
+    Argv {
+        program: "ml",
+        args: [
+            "record",
+            "task-log",
+            "--type",
+            "reference",
+            "--name",
+            "sd-run ${info.seed}",
+            "--description",
+            description,
+        ],
+    }
+}
+
+pub fn ml_patterns_fail_argv(info: FailRecord) -> Argv {
+    let description: str = pattern_fail_description(info)
+    let resolution: str = pattern_fail_resolution(info.run_id)
+    Argv {
+        program: "ml",
+        args: [
+            "record",
+            "patterns",
+            "--type",
+            "failure",
+            "--name",
+            "sd-run ${info.seed} failed",
+            "--description",
+            description,
+            "--resolution",
+            resolution,
+        ],
+    }
+}
+
+pub fn parse_reconcile_rows(text: str) -> Vec<ReconcileRow> {
+    let out = Vec.new<ReconcileRow>()
+    let trimmed: str = strip_trailing_newlines(text)
+    if trimmed.len() == 0 {
+        return out
+    }
+    for line in trimmed.lines() {
+        let bar: u64 = try { line.find("|")? } catch {
+            NotFound { .. } => std.u64.MAX,
+        }
+        if bar == std.u64.MAX {
+            out.push(ReconcileRow { seed: line.clone(), pr: "" })
+        } else {
+            out.push(ReconcileRow { seed: line[0..bar].clone(), pr: line[bar + 1..].clone() })
+        }
+    }
+    out
+}
+
+pub fn reconcile_action(
+    seed: str,
+    pr: str,
+    status: Option<str>,
+    gh_state: str,
+    apply: bool,
+) -> ReconcileAction {
+    match status {
+        .Some(value) => if value != "open" { return .Skip },
+        .None => return .Skip,
+    }
+    if !gh_state.starts_with("MERGED") {
+        return .Skip
+    }
+    let detail: str = if gh_state.starts_with("MERGED ") {
+        gh_state[7..].clone()
+    } else {
+        gh_state.clone()
+    }
+    if apply {
+        .Close { seed: seed.clone(), pr: pr.clone() }
+    } else {
+        .WouldClose { seed: seed.clone(), pr: pr.clone(), merged_detail: detail }
+    }
+}
+
+pub fn format_would_close_line(seed: str, pr: str, merged_detail: str) -> str {
+    "would close $seed — $pr merged $merged_detail\n"
+}
+
+pub fn format_closed_line(seed: str, pr: str) -> str {
+    "closed $seed ($pr merged)\n"
+}
+
+pub fn format_close_failed_line(seed: str) -> str {
+    "FAILED to close $seed"
+}
+
+pub fn checking_header(count: u64) -> str {
+    "checking $count seed-linked PRs\n"
+}
+
+pub fn reconcile_footer(acted: u64, apply: bool) -> str {
+    if acted == 0 {
+        "no merged PRs awaiting seed closure\n"
+    } else if !apply {
+        "(dry run — re-run with --apply to close)\n"
+    } else {
+        ""
+    }
+}

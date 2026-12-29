@@ -1,0 +1,78 @@
+namespace fleet_ops_shell
+
+pub const EVALH_USAGE: str = "Usage: evalh-docker.sh <eval-harness-dir> [evalh args...]"
+
+pub struct EvalhArgs {
+    pub project_dir: Option<str>
+    pub eval_args: Vec<str>
+    pub error: Option<str>
+}
+
+pub fn parse_evalh_args(args: [str]) -> EvalhArgs {
+    if args.len() == 0 {
+        return EvalhArgs {
+            project_dir: .None,
+            eval_args: Vec.new<str>(),
+            error: .Some(EVALH_USAGE),
+        }
+    }
+    let project = args[0].clone()
+    let rest = Vec.new<str>()
+    if args.len() == 1 {
+        rest.push("run --all --profile fast")
+    } else {
+        let i: u64 = 1
+        while i < args.len() {
+            rest.push(args[i].clone())
+            i += 1
+        }
+    }
+    EvalhArgs { project_dir: .Some(project), eval_args: rest, error: .None }
+}
+
+pub fn evalh_images_query_plan() -> CmdPlan {
+    let args: Vec<str> = ["images", "-q", "eval-harness"]
+    plan("docker", args)
+}
+
+pub fn evalh_build_plan(project_dir: str) -> CmdPlan {
+    let args: Vec<str> = ["build", "-t", "eval-harness", project_dir.clone()]
+    plan("docker", args)
+}
+
+pub fn evalh_needs_build(images_q_output: str) -> bool {
+    images_q_output.trim().len() == 0
+}
+
+pub fn evalh_run_argv(project_dir: str, eval_args: Vec<str>, ci: str) -> Vec<str> {
+    let out: Vec<str> = [
+        "run", "--rm",
+        "-v", "${project_dir}:/workspace",
+        "-e", "EVAL_HARNESS_ROOT=/workspace",
+        "-e", "EVAL_REPORTS_DIR=/workspace/reports",
+        "-e", "EVAL_STORE_RESULTS_DIR=/workspace/stores/results",
+        "-e", "EVAL_STORE_TRACES_DIR=/workspace/stores/traces",
+        "-e", "EVAL_HARNESS_IMAGE=1",
+        "-e", "CI=${ci}",
+        "eval-harness",
+    ]
+    for arg in eval_args {
+        out.push(arg.clone())
+    }
+    out
+}
+
+pub fn evalh_run_plan(project_dir: str, eval_args: Vec<str>, ci: str) -> CmdPlan {
+    plan("docker", evalh_run_argv(project_dir, eval_args, ci))
+}
+
+pub fn evalh_building_line() -> str {
+    "→ Building eval-harness Docker image...\n"
+}
+
+pub fn evalh_echo_line(project_dir: str, eval_args: Vec<str>) -> str {
+    let out: str = "→ docker run --rm -v ${project_dir}:/workspace eval-harness "
+    out.push(join_vec_space(eval_args))
+    out.push("\n")
+    out
+}

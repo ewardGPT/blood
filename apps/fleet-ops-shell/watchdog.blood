@@ -1,0 +1,62 @@
+namespace fleet_ops_shell
+
+pub struct WatchdogEnvRaw {
+    pub warren_health_url: Option<str> = .None
+    pub warren_container: Option<str> = .None
+}
+
+pub struct WatchdogConfig {
+    pub health_url: str
+    pub container: str
+}
+
+pub fn resolve_watchdog_config(raw: WatchdogEnvRaw) -> WatchdogConfig {
+    WatchdogConfig {
+        health_url: env_text(raw.warren_health_url, "http://localhost:8084/healthz"),
+        container: env_text(raw.warren_container, "warren"),
+    }
+}
+
+pub fn watchdog_health_plan(cfg: WatchdogConfig) -> CmdPlan {
+    curl_health_plan(cfg.health_url, 5, true)
+}
+
+pub fn watchdog_ps_plan() -> CmdPlan {
+    let args: Vec<str> = ["ps", "-a", "--format", "{{.Names}}"]
+    plan("docker", args)
+}
+
+pub fn watchdog_start_plan(cfg: WatchdogConfig) -> CmdPlan {
+    let args: Vec<str> = ["start", cfg.container.clone()]
+    plan("docker", args)
+}
+
+pub fn watchdog_logs_plan(cfg: WatchdogConfig) -> CmdPlan {
+    let args: Vec<str> = ["logs", cfg.container.clone(), "--tail", "15"]
+    plan("docker", args)
+}
+
+pub fn container_present(ps_output: str, name: str) -> bool {
+    for line in ps_output.lines() {
+        if line.trim() == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn watchdog_down_line(now_text: str) -> str {
+    "WARREN DOWN ${now_text} — healthz failed\n"
+}
+
+pub fn watchdog_recovered_line(now_text: str) -> str {
+    "WARREN RECOVERED — auto-restarted at ${now_text}\n"
+}
+
+pub fn watchdog_still_down_line(now_text: str) -> str {
+    "WARREN STILL DOWN after restart attempt at ${now_text} — manual intervention\n"
+}
+
+pub fn watchdog_missing_line() -> str {
+    "warren container MISSING — check docker daemon\n"
+}
