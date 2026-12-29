@@ -1,0 +1,192 @@
+namespace fleet_templates
+
+/// Ordered failure and warning lines from one validation pass.
+pub struct Findings {
+    pub fails: Vec<str>,
+    pub warns: Vec<str>,
+}
+
+pub fn findings_new() -> Findings {
+    Findings { fails: Vec.new<str>(), warns: Vec.new<str>() }
+}
+
+pub fn findings_add_fail(mut findings: Findings, msg: str) {
+    findings.fails.push(msg.clone())
+}
+
+pub fn findings_add_warn(mut findings: Findings, msg: str) {
+    findings.warns.push(msg.clone())
+}
+
+pub fn findings_merge(mut into: Findings, from: Findings) {
+    let i: u64 = 0
+    while i < from.fails.len() {
+        into.fails.push(from.fails[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while j < from.warns.len() {
+        into.warns.push(from.warns[j].clone())
+        j += 1
+    }
+}
+
+pub struct SkillCheck {
+    pub sid: str
+    pub text: str
+    pub kind: Option<str> = .None
+    pub has_skill_md: bool = true
+    pub has_template_md: bool = false
+    pub has_validate_sh: bool = false
+    pub validate_sh_executable: bool = false
+    pub strict: bool = false
+}
+
+pub fn validate_skill_check(check: SkillCheck) -> Findings {
+    let findings = findings_new()
+    if !check.has_skill_md {
+        if check.strict {
+            findings_add_fail(mut findings, "${check.sid}/: registry-listed template missing SKILL.md")
+        }
+        return findings
+    }
+    let fm = parse_frontmatter(check.text)
+
+    let name_for_msg = option_or_none(fm.fields.lookup_str("name"))
+    let name_matches = match fm.fields.lookup_str("name") {
+        .Some(name) => name == check.sid,
+        .None => false,
+    }
+    if !name_matches {
+        let msg = "${check.sid}/: frontmatter name '${name_for_msg}' != directory name '${check.sid}'"
+        push_strict(mut findings, check.strict, msg)
+    }
+
+    let desc = fm.fields.lookup_str("description") ?? ""
+    let desc_len = std.text.char_count(desc)
+    if desc_len < 10 || desc_len > 1024 {
+        let msg = "${check.sid}/: description must be 10..1024 chars (got ${desc_len}) — description drives retrieval"
+        push_strict(mut findings, check.strict, msg)
+    }
+
+    if !fm.fields.contains_str("version") {
+        findings_add_warn(mut findings, "${check.sid}/: missing frontmatter 'version' (semver, e.g. 0.1.0)")
+    }
+    if !fm.fields.contains_str("maturity") {
+        findings_add_warn(mut findings, "${check.sid}/: missing frontmatter 'maturity' (experimental|curated|system)")
+    }
+
+    let tokens = std.text.char_count(fm.body) / 4
+    if tokens > 5000 {
+        let msg = "${check.sid}/: SKILL.md body ~${tokens} tokens > 5000 budget — move detail to references/"
+        push_strict(mut findings, check.strict, msg)
+    }
+    let lines = count_splitlines(fm.body)
+    if lines > 200 {
+        let msg = "${check.sid}/: SKILL.md ${lines} lines > 200 — move detail to references/"
+        push_strict(mut findings, check.strict, msg)
+    }
+
+    match check.kind {
+        .Some(kind) => {
+            if (kind == "seed" || kind == "plan") && !check.has_template_md {
+                findings_add_fail(mut findings, "${check.sid}/: kind '${kind}' requires template.md")
+            }
+            if kind == "workflow" && !check.has_skill_md {
+                findings_add_fail(mut findings, "${check.sid}/: kind 'workflow' requires SKILL.md with a workflow")
+            }
+        },
+        .None => (),
+    }
+
+    if check.has_validate_sh && !check.validate_sh_executable {
+        findings_add_warn(mut findings, "${check.sid}/: validate.sh not executable (chmod +x)")
+    }
+    findings
+}
+
+priv fn push_strict(mut findings: Findings, strict: bool, msg: str) {
+    if strict {
+        findings.fails.push(msg.clone())
+    } else {
+        findings.warns.push(msg.clone())
+    }
+}
+
+pub fn validate_registry_opt(
+    registry_text: Option<str>,
+    repo: str,
+    existing_dirs: Vec<str>,
+) -> Findings {
+    let findings = findings_new()
+    let text = match registry_text {
+        .Some(value) => value,
+        .None => {
+            findings_add_warn(mut findings, "templates/registry.json missing")
+            return findings
+        },
+    }
+    let registry = parse_registry(text)
+    let seen_aliases = Set.new<str>()
+    let seen_ids = Set.new<str>()
+    for entry in registry.templates {
+        let was_new = seen_ids.insert(entry.id.clone())
+        if !was_new {
+            findings_add_fail(mut findings, "registry: duplicate template id '${entry.id}'")
+        }
+        let version_present = match entry.version {
+            .Some(version) => version.len() > 0,
+            .None => false,
+        }
+        if !version_present {
+            findings_add_fail(mut findings, "registry: '${entry.id}' missing version")
+        }
+        let desc_present = match entry.description {
+            .Some(desc) => desc.len() > 0,
+            .None => false,
+        }
+        if !desc_present {
+            findings_add_fail(mut findings, "registry: '${entry.id}' missing description")
+        }
+        let path_rel = entry.path ?? ""
+        let path_full = join_path(repo, path_rel)
+        if !vec_contains(existing_dirs, path_full) {
+            let displayed = option_or_none(entry.path)
+            findings_add_fail(mut findings, "registry: '${entry.id}' path not on disk: ${displayed}")
+        }
+        for alias in entry.aliases {
+            let alias_new = seen_aliases.insert(alias.clone())
+            if !alias_new {
+                findings_add_fail(mut findings, "registry: duplicate alias '${alias}'")
+            }
+        }
+    }
+    findings
+}
+
+fn vec_contains(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+/// Render the full `validate` stdout and exit code decision is left to caller.
+pub fn render_validation(findings: Findings) -> str {
+    let out: str = ""
+    for warn in findings.warns {
+        out.push("WARN: ")
+        out.push(warn)
+        out.push("\n")
+    }
+    for fail in findings.fails {
+        out.push("FAIL: ")
+        out.push(fail)
+        out.push("\n")
+    }
+    out.push_u64(findings.fails.len())
+    out.push(" failures, ")
+    out.push_u64(findings.warns.len())
+    out.push(" warnings\n")
+    out
+}

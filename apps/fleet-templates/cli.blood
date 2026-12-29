@@ -1,0 +1,95 @@
+namespace fleet_templates
+
+@derive(Copy)
+pub enum Command {
+    Validate,
+    Drift,
+    Select,
+    Stats,
+    Score,
+    Help,
+    Version,
+    Unknown,
+    Missing,
+}
+
+pub struct Cli {
+    pub command: Command,
+    pub root: str,
+    pub max_age_days: i64,
+    pub apply: bool,
+    pub task: Option<str>,
+    pub error: Option<str>,
+}
+
+pub const USAGE: str = "usage: fleet-templates <validate|drift|select|stats|score> [--root DIR] [options]\n\n  validate                 validate templates/ skills and registry\n  drift [--max-age-days N] flag version skew and stale templates (default 60 days)\n  select [TASK]            rank templates by token overlap (arg or stdin)\n  stats                    aggregate task-log outcomes and seed durations\n  score [--apply]          recommend (and optionally write) tier changes\n\nOptions:\n  --root DIR               repository root containing templates/, .mulch/, .seeds/ (default .)\n  -h, --help               show this help\n  -V, --version            show version\n"
+
+pub fn parse_cli(args: [str]) -> Cli {
+    let command = Command.Missing
+    let root = "."
+    let max_age_days: i64 = 60
+    let apply = false
+    let task: Option<str> = .None
+    let error: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            command = Command.Help
+        } else if arg == "-V" || arg == "--version" {
+            command = Command.Version
+        } else if arg == "--apply" {
+            apply = true
+        } else if arg == "--root" {
+            if i + 1 >= args.len() {
+                error = .Some("--root requires a value")
+            } else {
+                root = args[i + 1].clone()
+                i += 1
+            }
+        } else if arg.starts_with("--root=") {
+            let value: view str = arg[7..arg.len()]
+            root = value.to_owned()
+        } else if arg == "--max-age-days" {
+            if i + 1 >= args.len() {
+                error = .Some("--max-age-days requires a value")
+            } else {
+                let parsed: Option<i64> = try std.num.parse_i64(args[i + 1])
+                match parsed {
+                    .Some(value) => max_age_days = value,
+                    .None => error = .Some("--max-age-days expects an integer"),
+                }
+                i += 1
+            }
+        } else if arg.starts_with("--max-age-days=") {
+            let value: view str = arg[15..arg.len()]
+            let parsed: Option<i64> = try std.num.parse_i64(value)
+            match parsed {
+                .Some(parsed_value) => max_age_days = parsed_value,
+                .None => error = .Some("--max-age-days expects an integer"),
+            }
+        } else if arg.starts_with("-") {
+            error = .Some("unknown flag '${arg}'".clone())
+        } else {
+            match command {
+                Command.Missing => {
+                    if arg == "validate" { command = Command.Validate }
+                    else if arg == "drift" { command = Command.Drift }
+                    else if arg == "select" { command = Command.Select }
+                    else if arg == "stats" { command = Command.Stats }
+                    else if arg == "score" { command = Command.Score }
+                    else {
+                        command = Command.Unknown
+                        error = .Some("unknown subcommand '${arg}'".clone())
+                    }
+                },
+                Command.Select => {
+                    if task is .None { task = .Some(arg.clone()) }
+                },
+                _ => (),
+            }
+        }
+        i += 1
+    }
+    Cli { command, root, max_age_days, apply, task, error }
+}

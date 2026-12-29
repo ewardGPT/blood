@@ -1,0 +1,333 @@
+namespace fleet_templates
+
+const TEMPLATE_PATTERNS: [str; 6] = [
+    "seed-task",
+    "plan-task",
+    "review-gate",
+    "seed_task",
+    "plan_task",
+    "review_gate",
+]
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn word_at(text: str, index: u64) -> bool {
+    if index >= text.len() { return false }
+    is_word_byte(text.byte(index))
+}
+
+/// First `\b(seed-task|plan-task|review-gate|seed_task|plan_task|review_gate)\b`
+/// match canonicalized to kebab-case.
+pub fn find_template_id(text: str) -> Option<str> {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if !word_at(text, i) || i == 0 || !word_at(text, i - 1) {
+            for pattern in TEMPLATE_PATTERNS {
+                if std.text.matches_at(text, i, pattern) {
+                    let end = i + pattern.len()
+                    if !word_at(text, end) {
+                        if pattern.contains("_") {
+                            return .Some(pattern.replace("_", "-"))
+                        }
+                        return .Some(pattern.clone())
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Python `str(row.get(k, ""))` for scalar JSON values.
+pub fn py_str_value(value: std.json.Value) -> str {
+    match value {
+        .Str { value: raw } => raw.clone(),
+        .Number { value: number } => number.text.clone(),
+        .Bool { value: flag } => if flag { "True" } else { "False" },
+        .Null => "None",
+        .List { .. } | .Object { .. } => std.json.Value.encode(value),
+    }
+}
+
+pub fn row_text(row: std.json.Value, keys: [str]) -> str {
+    let out: str = ""
+    let first: bool = true
+    for key in keys {
+        if !first { out.push(" ") }
+        first = false
+        match json_field(row, key) {
+            .Some(field) => out.push(py_str_value(field)),
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn matches_ignore_case_at(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() { return false }
+    let i: u64 = 0
+    while i < needle.len() {
+        if ascii_lower_byte(text.byte(at + i)) != ascii_lower_byte(needle.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+/// Extract `\bOUTCOME\s*=\s*(pass|success|partial|fail|failure)\b` case-insensitively.
+pub fn find_outcome(text: str) -> Option<str> {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if word_at(text, i) && (i == 0 || !word_at(text, i - 1)) {
+            if matches_ignore_case_at(text, i, "outcome") {
+                let end = i + 7
+                if !word_at(text, end) {
+                    let pos = end
+                    while pos < n && is_space_byte(text.byte(pos)) { pos += 1 }
+                    if pos < n && text.byte(pos) == '=' {
+                        pos += 1
+                        while pos < n && is_space_byte(text.byte(pos)) { pos += 1 }
+                        let candidates: [str; 5] = ["pass", "success", "partial", "fail", "failure"]
+                        for candidate in candidates {
+                            if matches_ignore_case_at(text, pos, candidate) {
+                                let after = pos + candidate.len()
+                                if !word_at(text, after) {
+                                    return .Some(candidate.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn outcome_passed(value: str) -> bool {
+    value == "pass" || value == "success" || value == "partial"
+}
+
+pub fn parse_jsonl(text: str) -> Vec<std.json.Value> {
+    let rows = Vec.new<std.json.Value>()
+    let lines = split_lf(text)
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.len() == 0 { continue }
+        let parsed = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }
+        rows.push(parsed)
+    }
+    rows
+}
+
+pub fn extract_outcomes(rows: Vec<std.json.Value>) -> Map<str, Vec<bool>> {
+    let results = Map.new<str, Vec<bool>>()
+    let keys: [str; 4] = ["name", "description", "title", "content"]
+    for row in rows {
+        if !(row is .Object { .. }) { continue }
+        let text = row_text(row, keys)
+        let tid = match find_template_id(text) {
+            .Some(id) => id,
+            .None => continue,
+        }
+        let outcome_text = match find_outcome(text) {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let passed = outcome_passed(outcome_text)
+        match results.lookup_str(tid) {
+            .Some(list) => {
+                list.push(passed)
+                results.insert(tid, list)
+            },
+            .None => {
+                let list = Vec.new<bool>()
+                list.push(passed)
+                results.insert(tid, list)
+            },
+        }
+    }
+    results
+}
+
+fn parse_iso_timestamp(raw: str) -> Option<i64> {
+    let replaced = raw.replace("Z", "+00:00")
+    let normalized = normalize_iso(replaced)
+    let parsed = try { std.time.parse_rfc3339(normalized)? } catch { std.Malformed { .. } => return .None }
+    .Some(parsed.ns)
+}
+
+priv fn normalize_iso(text: str) -> str {
+    let out: str = ""
+    // Python fromisoformat accepts a space between date and time and missing offset.
+    if text.len() > 10 && text.byte(10) == ' ' {
+        let head: view str = text[0..10]
+        let tail: view str = text[11..text.len()]
+        out.push(head)
+        out.push("T")
+        out.push(tail)
+    } else {
+        out.push(text)
+    }
+    if !has_timezone(out) && out.len() > 10 {
+        out.push("+00:00")
+    }
+    out
+}
+
+priv fn has_timezone(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if i > 10 && (text.byte(i) == '+' || text.byte(i) == '-') { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn extract_seed_durations(rows: Vec<std.json.Value>) -> Map<str, Vec<f64>> {
+    let results = Map.new<str, Vec<f64>>()
+    let keys: [str; 3] = ["title", "description", "closeReason"]
+    for row in rows {
+        if !(row is .Object { .. }) { continue }
+        let text = row_text(row, keys)
+        let tid = match find_template_id(text) {
+            .Some(id) => id,
+            .None => continue,
+        }
+        let status = match field_scalar(row, "status") {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if status != "closed" { continue }
+        let created = match field_scalar(row, "createdAt") {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let closed = match field_scalar(row, "closedAt") {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if created.len() == 0 || closed.len() == 0 { continue }
+        let t0 = match parse_iso_timestamp(created) {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let t1 = match parse_iso_timestamp(closed) {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let diff = std.time.between(std.time.Timestamp { ns: t0 }, std.time.Timestamp { ns: t1 })
+        let hours = diff.ns.to_f64() / 3_600_000_000_000.0
+        match results.lookup_str(tid) {
+            .Some(list) => {
+                list.push(hours)
+                results.insert(tid, list)
+            },
+            .None => {
+                let values = Vec.new<f64>()
+                values.push(hours)
+                results.insert(tid, values)
+            },
+        }
+    }
+    results
+}
+
+pub fn median(values: Vec<f64>) -> f64 {
+    if values.len() == 0 { return 0.0 }
+    let sorted_values = values.clone()
+    sorted_values.sort_by { a, b =>
+        if a < b { std.Ordering.Less }
+        else if a > b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    let n = sorted_values.len()
+    if n % 2 == 1 {
+        sorted_values[n / 2]
+    } else {
+        (sorted_values[n / 2 - 1] + sorted_values[n / 2]) / 2.0
+    }
+}
+
+pub fn render_stats(registry_text: str, task_log_text: str, seeds_text: str) -> str {
+    let registry = parse_registry(registry_text)
+    let task_rows = parse_jsonl(task_log_text)
+    let seed_rows = parse_jsonl(seeds_text)
+    let task_outcomes = extract_outcomes(task_rows)
+    let seed_durations = extract_seed_durations(seed_rows)
+
+    let out: str = ""
+    out.push(pad_right("template", 14))
+    out.push(" ")
+    out.push(pad_left("runs", 5))
+    out.push(" ")
+    out.push(pad_left("pass", 5))
+    out.push(" ")
+    out.push(pad_left("fail", 5))
+    out.push(" ")
+    out.push(pad_left("pass%", 6))
+    out.push(" ")
+    out.push(pad_left("median hrs", 11))
+    out.push("\n")
+
+    for entry in registry.templates {
+        let outcomes = match task_outcomes.lookup_str(entry.id) {
+            .Some(list) => list,
+            .None => Vec.new<bool>(),
+        }
+        let durations = match seed_durations.lookup_str(entry.id) {
+            .Some(list) => list,
+            .None => Vec.new<f64>(),
+        }
+        let runs = outcomes.len()
+        let passed: u64 = 0
+        for value in outcomes {
+            if value { passed += 1 }
+        }
+        let failed = runs - passed
+        let rate: f64 = if runs > 0 { 100.0 * passed.to_f64() / runs.to_f64() } else { 0.0 }
+        let med: f64 = median(durations)
+        out.push(pad_right(entry.id, 14))
+        out.push(" ")
+        out.push(pad_left(u64_text(runs), 5))
+        out.push(" ")
+        out.push(pad_left(u64_text(passed), 5))
+        out.push(" ")
+        out.push(pad_left(u64_text(failed), 5))
+        out.push(" ")
+        out.push(pad_left(fmt_fixed(rate, 0), 5))
+        out.push("% ")
+        out.push(pad_left(fmt_fixed(med, 1), 10))
+        out.push("\n")
+    }
+
+    let unlinked: u64 = 0
+    for row in task_rows {
+        if !(row is .Object { .. }) {
+            unlinked += 1
+            continue
+        }
+        let description = match field_scalar(row, "description") {
+            .Some(value) => value,
+            .None => "",
+        }
+        if find_template_id(description) is .None { unlinked += 1 }
+    }
+    out.push("\n")
+    out.push_u64(unlinked)
+    out.push(" task-log entries not linked to a template (expected until templates are in general use)\n")
+    out
+}

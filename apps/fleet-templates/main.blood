@@ -1,0 +1,262 @@
+namespace fleet_templates
+
+const TEMPLATE_DIR: str = "templates"
+const SKILLS_SUBDIR: str = "skills"
+const REGISTRY_FILE: str = "registry.json"
+const TASK_LOG: str = ".mulch/expertise/task-log.jsonl"
+const SEEDS: str = ".seeds/issues.jsonl"
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_opt(path) {
+        .Some(info) => info.kind is .File,
+        .None => false,
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match stat_opt(path) {
+        .Some(info) => info.kind is .Dir,
+        .None => false,
+    }
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_opt(path) {
+        .Some(info) => info.kind is .File && (info.mode & 73u16) != 0u16,
+        .None => false,
+    }
+}
+
+priv fn list_dir_names(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return out }
+    for entry in entries {
+        if entry.kind is .Dir { out.push(entry.name.clone()) }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv fn templates_path(root: str) -> str {
+    join_path(root, "templates")
+}
+
+priv fn registry_path(root: str) -> str {
+    join_path(templates_path(root), REGISTRY_FILE)
+}
+
+priv fn skills_path(root: str) -> str {
+    join_path(templates_path(root), SKILLS_SUBDIR)
+}
+
+priv fn run_validate(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let skills_dir = skills_path(root)
+    let reg_path = registry_path(root)
+    let reg_text_opt = read_text_opt(reg_path)
+    let has_registry = reg_text_opt is .Some(_)
+    let reg_text = reg_text_opt ?? ""
+    let registry = parse_registry(reg_text)
+
+    let report = findings_new()
+    if is_dir(skills_dir) {
+        let names = list_dir_names(skills_dir)
+        for name in names {
+            let skill_dir = join_path(skills_dir, name)
+            let skill_md_path = join_path(skill_dir, "SKILL.md")
+            let has_skill_md = is_file(skill_md_path)
+            let text = if has_skill_md { read_text_opt(skill_md_path) ?? "" } else { "" }
+            let has_template_md = is_file(join_path(skill_dir, "template.md"))
+            let validate_sh_path = join_path(skill_dir, "validate.sh")
+            let has_validate_sh = is_file(validate_sh_path)
+            let executable = has_validate_sh && is_executable_file(validate_sh_path)
+            let check = SkillCheck {
+                sid: name.clone(),
+                text,
+                kind: registry_kind(registry, name),
+                has_skill_md,
+                has_template_md,
+                has_validate_sh,
+                validate_sh_executable: executable,
+                strict: registry_has_id(registry, name),
+            }
+            findings_merge(mut report, validate_skill_check(check))
+        }
+    } else {
+        findings_add_fail(mut report, "templates/skills/ not found at ${skills_dir}")
+    }
+
+    let existing_dirs = Vec.new<str>()
+    for entry in registry.templates {
+        let rel = entry.path ?? ""
+        let full = join_path(root, rel)
+        if is_dir(full) { existing_dirs.push(full) }
+    }
+    let registry_option: Option<str> = if has_registry { .Some(reg_text.clone()) } else { .None }
+    findings_merge(mut report, validate_registry_opt(registry_option, root, existing_dirs))
+
+    emit(render_validation(report))
+    if report.fails.len() > 0 { 1 } else { 0 }
+}
+
+priv fn run_drift(root: str, max_age_days: i64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let reg_path = registry_path(root)
+    let reg_text = match read_text_opt(reg_path) {
+        .Some(text) => text,
+        .None => {
+            std.sys.Stdio.eprintln("error: cannot read ${reg_path}")
+            return 2
+        },
+    }
+    let registry = parse_registry(reg_text)
+    let now = std.sys.Clock.wall()
+    let inputs = Vec.new<DriftInput>()
+    for entry in registry.templates {
+        let rel = entry.path ?? ""
+        let dir_path = join_path(root, rel)
+        let skill_md = join_path(dir_path, "SKILL.md")
+        let fm_version: Option<str> = if is_file(skill_md) {
+            match read_text_opt(skill_md) {
+                .Some(text) => frontmatter_version(text),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let age_days: Option<f64> = if is_dir(dir_path) {
+            match stat_opt(skill_md) {
+                .Some(info) => {
+                    let diff_ns = now.ns - info.modified.ns
+                    .Some(diff_ns.to_f64() / 86_400_000_000_000.0)
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        inputs.push(DriftInput {
+            id: entry.id.clone(),
+            registry_version: entry.version.clone(),
+            frontmatter_version: fm_version,
+            age_days,
+        })
+    }
+    let flagged = drift_findings(inputs, max_age_days)
+    emit(render_drift_report(flagged))
+    if flagged.len() > 0 { 1 } else { 0 }
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } {
+    let bytes = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { std.sys.IoError { .. } => return .None }
+    let text = try { bytes.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn run_select(root: str, task_arg: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let task = match task_arg {
+        .Some(value) => value,
+        .None => match read_stdin_text() {
+            .Some(value) => value,
+            .None => "",
+        },
+    }
+    if task.trim().len() == 0 {
+        emit("usage: fleet-templates select '<task description>' or pipe stdin\n")
+        return 1
+    }
+    let reg_path = registry_path(root)
+    let reg_text = match read_text_opt(reg_path) {
+        .Some(text) => text,
+        .None => {
+            std.sys.Stdio.eprintln("error: cannot read ${reg_path}")
+            return 2
+        },
+    }
+    let registry = parse_registry(reg_text)
+    emit(render_select_report(registry, task))
+    0
+}
+
+priv fn run_stats(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let reg_path = registry_path(root)
+    let reg_text = match read_text_opt(reg_path) {
+        .Some(text) => text,
+        .None => {
+            std.sys.Stdio.eprintln("error: cannot read ${reg_path}")
+            return 2
+        },
+    }
+    let task_log = read_text_opt(join_path(root, TASK_LOG)) ?? ""
+    let seeds = read_text_opt(join_path(root, SEEDS)) ?? ""
+    emit(render_stats(reg_text, task_log, seeds))
+    0
+}
+
+priv fn run_score(root: str, apply: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let reg_path = registry_path(root)
+    let reg_text = match read_text_opt(reg_path) {
+        .Some(text) => text,
+        .None => {
+            std.sys.Stdio.eprintln("error: cannot read ${reg_path}")
+            return 2
+        },
+    }
+    let task_log = read_text_opt(join_path(root, TASK_LOG)) ?? ""
+    let result = score_registry(reg_text, task_log)
+    if apply && result.changes.len() > 0 {
+        let now = std.sys.Clock.wall()
+        let updated = apply_tier_changes(reg_text, result.changes, now.ns)
+        let bytes = std.bytes.of_str(updated)
+        try { std.sys.Fs.write(reg_path, bytes)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: cannot write ${reg_path}")
+                return 2
+            },
+        }
+    }
+    emit(render_score_report(result, apply, reg_path))
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    let cli = parse_cli(args)
+    if cli.error is .Some(message) {
+        std.sys.Stdio.eprintln("error: ${message}")
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    match cli.command {
+        .Validate => run_validate(cli.root),
+        .Drift => run_drift(cli.root, cli.max_age_days),
+        .Select => run_select(cli.root, cli.task),
+        .Stats => run_stats(cli.root),
+        .Score => run_score(cli.root, cli.apply),
+        .Help => {
+            emit(USAGE)
+            0
+        },
+        .Version => {
+            emit("fleet-templates 0.1.0\n")
+            0
+        },
+        .Unknown | .Missing => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        },
+    }
+}

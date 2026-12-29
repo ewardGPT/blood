@@ -1,0 +1,286 @@
+namespace fleet_memory
+
+test "help and unknown commands" {
+    assert parse_args([]) is .Help
+    assert parse_args(["help"]) is .Help
+    assert parse_args(["--help"]) is .Help
+    assert parse_args(["-h", "ignored"]) is .Help
+    if parse_args(["bogus"]) is .Unknown { name } {
+        assert name == "bogus"
+    } else {
+        assert false
+    }
+    assert help_text() == "Usage: memory <command> [args]\n\nCommands:\n  write <text> [--agent X] [--type X] [--tags X] [--importance N]\n  search <query> [--agent X] [--type X] [--limit N]\n  recent [--agent X] [--limit N]\n  agents\n  stats\n  health\n\nSet MEMORY_API_URL to change server address (default: http://127.0.0.1:18888)\n"
+    assert unknown_command_message("bogus") == "error: unknown command: bogus. Try: memory help"
+}
+
+test "write command parsing covers defaults flags and appended text" {
+    if parse_args(["write", "hello"]) is .Write { text, agent, kind, tags, importance } {
+        assert text == "hello"
+        assert agent == "openclaw"
+        assert kind == "observation"
+        assert tags.len() == 0
+        assert importance == "0.5"
+    } else {
+        assert false
+    }
+    if parse_args(["write", "learned", "X", "--agent", "hermes", "--type", "insight", "--tags", "trading, weather", "--importance", "0.9", "tail", "--unknown"]) is .Write { text, agent, kind, tags, importance } {
+        assert text == "learned X tail --unknown"
+        assert agent == "hermes"
+        assert kind == "insight"
+        assert tags.len() == 2 && tags[0] == "trading" && tags[1] == "weather"
+        assert importance == "0.9"
+    } else {
+        assert false
+    }
+    if parse_args(["write", "--agent", "codex", "first"]) is .Write { text, agent, .. } {
+        assert text == " first"
+        assert agent == "codex"
+    } else {
+        assert false
+    }
+    if parse_args(["write", "hello", "--agent"]) is .Write { agent, .. } {
+        assert agent == ""
+    } else {
+        assert false
+    }
+    assert parse_args(["write"]) is .WriteUsage
+    assert parse_args(["write", "--type", "insight"]) is .WriteUsage
+    assert parse_args(["write", ""]) is .WriteUsage
+    assert write_usage_text() == "usage: memory write <text> [--agent X] [--type X] [--tags X] [--importance N]"
+}
+
+test "search command parsing covers defaults flags and appended query" {
+    if parse_args(["search", "weather"]) is .Search { query, agent, kind, limit } {
+        assert query == "weather"
+        assert agent == ""
+        assert kind == ""
+        assert limit == "10"
+    } else {
+        assert false
+    }
+    if parse_args(["search", "what", "about", "--agent", "openclaw", "--type", "insight", "--limit", "5", "weather"]) is .Search { query, agent, kind, limit } {
+        assert query == "what about weather"
+        assert agent == "openclaw"
+        assert kind == "insight"
+        assert limit == "5"
+    } else {
+        assert false
+    }
+    if parse_args(["search", "--limit", "3", "q"]) is .Search { query, limit, .. } {
+        assert query == " q"
+        assert limit == "3"
+    } else {
+        assert false
+    }
+    assert parse_args(["search"]) is .SearchUsage
+    assert parse_args(["search", "--limit", "2"]) is .SearchUsage
+    assert search_usage_text() == "usage: memory search <query> [--agent X] [--type X] [--limit N]"
+}
+
+test "recent and fixed commands parse arguments" {
+    if parse_args(["recent"]) is .Recent { agent, limit } {
+        assert agent == ""
+        assert limit == "20"
+    } else {
+        assert false
+    }
+    if parse_args(["recent", "--agent", "codex", "--limit", "10", "--ignored"]) is .Recent { agent, limit } {
+        assert agent == "codex"
+        assert limit == "10"
+    } else {
+        assert false
+    }
+    assert parse_args(["agents", "extra"]) is .Agents
+    assert parse_args(["stats", "--whatever"]) is .Stats
+    assert parse_args(["health"]) is .Health
+}
+
+test "tag splitting trims whitespace drops a trailing comma and preserves empties" {
+    assert split_tags("").len() == 0
+    let basic: Vec<str> = split_tags("trading, weather ,  insight ")
+    assert basic.len() == 3 && basic[0] == "trading" && basic[1] == "weather" && basic[2] == "insight"
+    let trail: Vec<str> = split_tags("a,b,")
+    assert trail.len() == 2 && trail[0] == "a" && trail[1] == "b"
+    let double_trail: Vec<str> = split_tags("a,,")
+    assert double_trail.len() == 2 && double_trail[0] == "a" && double_trail[1] == ""
+    let leading: Vec<str> = split_tags(",a")
+    assert leading.len() == 2 && leading[0] == "" && leading[1] == "a"
+    let empty_mid: Vec<str> = split_tags("a,,b")
+    assert empty_mid.len() == 3 && empty_mid[0] == "a" && empty_mid[1] == "" && empty_mid[2] == "b"
+    let quoted: Vec<str> = split_tags("\"two words\", 'single'")
+    assert quoted.len() == 2 && quoted[0] == "two words" && quoted[1] == "single"
+    let blank: Vec<str> = split_tags("  ")
+    assert blank.len() == 1 && blank[0] == ""
+    let collapse: Vec<str> = split_tags(" d   e , f ")
+    assert collapse.len() == 2 && collapse[0] == "d e" && collapse[1] == "f"
+}
+
+test "query encoding matches Python quote with slash safe" {
+    assert encode_query("what do we know") == "what%20do%20we%20know"
+    assert encode_query("  padded  ") == "padded"
+    assert encode_query("a/b?c=d&e") == "a/b%3Fc%3Dd%26e"
+    assert encode_query("A-Z_a.z~9") == "A-Z_a.z~9"
+    assert encode_query("café") == "caf%C3%A9"
+    assert encode_query("100%") == "100%25"
+}
+
+test "request URLs preserve endpoints ordering and raw optional filters" {
+    assert write_url("http://127.0.0.1:18888") == "http://127.0.0.1:18888/memories"
+    assert search_url("http://h", SearchParams { query: "a b/c", agent: "", kind: "", limit: "10" }) == "http://h/memories/search?query=a%20b/c&limit=10"
+    assert search_url("http://h", SearchParams { query: " x ", agent: "open claw", kind: "insight", limit: "5" }) == "http://h/memories/search?query=x&limit=5&agent=open claw&type=insight"
+    assert recent_url("http://h", "20", "") == "http://h/memories/recent?limit=20"
+    assert recent_url("http://h", "7", "codex") == "http://h/memories/recent?limit=7&agent=codex"
+    assert agents_url("http://h") == "http://h/memories/agents"
+    assert stats_url("http://h") == "http://h/memories/stats"
+    assert health_url("http://h") == "http://h/health"
+}
+
+test "write JSON body has all fields with escaping and preserves importance spelling" {
+    let body: str = format_write_body("hi \"there\"\nline\\tab", "hermes", "insight", ["trading", "weather"], "0.90")
+    assert body.starts_with("{\n  \"text\": \"hi \\\"there\\\"\\nline\\\\tab\",")
+    assert body.contains("\"agent\": \"hermes\"")
+    assert body.contains("\"type\": \"insight\"")
+    assert body.contains("\"importance\": 0.90")
+    let parsed: std.json.Value = std.json.Value.parse(body)?
+    assert field_str(parsed, "text") is .Some("hi \"there\"\nline\\tab")
+    assert field_str(parsed, "agent") is .Some("hermes")
+    assert field_str(parsed, "type") is .Some("insight")
+    assert field_str(parsed, "importance") is .None
+    let .Some(tags_val) = field(parsed, "tags") else { assert false; return }
+    assert format_tags_repr(tags_val) == "['trading', 'weather']"
+    let empty: str = format_write_body("plain", "openclaw", "observation", [], "0.5")
+    assert empty.contains("\"tags\": []")
+    let unicode: str = format_write_body("  café  ", "openclaw", "observation", [], "0.5")
+    assert unicode.contains("caf\\u00e9")
+    assert !unicode.contains("\\u00e9  ")
+    let trimmed: std.json.Value = std.json.Value.parse(format_write_body("  padded  ", "a", "b", [], "0.5"))?
+    assert field_str(trimmed, "text") is .Some("padded")
+}
+
+test "build_request maps every command to method URL and body" {
+    let .Some(w) = build_request("http://h", parse_args(["write", "hello", "--tags", "a,b"])) else { assert false; return }
+    assert w.method == http.Method.Post
+    assert w.url == "http://h/memories"
+    assert w.body is .Some(_)
+    if w.body is .Some(body) {
+        let parsed: std.json.Value = std.json.Value.parse(body)?
+        assert field_str(parsed, "text") is .Some("hello")
+    }
+    let .Some(s) = build_request("http://h", parse_args(["search", "a b", "--agent", "x", "--limit", "3"])) else { assert false; return }
+    assert s.method == http.Method.Get
+    assert s.url == "http://h/memories/search?query=a%20b&limit=3&agent=x"
+    assert s.body is .None
+    let .Some(r) = build_request("http://h", parse_args(["recent", "--limit", "4"])) else { assert false; return }
+    assert r.method == http.Method.Get && r.url == "http://h/memories/recent?limit=4" && r.body is .None
+    let .Some(a) = build_request("http://h", parse_args(["agents"])) else { assert false; return }
+    assert a.url == "http://h/memories/agents"
+    let .Some(st) = build_request("http://h", parse_args(["stats"])) else { assert false; return }
+    assert st.url == "http://h/memories/stats"
+    let .Some(he) = build_request("http://h", parse_args(["health"])) else { assert false; return }
+    assert he.url == "http://h/health"
+    assert build_request("http://h", .Help) is .None
+    assert build_request("http://h", .WriteUsage) is .None
+    assert build_request("http://h", parse_args(["search"])) is .None
+    assert build_request("http://h", parse_args(["nope"])) is .None
+}
+
+test "search human formatting matches the Bash Python script" {
+    let raw: str = r#"{"query":"weather models","count":2,"results":[{"score":0.876543,"agent":"hermes","text":"weather model insight","type":"insight","tags":["trading","weather"],"timestamp":"2026-12-29T12:34:56.789Z"},{"score":1,"agent":"openclaw","text":"second","type":"observation","tags":[],"timestamp":"2026-01-02T03:04:05Z"}]}"#
+    let f: Formatted = format_search(raw)
+    assert f.ok
+    assert f.text == "Search results for \"weather models\" (2 hits):\n\n  [0.877] (hermes) weather model insight\n       type=insight  tags=['trading', 'weather']  2026-12-29T12:34:56\n\n  [1.000] (openclaw) second\n       type=observation  tags=[]  2026-01-02T03:04:05\n\n"
+}
+
+test "search truncates text by characters and falls back to pretty JSON" {
+    let long: str = std.text.repeat("a", 130)
+    let raw: str = "{\"query\":\"q\",\"count\":1,\"results\":[{\"score\":0.5,\"agent\":\"a\",\"text\":\"$long\",\"type\":\"t\",\"tags\":[],\"timestamp\":\"2026-12-29T12:34:56.789Z\"}]}"
+    let f: Formatted = format_search(raw)
+    assert f.ok
+    assert f.text.contains("  [0.500] (a) ${std.text.repeat("a", 120)}\n")
+    assert !f.text.contains(std.text.repeat("a", 121))
+    let quoted: std.json.Value = std.json.Value.parse("[\"a'b\", \"c\\\"d\"]")?
+    assert format_tags_repr(quoted) == "[\"a'b\", 'c\"d']"
+    let unicode: str = format_search("{\"query\":\"q\",\"count\":1,\"results\":[{\"score\":0.5,\"agent\":\"a\",\"text\":\"ééé\",\"type\":\"t\",\"tags\":[],\"timestamp\":\"2026-12-29T12:34:56\"}]}").text
+    assert unicode.contains("(a) ééé\n")
+    let fallback: Formatted = format_search("{\"unexpected\":1}")
+    assert fallback.ok && fallback.text == "{\n    \"unexpected\": 1\n}\n"
+    let bad: Formatted = format_search("{")
+    assert !bad.ok && bad.text == ""
+    let missing: Formatted = format_search("{\"query\":\"q\"}")
+    assert missing.ok && missing.text.contains("\"query\": \"q\"")
+    assert truncate_chars("ééé", 2) == "éé"
+    assert truncate_chars("abc", 2) == "ab"
+    assert truncate_chars("abc", 10) == "abc"
+}
+
+test "recent human formatting and truncation" {
+    let raw: str = r#"{"count":1,"results":[{"agent":"codex","text":"remember this","type":"observation","tags":["one"],"timestamp":"2026-12-29T12:34:56.789Z"}]}"#
+    let f: Formatted = format_recent(raw)
+    assert f.ok
+    assert f.text == "Recent memories (1):\n\n  (codex) remember this\n       type=observation  tags=['one']  2026-12-29T12:34:56\n\n"
+    let empty: Formatted = format_recent("{\"count\":0,\"results\":[]}")
+    assert empty.ok && empty.text == "Recent memories (0):\n\n"
+    let long: str = std.text.repeat("b", 125)
+    let long_body: str = "{\"count\":1,\"results\":[{\"agent\":\"a\",\"text\":\"$long\",\"type\":\"t\",\"tags\":[],\"timestamp\":\"2026-01-01T00:00:00Z\"}]}"
+    let lf: Formatted = format_recent(long_body)
+    assert lf.ok && lf.text.contains("  (a) ${std.text.repeat("b", 120)}\n")
+    let bad: Formatted = format_recent("{")
+    assert !bad.ok
+}
+
+test "agents human formatting and failure" {
+    let f: Formatted = format_agents("{\"count\":3,\"agents\":[\"hermes\",\"openclaw\",\"codex\"]}")
+    assert f.ok
+    assert f.text == "Known agents (3):\n  - hermes\n  - openclaw\n  - codex\n"
+    let empty: Formatted = format_agents("{\"count\":0,\"agents\":[]}")
+    assert empty.ok && empty.text == "Known agents (0):\n"
+    let bad: Formatted = format_agents("not json")
+    assert !bad.ok && bad.text == ""
+    let missing: Formatted = format_agents("{\"count\":1}")
+    assert !missing.ok
+}
+
+test "pretty JSON output matches json.tool style" {
+    let f: Formatted = pretty_json("{\"a\":1,\"b\":\"café\",\"c\":[true,null]}")
+    assert f.ok
+    assert f.text == "{\n    \"a\": 1,\n    \"b\": \"caf\\u00e9\",\n    \"c\": [\n        true,\n        null\n    ]\n}\n"
+    let bad: Formatted = pretty_json("nope")
+    assert !bad.ok && bad.text == ""
+}
+
+test "API URL resolution and error formatting" {
+    assert resolve_api_url(.None) == "http://127.0.0.1:18888"
+    assert resolve_api_url(.Some("")) == "http://127.0.0.1:18888"
+    assert resolve_api_url(.Some("http://example:9999")) == "http://example:9999"
+    assert unreachable_message("http://h/x") == "memory: cannot reach http://h/x (is memory-api.service running?)"
+    assert agents_unreachable_message("http://h") == "error: API unreachable at http://h"
+    let body: str = std.text.repeat("z", 600)
+    let err: str = format_http_error("http://h/x", 500, body)
+    assert err == "memory: API error HTTP 500 from http://h/x\n${std.text.repeat("z", 500)}\n"
+    let short: str = format_http_error("http://h", 404, "{\"error\":\"no\"}")
+    assert short == "memory: API error HTTP 404 from http://h\n{\"error\":\"no\"}\n"
+    assert truncate_bytes("ééé", 3) == "é"
+    assert fetch_error_exit_code(parse_args(["write", "x"])) == 0
+    assert fetch_error_exit_code(parse_args(["stats"])) == 0
+    assert fetch_error_exit_code(parse_args(["health"])) == 0
+    assert fetch_error_exit_code(parse_args(["search", "x"])) == 1
+    assert fetch_error_exit_code(parse_args(["recent"])) == 1
+    assert fetch_error_exit_code(parse_args(["agents"])) == 1
+    assert is_swallowed_kind(parse_args(["write", "x"]))
+    assert is_swallowed_kind(parse_args(["stats"]))
+    assert is_swallowed_kind(parse_args(["health"]))
+    assert !is_swallowed_kind(parse_args(["search", "x"]))
+}
+
+test "command response dispatch selects each formatter" {
+    let search_body: str = "{\"query\":\"q\",\"count\":0,\"results\":[]}"
+    let sf: Formatted = format_command_response(parse_args(["search", "q"]), search_body)
+    assert sf.ok && sf.text == "Search results for \"q\" (0 hits):\n\n"
+    let rf: Formatted = format_command_response(parse_args(["recent"]), "{\"count\":0,\"results\":[]}")
+    assert rf.ok && rf.text == "Recent memories (0):\n\n"
+    let af: Formatted = format_command_response(parse_args(["agents"]), "{\"count\":1,\"agents\":[\"a\"]}")
+    assert af.ok && af.text == "Known agents (1):\n  - a\n"
+    let pf: Formatted = format_command_response(parse_args(["health"]), "{\"ok\":true}")
+    assert pf.ok && pf.text == "{\n    \"ok\": true\n}\n"
+}

@@ -1,0 +1,126 @@
+namespace fleet_templates_tests
+
+test "quality_score mirrors the confidence and speed formula" {
+    let none = Vec.new<f64>()
+    assert fleet_templates.quality_score(0, 0, none) == 0.0
+    assert fleet_templates.quality_score(5, 5, Vec.new<f64>()) == 0.925
+    assert fleet_templates.quality_score(2, 2, Vec.new<f64>()) == 0.775
+    assert fleet_templates.quality_score(5, 4, Vec.new<f64>()) == 0.805
+    let fast = Vec.new<f64>()
+    fast.push(0.0)
+    assert fleet_templates.quality_score(5, 5, fast) == 1.0
+    let slow = Vec.new<f64>()
+    slow.push(24.0)
+    assert fleet_templates.quality_score(5, 5, slow) == 0.85
+    let very_slow = Vec.new<f64>()
+    very_slow.push(48.0)
+    assert fleet_templates.quality_score(5, 5, very_slow) == 0.85
+    let mixed = Vec.new<f64>()
+    mixed.push(12.0)
+    mixed.push(6.0)
+    assert fleet_templates.quality_score(3, 2, mixed) == 0.644
+}
+
+test "recommend_tier promotes and demotes at exact thresholds" {
+    assert fleet_templates.recommend_tier("experimental", 4, 4) == "experimental"
+    assert fleet_templates.recommend_tier("experimental", 5, 4) == "curated"
+    assert fleet_templates.recommend_tier("experimental", 5, 3) == "experimental"
+    assert fleet_templates.recommend_tier("curated", 2, 0) == "curated"
+    assert fleet_templates.recommend_tier("curated", 3, 1) == "experimental"
+    assert fleet_templates.recommend_tier("curated", 3, 2) == "curated"
+    assert fleet_templates.recommend_tier("system", 10, 0) == "system"
+}
+
+priv fn score_registry_text() -> str {
+    "{\"templates\":[{\"id\":\"seed-task\",\"path\":\"templates/skills/seed-task\",\"description\":\"seed\",\"version\":\"0.1.0\",\"tier\":\"experimental\"},{\"id\":\"plan-task\",\"path\":\"templates/skills/plan-task\",\"description\":\"plan\",\"version\":\"0.1.0\",\"tier\":\"curated\"},{\"id\":\"review-gate\",\"path\":\"templates/skills/review-gate\",\"description\":\"review\",\"version\":\"0.1.0\",\"tier\":\"system\"}]}"
+}
+
+priv fn score_task_log_text() -> str {
+    """
+{"description":"seed-task","content":"OUTCOME=pass"}
+{"description":"seed-task","content":"OUTCOME=success"}
+{"description":"seed-task","content":"OUTCOME=partial"}
+{"description":"seed-task","content":"OUTCOME=pass"}
+{"description":"seed-task","content":"OUTCOME=pass"}
+{"description":"plan-task","content":"OUTCOME=pass"}
+{"description":"plan-task","content":"OUTCOME=fail"}
+{"description":"plan-task","content":"OUTCOME=failure"}
+{"description":"review-gate","content":"OUTCOME=fail"}
+{"description":"review-gate","content":"OUTCOME=fail"}
+{"description":"review-gate","content":"OUTCOME=fail"}
+{"description":"review-gate","content":"OUTCOME=fail"}
+{"description":"review-gate","content":"OUTCOME=fail"}
+{"description":"unrelated","content":"OUTCOME=pass"}
+"""
+}
+
+test "score_registry formats rows and computes tier changes" {
+    let result = fleet_templates.score_registry(score_registry_text(), score_task_log_text())
+    let expected_table = "template        runs  pass%  score tier           -> recommend     \nseed-task          5   100%  0.925 experimental   -> curated       \nplan-task          3    33%  0.425 curated        -> experimental  \nreview-gate        5     0%  0.325 system         -> system        \n"
+    assert result.table == expected_table
+    assert result.changes.len() == 2
+    assert result.changes[0].id == "seed-task"
+    assert result.changes[0].old_tier == "experimental"
+    assert result.changes[0].new_tier == "curated"
+    assert result.changes[1].id == "plan-task"
+    assert result.changes[1].old_tier == "curated"
+    assert result.changes[1].new_tier == "experimental"
+}
+
+test "render_score_report handles no-change dry-run and apply outputs" {
+    let no_changes = fleet_templates.ScoreResult {
+        table: "table\n",
+        changes: Vec.new<fleet_templates.TierChange>(),
+    }
+    assert fleet_templates.render_score_report(no_changes, false, "templates/registry.json") == "table\n\nno tier changes recommended\n"
+    assert fleet_templates.render_score_report(no_changes, true, "templates/registry.json") == "table\n\nno tier changes recommended\n"
+
+    let changes = Vec.new<fleet_templates.TierChange>()
+    changes.push(fleet_templates.TierChange {
+        id: "seed-task",
+        old_tier: "experimental",
+        new_tier: "curated",
+    })
+    let changed = fleet_templates.ScoreResult { table: "table\n", changes }
+    let dry = fleet_templates.render_score_report(changed, false, "templates/registry.json")
+    assert dry == "table\n\nrecommended changes:\n  seed-task: experimental -> curated\n\n(dry run — pass --apply to write; promotion needs review per synthesis B5)\n"
+    let applied = fleet_templates.render_score_report(changed, true, "templates/registry.json")
+    assert applied == "table\n\nrecommended changes:\n  seed-task: experimental -> curated\n\napplied 1 tier change(s) to templates/registry.json\n"
+}
+
+test "isoformat_utc renders Python timezone isoformat shape" {
+    assert fleet_templates.isoformat_utc(0) == "1970-01-01T00:00:00+00:00"
+    assert fleet_templates.isoformat_utc(5_000_000) == "1970-01-01T00:00:00.005000+00:00"
+    assert fleet_templates.isoformat_utc(1_000_000_000) == "1970-01-01T00:00:01+00:00"
+    assert fleet_templates.isoformat_utc(1_001_001_000) == "1970-01-01T00:00:01.001001+00:00"
+}
+
+test "apply_tier_changes rewrites matching entries and timestamp" {
+    let registry = "{\"version\":1,\"templates\":[{\"id\":\"seed-task\",\"description\":\"seed\",\"version\":\"0.1.0\",\"tier\":\"experimental\",\"aliases\":[\"seed\"]},{\"id\":\"plan-task\",\"description\":\"plan\",\"version\":\"0.1.0\",\"tier\":\"curated\"}]}"
+    let changes = Vec.new<fleet_templates.TierChange>()
+    changes.push(fleet_templates.TierChange {
+        id: "seed-task",
+        old_tier: "experimental",
+        new_tier: "curated",
+    })
+    let updated = fleet_templates.apply_tier_changes(registry, changes, 5_000_000)
+    let expected = "{\n  \"version\": 1,\n  \"templates\": [\n    {\n      \"id\": \"seed-task\",\n      \"description\": \"seed\",\n      \"version\": \"0.1.0\",\n      \"tier\": \"curated\",\n      \"aliases\": [\n        \"seed\"\n      ],\n      \"updated_at\": \"1970-01-01T00:00:00.005000+00:00\"\n    },\n    {\n      \"id\": \"plan-task\",\n      \"description\": \"plan\",\n      \"version\": \"0.1.0\",\n      \"tier\": \"curated\"\n    }\n  ]\n}\n"
+    assert updated == expected
+    let reparsed = fleet_templates.parse_registry(updated)
+    assert reparsed.templates[0].tier == "curated"
+    assert reparsed.templates[1].tier == "curated"
+}
+
+test "apply_tier_changes replaces an existing updated_at field" {
+    let registry = "{\"templates\":[{\"id\":\"seed-task\",\"updated_at\":\"old\",\"tier\":\"experimental\"}]}"
+    let changes = Vec.new<fleet_templates.TierChange>()
+    changes.push(fleet_templates.TierChange {
+        id: "seed-task",
+        old_tier: "experimental",
+        new_tier: "curated",
+    })
+    let updated = fleet_templates.apply_tier_changes(registry, changes, 0)
+    assert updated.contains("\"updated_at\": \"1970-01-01T00:00:00+00:00\"")
+    assert !updated.contains("\"old\"")
+    assert updated.contains("\"tier\": \"curated\"")
+}
