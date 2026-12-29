@@ -95,7 +95,7 @@ Original env variables and defaults are preserved unless noted:
   resolved with `std.path.resolve` (equivalent to `cd && pwd`). `CI` is read
   from the environment for evalh-docker.
 - **backup-to-proxmox**: added `PROXMOX_TARGET`
-  (`root@100.94.96.120`), `PROXMOX_BACKUP_DEST` (`/mnt/vzsnap0/backups`), and
+  (`root@proxmox.invalid`), `PROXMOX_BACKUP_DEST` (`/mnt/vzsnap0/backups`), and
   `HOME`-relative sources (`$HOME/scrape/...`, `$HOME/hopper-research/`,
   `$HOME/.hermes/config.yaml`) replacing a fixed home path.
 - **audit-git-repos**: added `AUDIT_WORKSPACE` (default `$HOME`). Preserves

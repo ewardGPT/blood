@@ -14,7 +14,7 @@ pub struct ProxmoxConfig {
 
 pub fn resolve_proxmox_config(raw: ProxmoxEnvRaw) -> ProxmoxConfig {
     ProxmoxConfig {
-        target: env_text(raw.proxmox_target, "root@100.94.96.120"),
+        target: env_text(raw.proxmox_target, "root@proxmox.invalid"),
         dest: env_text(raw.proxmox_backup_dest, "/mnt/vzsnap0/backups"),
         home: home_or(raw.home, "/tmp"),
     }

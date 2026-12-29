@@ -220,18 +220,18 @@ test "upgrade plans configurable build and container run" {
 
 test "proxmox backup plan covers all rsync sources" {
     let cfg = resolve_proxmox_config(ProxmoxEnvRaw { home: .Some("/home/u") })
-    assert cfg.target == "root@100.94.96.120"
+    assert cfg.target == "root@proxmox.invalid"
     assert cfg.dest == "/mnt/vzsnap0/backups"
     let mkdir = proxmox_mkdir_plan(cfg, "2026-01-02")
     assert mkdir.program == "ssh"
-    assert mkdir.args[0] == "root@100.94.96.120"
+    assert mkdir.args[0] == "root@proxmox.invalid"
     assert mkdir.args[1] == "mkdir -p /mnt/vzsnap0/backups/daily/2026-01-02 /mnt/vzsnap0/backups/config /mnt/vzsnap0/backups/hopper-research"
     let plans = proxmox_rsync_plans(cfg, "2026-01-02")
     assert plans.len() == 5
-    assert join_vec_space(plans[0].args) == "-avz --no-owner --no-group /home/u/scrape/leads.db root@100.94.96.120:/mnt/vzsnap0/backups/daily/2026-01-02/"
-    assert join_vec_space(plans[2].args) == "-avz --no-owner --no-group /home/u/scrape/config/ root@100.94.96.120:/mnt/vzsnap0/backups/config/"
-    assert join_vec_space(plans[3].args) == "-avz --no-owner --no-group /home/u/hopper-research/ root@100.94.96.120:/mnt/vzsnap0/backups/hopper-research/"
-    assert join_vec_space(proxmox_du_plan(cfg, "2026-01-02").args) == "root@100.94.96.120 du -sh /mnt/vzsnap0/backups/daily/2026-01-02/"
+    assert join_vec_space(plans[0].args) == "-avz --no-owner --no-group /home/u/scrape/leads.db root@proxmox.invalid:/mnt/vzsnap0/backups/daily/2026-01-02/"
+    assert join_vec_space(plans[2].args) == "-avz --no-owner --no-group /home/u/scrape/config/ root@proxmox.invalid:/mnt/vzsnap0/backups/config/"
+    assert join_vec_space(plans[3].args) == "-avz --no-owner --no-group /home/u/hopper-research/ root@proxmox.invalid:/mnt/vzsnap0/backups/hopper-research/"
+    assert join_vec_space(proxmox_du_plan(cfg, "2026-01-02").args) == "root@proxmox.invalid du -sh /mnt/vzsnap0/backups/daily/2026-01-02/"
     assert proxmox_start_line("t") == "[t] Starting backup...\n"
     assert proxmox_complete_line("t") == "[t] Backup complete. Size:\n"
 }
