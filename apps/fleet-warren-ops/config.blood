@@ -1,0 +1,120 @@
+/// Environment-file parsing and neutral configuration defaults for fleet Warren ops.
+namespace fleet_warren_ops
+
+pub const DEFAULT_REPO: str = "ewardGPT/warren"
+pub const DEFAULT_GITHUB_API: str = "https://api.github.com"
+pub const DEFAULT_WARREN_API_URL: str = "http://localhost:8084"
+pub const DEFAULT_PROJECT_ID: str = "prj_j0skmpa5caac"
+pub const DEFAULT_CONTAINER: str = "warren"
+pub const DEFAULT_DB_PATH: str = "/data/warren.db"
+pub const DEFAULT_BURROW_ARCHIVE: str = "/data/burrow/archive"
+pub const DEFAULT_DATA_DIR: str = "/data"
+
+@derive(Eq, Show)
+pub struct EnvTokens {
+    pub github_token: Option<str>,
+    pub warren_api_token: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct TokenPair {
+    pub github_token: str,
+    pub warren_api_token: str,
+}
+
+@derive(Eq, Show)
+pub struct AutoMergeConfig {
+    pub repo: str,
+    pub github_api: str,
+    pub warren_api: str,
+    pub project_id: str,
+}
+
+/// Mirrors the original `.env` scan: any line containing the key text and `=`,
+/// taking the bytes after the first `=`, stripped; the last matching line wins.
+pub fn parse_env_tokens(text: str) -> EnvTokens {
+    let gh: Option<str> = .None
+    let token: Option<str> = .None
+    for line in text.lines() {
+        let eq_at: u64 = try { line.find("=")? } catch { NotFound { .. } => std.u64.MAX }
+        if eq_at == std.u64.MAX {
+            continue
+        }
+        if line.contains("GITHUB_TOKEN") {
+            let raw: str = line[eq_at + 1..]
+            gh = .Some(raw.trim())
+        }
+        if line.contains("WARREN_API_TOKEN") {
+            let raw: str = line[eq_at + 1..]
+            token = .Some(raw.trim())
+        }
+    }
+    EnvTokens { github_token: gh, warren_api_token: token }
+}
+
+/// The original `assert gh and token`: both tokens must be present and non-empty.
+pub fn require_tokens(tokens: EnvTokens) -> Option<TokenPair> {
+    let .Some(gh) = tokens.github_token else { return .None }
+    let .Some(token) = tokens.warren_api_token else { return .None }
+    if gh.len() == 0 || token.len() == 0 {
+        .None
+    } else {
+        .Some(TokenPair { github_token: gh.clone(), warren_api_token: token.clone() })
+    }
+}
+
+priv fn non_empty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => if text.len() == 0 { .None } else { .Some(text.clone()) },
+        .None => .None,
+    }
+}
+
+priv fn env_or(value: Option<str>, fallback: str) -> str {
+    match non_empty(value) {
+        .Some(text) => text,
+        .None => fallback.clone(),
+    }
+}
+
+/// Resolves `WARREN_ENV_FILE`, defaulting to `$HOME/warren/.env` (or `warren/.env`
+/// when HOME is absent) instead of a personal absolute path.
+pub fn resolve_env_file(override: Option<str>, home: Option<str>) -> str {
+    match non_empty(override) {
+        .Some(path) => path,
+        .None => match non_empty(home) {
+            .Some(home_dir) => std.path.join(home_dir, "warren/.env"),
+            .None => "warren/.env",
+        },
+    }
+}
+
+pub fn resolve_auto_merge_config(
+    repo: Option<str>,
+    github_api: Option<str>,
+    warren_api: Option<str>,
+    project_id: Option<str>,
+) -> AutoMergeConfig {
+    AutoMergeConfig {
+        repo: env_or(repo, DEFAULT_REPO),
+        github_api: env_or(github_api, DEFAULT_GITHUB_API),
+        warren_api: env_or(warren_api, DEFAULT_WARREN_API_URL),
+        project_id: env_or(project_id, DEFAULT_PROJECT_ID),
+    }
+}
+
+pub fn resolve_container(value: Option<str>) -> str {
+    env_or(value, DEFAULT_CONTAINER)
+}
+
+pub fn resolve_db_path(value: Option<str>) -> str {
+    env_or(value, DEFAULT_DB_PATH)
+}
+
+pub fn resolve_burrow_archive(value: Option<str>) -> str {
+    env_or(value, DEFAULT_BURROW_ARCHIVE)
+}
+
+pub fn resolve_data_dir(value: Option<str>) -> str {
+    env_or(value, DEFAULT_DATA_DIR)
+}

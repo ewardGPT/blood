@@ -1,0 +1,72 @@
+namespace fleet_warren_ops
+
+test "parse_env_tokens reads last matching values and trims whitespace" {
+    let text = "GITHUB_TOKEN = first \nWARREN_API_TOKEN=w1\nOTHER=1\nGITHUB_TOKEN=gh-final\nWARREN_API_TOKEN = warren-final  \n"
+    let tokens = parse_env_tokens(text)
+    assert tokens.github_token == .Some("gh-final")
+    assert tokens.warren_api_token == .Some("warren-final")
+}
+
+test "parse_env_tokens preserves values after the first equals and substring matching" {
+    let tokens = parse_env_tokens("MY_GITHUB_TOKEN=abc=def\nWARREN_API_TOKEN=xyz==\nNO_EQUALS_GITHUB_TOKEN\n")
+    assert tokens.github_token == .Some("abc=def")
+    assert tokens.warren_api_token == .Some("xyz==")
+}
+
+test "parse_env_tokens keeps quotes and ignores non-key lines" {
+    let tokens = parse_env_tokens("GITHUB_TOKEN=\"quoted\"\n# WARREN_API_TOKEN\n")
+    assert tokens.github_token == .Some("\"quoted\"")
+    assert tokens.warren_api_token == .None
+}
+
+test "parse_env_tokens empty input yields missing tokens" {
+    let tokens = parse_env_tokens("")
+    assert tokens.github_token == .None
+    assert tokens.warren_api_token == .None
+}
+
+test "require_tokens requires both tokens non-empty" {
+    let ok = EnvTokens { github_token: .Some("gh-test"), warren_api_token: .Some("warren-test") }
+    let pair = require_tokens(ok) ?? TokenPair { github_token: "?", warren_api_token: "?" }
+    assert pair.github_token == "gh-test"
+    assert pair.warren_api_token == "warren-test"
+    assert require_tokens(EnvTokens { github_token: .Some(""), warren_api_token: .Some("w") }) is .None
+    assert require_tokens(EnvTokens { github_token: .Some("g"), warren_api_token: .Some("") }) is .None
+    assert require_tokens(EnvTokens { github_token: .None, warren_api_token: .Some("w") }) is .None
+}
+
+test "resolve_env_file uses override, then HOME, then neutral relative default" {
+    assert resolve_env_file(.Some("/tmp/w.env"), .Some("/srv/test-home")) == "/tmp/w.env"
+    assert resolve_env_file(.Some(""), .Some("/srv/test-home")) == "/srv/test-home/warren/.env"
+    assert resolve_env_file(.None, .Some("/srv/test-home")) == "/srv/test-home/warren/.env"
+    assert resolve_env_file(.None, .None) == "warren/.env"
+    assert resolve_env_file(.None, .Some("")) == "warren/.env"
+}
+
+test "resolve_auto_merge_config supplies defaults and honors overrides" {
+    let defaults = resolve_auto_merge_config(.None, .None, .None, .None)
+    assert defaults.repo == "ewardGPT/warren"
+    assert defaults.github_api == "https://api.github.com"
+    assert defaults.warren_api == "http://localhost:8084"
+    assert defaults.project_id == "prj_j0skmpa5caac"
+    let custom = resolve_auto_merge_config(.Some("org/repo"), .Some("https://ghe.example"), .Some("http://127.0.0.1:9"), .Some("prj_x"))
+    assert custom.repo == "org/repo"
+    assert custom.github_api == "https://ghe.example"
+    assert custom.warren_api == "http://127.0.0.1:9"
+    assert custom.project_id == "prj_x"
+    let blanks = resolve_auto_merge_config(.Some(""), .Some(""), .Some(""), .Some(""))
+    assert blanks.repo == "ewardGPT/warren"
+    assert blanks.project_id == "prj_j0skmpa5caac"
+}
+
+test "container and path overrides fall back on absent or empty values" {
+    assert resolve_container(.None) == "warren"
+    assert resolve_container(.Some("warren-2")) == "warren-2"
+    assert resolve_container(.Some("")) == "warren"
+    assert resolve_db_path(.None) == "/data/warren.db"
+    assert resolve_db_path(.Some("/tmp/w.db")) == "/tmp/w.db"
+    assert resolve_burrow_archive(.None) == "/data/burrow/archive"
+    assert resolve_burrow_archive(.Some("/tmp/archive")) == "/tmp/archive"
+    assert resolve_data_dir(.None) == "/data"
+    assert resolve_data_dir(.Some("/var/data")) == "/var/data"
+}

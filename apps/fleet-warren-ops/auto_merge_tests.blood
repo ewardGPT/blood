@@ -1,0 +1,136 @@
+namespace fleet_warren_ops
+
+test "is_mechanical_title matches only the exact reap prefix" {
+    assert is_mechanical_title("chore(warren): drain seeds")
+    assert is_mechanical_title("chore(warren): ")
+    assert !is_mechanical_title("chore(warren):drain")
+    assert is_mechanical_title("chore(warren):  leading space is still prefix")
+    assert !is_mechanical_title("fix(warren): chore(warren): x")
+    assert !is_mechanical_title("")
+}
+
+test "all_files_under_seeds accepts only .seeds/ paths" {
+    assert all_files_under_seeds([])
+    assert all_files_under_seeds([".seeds/state.json"])
+    assert all_files_under_seeds([".seeds/a", ".seeds/nested/b"])
+    assert all_files_under_seeds([".seeds/"])
+    assert !all_files_under_seeds([".seeds"])
+    assert !all_files_under_seeds([".seedsx/a"])
+    assert !all_files_under_seeds(["./.seeds/a"])
+    assert !all_files_under_seeds([".seeds/a", "src/main.py"])
+    assert !all_files_under_seeds(["README.md"])
+}
+
+test "is_mechanical combines title and file safety checks" {
+    assert is_mechanical("chore(warren): drain", [".seeds/a", ".seeds/b"])
+    assert !is_mechanical("chore(warren): drain", [".seeds/a", "docs/x.md"])
+    assert !is_mechanical("docs: update", [".seeds/a"])
+    assert is_mechanical("chore(warren): empty", [])
+}
+
+test "github_repo_base and request urls trim trailing slashes" {
+    assert github_repo_base("https://api.github.com/", "org/repo") == "https://api.github.com/repos/org/repo"
+    assert github_repo_base("https://api.github.com///", "org/repo") == "https://api.github.com/repos/org/repo"
+    assert warren_api_base("http://localhost:8084/") == "http://localhost:8084"
+    assert warren_api_base("http://localhost:8084") == "http://localhost:8084"
+}
+
+test "list_open_pulls_request carries GitHub headers and 60s timeout" {
+    let req = list_open_pulls_request("https://api.github.com/repos/org/repo/", "gh-fixture")
+    assert req.method == HttpMethodKind.Get
+    assert req.url == "https://api.github.com/repos/org/repo/pulls?state=open&per_page=30"
+    assert req.body is .None
+    assert req.timeout_ms == 60_000
+    assert req.headers.len() == 3
+    assert req.headers[0].name == "Authorization"
+    assert req.headers[0].value == "Bearer gh-fixture"
+    assert req.headers[1].name == "Accept"
+    assert req.headers[1].value == "application/vnd.github+json"
+    assert req.headers[2].name == "Content-Type"
+    assert req.headers[2].value == "application/json"
+}
+
+test "pr_files_request targets the pull number files endpoint" {
+    let req = pr_files_request("https://api.github.com/repos/org/repo", "gh-fixture", 42)
+    assert req.method == HttpMethodKind.Get
+    assert req.url == "https://api.github.com/repos/org/repo/pulls/42/files"
+    assert req.timeout_ms == 60_000
+}
+
+test "merge_body and merge_request request squash merge with the PR title" {
+    assert merge_body("chore(warren): drain") == "{\"commit_title\": \"chore(warren): drain\", \"merge_method\": \"squash\"}"
+    assert merge_body("quote \" and slash \\") == "{\"commit_title\": \"quote \\\" and slash \\\\\", \"merge_method\": \"squash\"}"
+    let pr = OpenPr { number: 9, title: "chore(warren): seeds" }
+    let req = merge_request("https://api.github.com/repos/org/repo", "gh-fixture", pr)
+    assert req.method == HttpMethodKind.Put
+    assert req.url == "https://api.github.com/repos/org/repo/pulls/9/merge"
+    assert req.body == .Some(merge_body("chore(warren): seeds"))
+    assert req.headers[0].value == "Bearer gh-fixture"
+}
+
+test "refresh_request posts to the configured project with only auth header" {
+    let req = refresh_request("http://localhost:8084/", "prj_test", "warren-fixture")
+    assert req.method == HttpMethodKind.Post
+    assert req.url == "http://localhost:8084/projects/prj_test/refresh"
+    assert req.body is .None
+    assert req.timeout_ms == 120_000
+    assert req.headers.len() == 1
+    assert req.headers[0].name == "Authorization"
+    assert req.headers[0].value == "Bearer warren-fixture"
+}
+
+test "parse_open_prs reads numbers and titles in order with missing/null title as empty" {
+    let body = "[{\"number\":1,\"title\":\"chore(warren): a\"},{\"number\":2},{\"number\":3,\"title\":null}]"
+    let prs = parse_open_prs(body)?
+    assert prs.len() == 3
+    assert prs[0].number == 1 && prs[0].title == "chore(warren): a"
+    assert prs[1].number == 2 && prs[1].title == ""
+    assert prs[2].number == 3 && prs[2].title == ""
+}
+
+test "parse_open_prs refuses malformed payloads" {
+    assert (try { let _ = parse_open_prs("not json")?; false } catch { ApiError { .. } => true })
+    assert (try { let _ = parse_open_prs("{}")?; false } catch { ApiError { .. } => true })
+    assert (try { let _ = parse_open_prs("[{\"title\":\"x\"}]")?; false } catch { ApiError { .. } => true })
+    assert (try { let _ = parse_open_prs("[{\"number\":-1}]")?; false } catch { ApiError { .. } => true })
+    assert (try { let _ = parse_open_prs("[{\"number\":1,\"title\":7}]")?; false } catch { ApiError { .. } => true })
+    assert (try { let _ = parse_open_prs("[[]]")?; false } catch { ApiError { .. } => true })
+}
+
+test "parse_pr_files reads filenames and rejects bad entries" {
+    let files = parse_pr_files("[{\"filename\":\".seeds/a\"},{\"filename\":\"src/x.blood\"}]")?
+    assert files.len() == 2
+    assert files[0] == ".seeds/a"
+    assert files[1] == "src/x.blood"
+    assert parse_pr_files("[]")?.len() == 0
+    assert (try { let _ = parse_pr_files("[{\"sha\":\"x\"}]")?; false } catch { ApiError { .. } => true })
+    assert (try { let _ = parse_pr_files("{\"filename\":\".seeds/a\"}")?; false } catch { ApiError { .. } => true })
+}
+
+test "parse_merge_sha defaults missing sha to ? and rejects present non-strings" {
+    assert parse_merge_sha("{\"sha\":\"abcdef1234567890\"}")? == "abcdef1234567890"
+    assert parse_merge_sha("{}")? == "?"
+    assert parse_merge_sha("{\"merged\":true}")? == "?"
+    assert (try { let _ = parse_merge_sha("{\"sha\":null}")?; false } catch { ApiError { .. } => true })
+    assert (try { let _ = parse_merge_sha("{\"sha\":12}")?; false } catch { ApiError { .. } => true })
+    assert (try { let _ = parse_merge_sha("not json")?; false } catch { ApiError { .. } => true })
+}
+
+test "output line formatters truncate sha to 8 scalar columns" {
+    assert merged_line(7, "chore(warren): x", "0123456789abcdef") == "merged PR #7 (chore(warren): x) sha 01234567"
+    assert merged_line(8, "t", "abc") == "merged PR #8 (t) sha abc"
+    assert merged_line(9, "t", "?") == "merged PR #9 (t) sha ?"
+    assert merged_line(10, "t", "") == "merged PR #10 (t) sha "
+    assert merged_line(11, "t", "ééééééééé") == "merged PR #11 (t) sha éééééééé"
+    assert merge_failed_line(3, "HTTP Error 422: Unprocessable Entity") == "PR #3 merge failed: HTTP Error 422: Unprocessable Entity"
+    assert refresh_failed_line("boom") == "refresh failed: boom"
+}
+
+test "reason phrases and HTTP error messages mirror Python urllib error text" {
+    assert reason_phrase(404) == "Not Found"
+    assert reason_phrase(422) == "Unprocessable Entity"
+    assert reason_phrase(500) == "Internal Server Error"
+    assert reason_phrase(418) == "Unknown"
+    assert http_error_message(404) == "HTTP Error 404: Not Found"
+    assert http_error_message(422) == "HTTP Error 422: Unprocessable Entity"
+}

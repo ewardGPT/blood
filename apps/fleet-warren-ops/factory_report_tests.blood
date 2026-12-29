@@ -1,0 +1,178 @@
+namespace fleet_warren_ops
+
+priv fn error_text(row: std.json.Value) -> str {
+    match row.get_view("error") {
+        .Some(found) => python_str_value(found.to_owned()),
+        .None => "",
+    }
+}
+
+test "SQL builders embed the day window and expected clauses" {
+    let summary = summary_sql(7)
+    assert summary.starts_with("\nWITH recent AS (\n")
+    assert summary.contains("datetime('now', '-7 days')")
+    assert summary.contains("AS runs_total")
+    assert summary.contains("WHERE state='succeeded') AS runs_ok")
+    assert summary.contains("WHERE state='failed') AS runs_failed")
+    assert summary.contains("AS cycle_s_avg")
+    assert summary.contains("AS cost_usd")
+    assert summary.contains("AS prs_merged")
+    assert summary.ends_with("AS prs_merged;\n")
+
+    let stations = station_sql(30)
+    assert stations.contains("datetime('now', '-30 days')")
+    assert stations.contains("SELECT agent_name, state, COUNT(*) c,")
+    assert stations.contains("GROUP BY agent_name, state ORDER BY agent_name, c DESC;")
+
+    let failures = failures_sql(1)
+    assert failures.contains("datetime('now', '-1 days')")
+    assert failures.contains("WHERE state='failed' AND failure_reason IS NOT NULL")
+    assert failures.contains("ORDER BY c DESC LIMIT 6;")
+
+    let cycle = station_cycle_sql(14)
+    assert cycle.contains("datetime('now', '-14 days')")
+    assert cycle.contains("AS cycle_s")
+    assert cycle.contains("COUNT(*) n")
+    assert cycle.contains("GROUP BY agent_name;")
+}
+
+test "negative days preserve the naive Python f-string interpolation" {
+    assert summary_sql(-1).contains("datetime('now', '--1 days')")
+    assert station_sql(-2).contains("datetime('now', '--2 days')")
+}
+
+test "triggers SQL is static and bounded" {
+    assert triggers_sql() == "\nSELECT trigger_id, last_fired_at, last_run_id FROM triggers\nWHERE last_run_id IS NOT NULL ORDER BY last_fired_at DESC LIMIT 8;\n"
+}
+
+test "container_query_code embeds python string literals for db path and SQL" {
+    let code = container_query_code("SELECT 1", "/data/warren.db")
+    assert code.starts_with("import sqlite3,json;c=sqlite3.connect('/data/warren.db');print(json.dumps(")
+    assert code.contains("c.execute('SELECT 1')")
+    assert code.ends_with("for r in cur.fetchall()]))")
+    let quoted = container_query_code("SELECT 'a'", "/tmp/a'b.db")
+    assert quoted.contains("sqlite3.connect(\"/tmp/a'b.db\")")
+    assert quoted.contains("c.execute(\"SELECT 'a'\")")
+    let multiline = container_query_code("\nSELECT 'x'\n", "/data/warren.db")
+    assert multiline.contains("c.execute(\"\\nSELECT 'x'\\n\")")
+}
+
+test "container_query_argv builds docker exec python3 -c invocation" {
+    let argv = container_query_argv("warren-test", "/data/warren.db", "SELECT 1")
+    assert argv.len() == 5
+    assert argv[0] == "exec"
+    assert argv[1] == "warren-test"
+    assert argv[2] == "python3"
+    assert argv[3] == "-c"
+    assert argv[4] == container_query_code("SELECT 1", "/data/warren.db")
+}
+
+test "parse_rows returns row values and rejects invalid output" {
+    let rows = parse_rows("[{\"a\":1},{\"a\":2}]")?
+    assert rows.len() == 2
+    assert rows[0].get_view("a") is .Some(_)
+    assert rows[1].as_u64() is .None
+    assert parse_rows("[]")?.len() == 0
+    assert (try { let _ = parse_rows("not json")?; false } catch { ReportError { .. } => true })
+    assert (try { let _ = parse_rows("{\"a\":1}")?; false } catch { ReportError { .. } => true })
+}
+
+test "rows_value rebuilds a JSON array from rows" {
+    let rows = parse_rows("[{\"a\":1},{\"b\":\"x\"}]")?
+    let array = rows_value(rows)
+    assert array is .List { .. }
+    assert std.json.encode<std.json.Value>(array) == "[{\"a\":1},{\"b\":\"x\"}]"
+}
+
+test "error_row_value trims and truncates stderr to 200 scalar columns" {
+    let short = error_row_value("  boom  ")
+    assert error_text(short) == "boom"
+    let long: str = std.text.repeat("a", 250)
+    let row = error_row_value(long)
+    let msg = error_text(row)
+    assert msg.len() == 200
+    assert msg == std.text.repeat("a", 200)
+    let unicode: str = std.text.repeat("é", 205)
+    let row_u = error_row_value(unicode)
+    let msg_u = error_text(row_u)
+    assert std.text.char_count(msg_u) == 200
+}
+
+test "python_str_value mirrors Python str for scalar JSON values" {
+    let vals = std.json.Value.parse("[null,true,false,12.50,\"hi\"]")?
+    let .List { items } = vals else { return }
+    assert python_str_value(items.get(0)) == "None"
+    assert python_str_value(items.get(1)) == "True"
+    assert python_str_value(items.get(2)) == "False"
+    assert python_str_value(items.get(3)) == "12.50"
+    assert python_str_value(items.get(4)) == "hi"
+}
+
+test "summary_int and summary_float mirror Python .get(...) or 0 coercions" {
+    let summary = std.json.Value.parse("{\"n\":4,\"f\":3.75,\"zero\":0,\"t\":true,\"s\":\"2.5\",\"bad\":\"x\",\"nil\":null}")?
+    assert summary_int(summary, "n") == 4
+    assert summary_int(summary, "f") == 3
+    assert summary_int(summary, "zero") == 0
+    assert summary_int(summary, "t") == 1
+    assert summary_int(summary, "s") == 2
+    assert summary_int(summary, "bad") == 0
+    assert summary_int(summary, "nil") == 0
+    assert summary_int(summary, "missing") == 0
+    assert summary_float(summary, "n") == 4.0
+    assert summary_float(summary, "f") == 3.75
+    assert summary_float(summary, "s") == 2.5
+    assert summary_float(summary, "nil") == 0.0
+    assert summary_float(summary, "missing") == 0.0
+}
+
+test "format_report_text matches the Python factory report byte for byte" {
+    let summary = std.json.Value.parse("{\"runs_total\":5,\"runs_ok\":4,\"runs_failed\":1,\"cycle_s_avg\":12.5,\"cost_usd\":1.5,\"prs_merged\":2}")?
+    let agents = std.json.Value.parse("[{\"agent_name\":\"alpha\",\"state\":\"succeeded\",\"c\":3,\"cost\":1.25},{\"agent_name\":\"beta\",\"state\":\"failed\",\"c\":2,\"cost\":null}]")?
+    let failures = std.json.Value.parse("[{\"failure_reason\":\"timeout\",\"c\":2},{\"failure_reason\":\"tests_failed\",\"c\":1}]")?
+    let triggers = std.json.Value.parse("[{\"trigger_id\":\"nightly-drain\",\"last_fired_at\":\"2026-01-02 03:04:55.123\",\"last_run_id\":\"run_9\"}]")?
+    let cycle = std.json.Value.parse("[{\"agent_name\":\"alpha\",\"cycle_s\":12.5,\"n\":3},{\"agent_name\":\"beta\",\"cycle_s\":null,\"n\":0}]")?
+    let report = format_report_text(7, summary, agents, failures, triggers, cycle)
+    assert report.ok
+    assert report.error == ""
+    assert report.text == "=== warren factory report (last 7d) ===\nthroughput : 4 succeeded / 5 runs (80.0%)\ncycle time : 12s avg per succeeded run\ncost       : $1.500 total, $0.750 per merged PR (2 PRs)\n\n=== stations (agent x state) ===\n  alpha          succeeded       3  $1.250\n  beta           failed          2  $0.000\n\n=== top failure reasons ===\n  timeout                      2\n  tests_failed                 1\n\n=== scheduler: recent fired triggers ===\n  nightly-drain              fired 2026-01-02 03:04  run run_9\n\n=== cycle time per station (succeeded) ===\n  alpha               12s  n=3\n  beta                 0s  n=0\n"
+}
+
+test "format_report_text omits merged PR cost when there are no PRs" {
+    let summary = std.json.Value.parse("{\"runs_total\":0,\"runs_ok\":0,\"runs_failed\":0,\"cycle_s_avg\":null,\"cost_usd\":null,\"prs_merged\":0}")?
+    let empty = std.json.Value.parse("[]")?
+    let report = format_report_text(30, summary, empty.clone(), empty.clone(), empty.clone(), empty)
+    assert report.ok
+    assert report.text.contains("=== warren factory report (last 30d) ===")
+    assert report.text.contains("throughput : 0 succeeded / 0 runs (0.0%)")
+    assert report.text.contains("cycle time : 0s avg per succeeded run")
+    assert report.text.contains("cost       : $0.000 total, $0.000 per merged PR (0 PRs)")
+}
+
+test "format_report_text reports missing required row fields like Python KeyError" {
+    let summary = std.json.Value.parse("{\"error\":\"docker failed\"}")?
+    let bad_rows = std.json.Value.parse("[{\"error\":\"docker failed\"}]")?
+    let empty = std.json.Value.parse("[]")?
+    let report = format_report_text(7, summary, bad_rows, empty.clone(), empty.clone(), empty)
+    assert !report.ok
+    assert report.error == "KeyError: 'agent_name'"
+}
+
+test "format_report_json matches Python json.dumps(indent=1, ensure_ascii=True)" {
+    let summary = std.json.Value.parse("{\"runs_total\":5,\"runs_ok\":4,\"runs_failed\":1,\"cycle_s_avg\":12.5,\"cost_usd\":1.5,\"prs_merged\":2}")?
+    let agents = std.json.Value.parse("[{\"agent_name\":\"alpha\",\"state\":\"succeeded\",\"c\":3,\"cost\":1.25},{\"agent_name\":\"beta\",\"state\":\"failed\",\"c\":2,\"cost\":null}]")?
+    let failures = std.json.Value.parse("[{\"failure_reason\":\"timeout\",\"c\":2},{\"failure_reason\":\"tests_failed\",\"c\":1}]")?
+    let triggers = std.json.Value.parse("[{\"trigger_id\":\"nightly-drain\",\"last_fired_at\":\"2026-01-02 03:04:55.123\",\"last_run_id\":\"run_9\"}]")?
+    let got = format_report_json(summary, agents, failures, triggers)?
+    assert got == "{\n \"summary\": {\n  \"runs_total\": 5,\n  \"runs_ok\": 4,\n  \"runs_failed\": 1,\n  \"cycle_s_avg\": 12.5,\n  \"cost_usd\": 1.5,\n  \"prs_merged\": 2\n },\n \"by_station\": [\n  {\n   \"agent_name\": \"alpha\",\n   \"state\": \"succeeded\",\n   \"c\": 3,\n   \"cost\": 1.25\n  },\n  {\n   \"agent_name\": \"beta\",\n   \"state\": \"failed\",\n   \"c\": 2,\n   \"cost\": null\n  }\n ],\n \"top_failures\": [\n  {\n   \"failure_reason\": \"timeout\",\n   \"c\": 2\n  },\n  {\n   \"failure_reason\": \"tests_failed\",\n   \"c\": 1\n  }\n ],\n \"recent_triggers\": [\n  {\n   \"trigger_id\": \"nightly-drain\",\n   \"last_fired_at\": \"2026-01-02 03:04:55.123\",\n   \"last_run_id\": \"run_9\"\n  }\n ]\n}\n"
+}
+
+test "format_report_json matches Python for empty collections and non-ASCII escaping" {
+    let empty_obj = std.json.Value.parse("{}")?
+    let empty_arr = std.json.Value.parse("[]")?
+    let got = format_report_json(empty_obj, empty_arr.clone(), empty_arr.clone(), empty_arr)?
+    assert got == "{\n \"summary\": {},\n \"by_station\": [],\n \"top_failures\": [],\n \"recent_triggers\": []\n}\n"
+    let unicode_summary = std.json.Value.parse("{\"agent\":\"café\"}")?
+    let empty_arr2 = std.json.Value.parse("[]")?
+    let got_u = format_report_json(unicode_summary, empty_arr2.clone(), empty_arr2.clone(), empty_arr2)?
+    assert got_u == "{\n \"summary\": {\n  \"agent\": \"caf\\u00e9\"\n },\n \"by_station\": [],\n \"top_failures\": [],\n \"recent_triggers\": []\n}\n"
+}

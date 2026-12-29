@@ -1,0 +1,66 @@
+namespace fleet_warren_ops
+
+test "parse_cli with no arguments returns help" {
+    assert parse_cli([]) == Command.Help
+    assert parse_cli(["--help"]) == Command.Help
+    assert parse_cli(["-h"]) == Command.Help
+    assert parse_cli(["help"]) == Command.Help
+}
+
+test "parse_cli recognizes the three subcommands" {
+    assert parse_cli(["auto-merge"]) == Command.AutoMerge
+    assert parse_cli(["maintenance"]) == Command.Maintenance
+    assert parse_cli(["factory-report"]) == Command.FactoryReport { days: 7, as_json: false }
+    assert parse_cli(["auto-merge", "--help"]) == Command.Help
+    assert parse_cli(["maintenance", "-h"]) == Command.Help
+    assert parse_cli(["factory-report", "--help"]) == Command.Help
+}
+
+test "factory-report flags accept days and json in any order" {
+    assert parse_cli(["factory-report", "--days", "30"]) == Command.FactoryReport { days: 30, as_json: false }
+    assert parse_cli(["factory-report", "--json", "--days", "14"]) == Command.FactoryReport { days: 14, as_json: true }
+    assert parse_cli(["factory-report", "--days=1", "--json"]) == Command.FactoryReport { days: 1, as_json: true }
+}
+
+priv fn is_factory_report_days(cmd: Command, days: i64) -> bool {
+    match cmd {
+        .FactoryReport { days: actual, .. } => actual == days,
+        _ => false,
+    }
+}
+
+test "factory-report accepts signed and padded day values" {
+    assert is_factory_report_days(parse_cli(["factory-report", "--days", "+7"]), 7)
+    assert is_factory_report_days(parse_cli(["factory-report", "--days", "-3"]), -3)
+    assert is_factory_report_days(parse_cli(["factory-report", "--days", " 5 "]), 5)
+    assert is_factory_report_days(parse_cli(["factory-report", "--days", "1", "--days", "2"]), 2)
+}
+
+priv fn is_usage_error(cmd: Command) -> bool {
+    match cmd {
+        .UsageError { .. } => true,
+        _ => false,
+    }
+}
+
+test "parse_cli rejects missing subcommand arguments and bad factory-report flags" {
+    assert is_usage_error(parse_cli(["auto-merge", "extra"]))
+    assert is_usage_error(parse_cli(["maintenance", "--force"]))
+    assert is_usage_error(parse_cli(["nope"]))
+    assert is_usage_error(parse_cli(["factory-report", "--days"]))
+    assert is_usage_error(parse_cli(["factory-report", "--days", "abc"]))
+    assert is_usage_error(parse_cli(["factory-report", "--days="]))
+    assert is_usage_error(parse_cli(["factory-report", "--days", "7.5"]))
+    assert is_usage_error(parse_cli(["factory-report", "--wat"]))
+}
+
+test "help text documents subcommands and neutral env overrides" {
+    let help = help_text()
+    assert help.contains("fleet-warren-ops auto-merge")
+    assert help.contains("fleet-warren-ops factory-report [--days N] [--json]")
+    assert help.contains("fleet-warren-ops maintenance")
+    assert help.contains("WARREN_ENV_FILE")
+    assert help.contains("$$HOME/warren/.env")
+    assert help.contains("WARREN_REPO")
+    assert help.contains("WARREN_CONTAINER")
+}

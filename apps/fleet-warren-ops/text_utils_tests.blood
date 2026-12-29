@@ -1,0 +1,42 @@
+namespace fleet_warren_ops
+
+test "prefix_chars matches Python scalar slicing across ASCII and Unicode" {
+    assert prefix_chars("abcdef", 3) == "abc"
+    assert prefix_chars("abc", 10) == "abc"
+    assert prefix_chars("abc", 0) == ""
+    assert prefix_chars("", 5) == ""
+    assert prefix_chars("aé€😀bc", 4) == "aé€😀"
+    assert prefix_chars("aé€😀bc", 5) == "aé€😀b"
+}
+
+test "suffix_chars matches Python negative slicing across ASCII and Unicode" {
+    assert suffix_chars("abcdef", 3) == "def"
+    assert suffix_chars("abc", 10) == "abc"
+    assert suffix_chars("abc", 0) == ""
+    assert suffix_chars("", 2) == ""
+    assert suffix_chars("aé€😀bc", 4) == "€😀bc"
+    assert suffix_chars("aé€😀bc", 1) == "c"
+}
+
+test "pad_left and pad_right pad by Unicode scalar columns" {
+    assert pad_left("7", 4) == "   7"
+    assert pad_left("123456", 4) == "123456"
+    assert pad_right("ab", 5) == "ab   "
+    assert pad_right("abcdef", 4) == "abcdef"
+    assert pad_right("é", 3) == "é  "
+    assert pad_left("😀", 2) == " 😀"
+}
+
+test "python_repr quotes and escapes strings like Python" {
+    assert python_repr("abc") == "'abc'"
+    assert python_repr("a'b") == "\"a'b\""
+    assert python_repr("a\"b") == "'a\"b'"
+    assert python_repr("a'b\"c") == "'a\\'b\"c'"
+    assert python_repr("a\\b\n\t\r") == "'a\\\\b\\n\\t\\r'"
+    assert python_repr("\x01") == "'\\x01'"
+    assert python_repr("\x7f") == "'\\x7f'"
+}
+
+test "python_repr leaves non-ASCII scalars intact" {
+    assert python_repr("café") == "'café'"
+}

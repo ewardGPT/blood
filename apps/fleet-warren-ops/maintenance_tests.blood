@@ -1,0 +1,120 @@
+namespace fleet_warren_ops
+
+test "retention_code_for embeds the configured db path and bounded SQL loop" {
+    let code = retention_code_for("/data/warren.db")
+    assert code.contains("import sqlite3\n")
+    assert code.contains("c = sqlite3.connect('/data/warren.db')\n")
+    assert code.contains("while batches < 200:\n")
+    assert code.contains("DELETE FROM events WHERE rowid IN (")
+    assert code.contains("WHERE state IN ('failed','cancelled')")
+    assert code.contains("AND started_at < datetime('now','-14 days')")
+    assert code.contains("LIMIT 5000")
+    assert code.contains("if batches % 10 == 0:")
+    assert code.contains("PRAGMA wal_checkpoint(TRUNCATE)")
+    assert code.contains("print(f\"events_pruned={total} batches={batches}\")\n")
+    let custom = retention_code_for("/tmp/a'b.db")
+    assert custom.contains("sqlite3.connect(\"/tmp/a'b.db\")")
+}
+
+test "container_python_argv passes code via python3 -c" {
+    let argv = container_python_argv("warren-test", "print(1)\n")
+    assert argv.len() == 5
+    assert argv[0] == "exec"
+    assert argv[1] == "warren-test"
+    assert argv[2] == "python3"
+    assert argv[3] == "-c"
+    assert argv[4] == "print(1)\n"
+}
+
+test "archive_purge_shell preserves the original default shell script" {
+    let shell = archive_purge_shell("/data/burrow/archive")
+    assert shell == "find /data/burrow/archive -mindepth 1 -maxdepth 1 -type d -mmin +4320 -exec rm -rf {} + 2>/dev/null; echo -n 'archives_left='; ls /data/burrow/archive 2>/dev/null | wc -l; echo -n ' size='; du -sh /data/burrow/archive 2>/dev/null | cut -f1"
+}
+
+test "shell paths are quoted only when needed and escape single quotes" {
+    let spaced = archive_purge_shell("/data/my archive")
+    assert spaced.starts_with("find '/data/my archive' -mindepth 1")
+    assert spaced.contains("ls '/data/my archive' 2>/dev/null")
+    let quoted = archive_purge_shell("/tmp/a'b")
+    assert quoted.starts_with("find '/tmp/a'\\''b' -mindepth 1")
+    let dash = archive_purge_shell("-rf")
+    assert dash.starts_with("find '-rf' -mindepth 1")
+}
+
+test "archive_purge_argv and disk_check_argv use docker exec sh -c" {
+    let archive = archive_purge_argv("warren-test", "/data/burrow/archive")
+    assert archive.len() == 5
+    assert archive[0] == "exec"
+    assert archive[1] == "warren-test"
+    assert archive[2] == "sh"
+    assert archive[3] == "-c"
+    assert archive[4] == archive_purge_shell("/data/burrow/archive")
+    let disk = disk_check_argv("warren-test", "/data")
+    assert disk.len() == 5
+    assert disk[0] == "exec"
+    assert disk[1] == "warren-test"
+    assert disk[2] == "sh"
+    assert disk[3] == "-c"
+    assert disk[4] == disk_check_shell("/data")
+}
+
+test "disk_check_shell preserves the original df/awk pipeline" {
+    assert disk_check_shell("/data") == "df -h /data | tail -1 | awk '{print \"disk_used=\" $5 \" free=\" $4}'"
+    assert disk_check_shell("/var data") == "df -h '/var data' | tail -1 | awk '{print \"disk_used=\" $5 \" free=\" $4}'"
+}
+
+test "retention_stderr_excerpt strips then truncates to 200 scalar columns" {
+    assert retention_stderr_excerpt("  error text \n") == "error text"
+    let long: str = std.text.repeat("z", 250)
+    let excerpt = retention_stderr_excerpt(long)
+    assert excerpt.len() == 200
+    assert excerpt == std.text.repeat("z", 200)
+    let padded = retention_stderr_excerpt("  ${std.text.repeat("é", 205)}  ")
+    assert std.text.char_count(padded) == 200
+    assert retention_stderr_excerpt("  Traceback: boom  ") == "Traceback: boom"
+}
+
+test "format_maintenance_output joins retention archive and disk parts" {
+    let text = format_maintenance_output(MaintenanceOutput {
+        retention_stdout: "events_pruned=42 batches=2\n",
+        retention_stderr: "",
+        archive_stdout: "archives_left=1 size=2G\n",
+        disk_stdout: "disk_used=50% free=10G\n",
+    })
+    assert text == "events_pruned=42 batches=2 | archives_left=1 size=2G | disk_used=50% free=10G\n"
+}
+
+test "format_maintenance_output suppresses zero retention and adds traceback error" {
+    let zero = format_maintenance_output(MaintenanceOutput {
+        retention_stdout: "events_pruned=0 batches=0\n",
+        retention_stderr: "",
+        archive_stdout: "archives_left=0 size=\n",
+        disk_stdout: "disk_used=1% free=99G\n",
+    })
+    assert zero == "archives_left=0 size= | disk_used=1% free=99G\n"
+    let empty = format_maintenance_output(MaintenanceOutput {
+        retention_stdout: "",
+        retention_stderr: "no traceback here",
+        archive_stdout: "",
+        disk_stdout: "",
+    })
+    assert empty == " | \n"
+    let failed = format_maintenance_output(MaintenanceOutput {
+        retention_stdout: "events_pruned=5 batches=1\n",
+        retention_stderr: "  Traceback (most recent call last): boom  ",
+        archive_stdout: "left=2 size=3G\n",
+        disk_stdout: "disk_used=2% free=98G\n",
+    })
+    assert failed == "events_pruned=5 batches=1 | retention_error: Traceback (most recent call last): boom | left=2 size=3G | disk_used=2% free=98G\n"
+}
+
+test "format_maintenance_output truncates traceback tail to 120 chars of the 200 excerpt" {
+    let long_err: str = "Traceback: ${std.text.repeat("x", 250)}END"
+    let text = format_maintenance_output(MaintenanceOutput {
+        retention_stdout: "",
+        retention_stderr: long_err,
+        archive_stdout: "",
+        disk_stdout: "disk_used=3% free=97G\n",
+    })
+    assert text == "retention_error: ${std.text.repeat("x", 120)} |  | disk_used=3% free=97G\n"
+}
