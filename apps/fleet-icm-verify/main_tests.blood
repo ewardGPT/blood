@@ -1,0 +1,362 @@
+namespace fleet_icm_verify_tests
+
+priv fn ctx() -> fleet_icm_verify.Context {
+    fleet_icm_verify.context_for("/ws", "/home/u")
+}
+
+test "clean_token trims punctuation, whitespace, and line selectors" {
+    assert fleet_icm_verify.clean_token(" docs/a.md:10-20 ") == "docs/a.md"
+    assert fleet_icm_verify.clean_token("docs/a.md,") == "docs/a.md"
+    assert fleet_icm_verify.clean_token("docs/a.md:12)") == "docs/a.md"
+    assert fleet_icm_verify.clean_token("docs/a.md`") == "docs/a.md"
+    assert fleet_icm_verify.clean_token("file.md:5") == "file.md"
+    assert fleet_icm_verify.clean_token("file.md:raw:5") == "file.md"
+}
+
+test "clean_token removes the leftmost matching selector colon" {
+    assert fleet_icm_verify.clean_token("a:raw:5") == "a"
+    assert fleet_icm_verify.clean_token("a:12:34") == "a:12"
+    assert fleet_icm_verify.clean_token("a:b:12") == "a:b"
+    assert fleet_icm_verify.clean_token("file.md:50-") == "file.md"
+    assert fleet_icm_verify.clean_token("foo:bar") == "foo:bar"
+    assert fleet_icm_verify.clean_token("   ") == ""
+}
+
+test "match_rel_path accepts counted and plain first segments" {
+    assert fleet_icm_verify.match_rel_path("docs/a.md")
+    assert fleet_icm_verify.match_rel_path("01_L0/notes/readme.md")
+    assert fleet_icm_verify.match_rel_path("src/a.b-c_d/e")
+    assert fleet_icm_verify.match_rel_path("12_/x")
+    assert fleet_icm_verify.match_rel_path("123_abc/x")
+    assert fleet_icm_verify.match_rel_path("dir/.hidden")
+}
+
+test "match_rel_path rejects non-path shapes" {
+    assert !fleet_icm_verify.match_rel_path("file.md")
+    assert !fleet_icm_verify.match_rel_path("docs/")
+    assert !fleet_icm_verify.match_rel_path("docs//a.md")
+    assert !fleet_icm_verify.match_rel_path("/docs/a.md")
+    assert !fleet_icm_verify.match_rel_path("docs/a b.md")
+    assert !fleet_icm_verify.match_rel_path("a.b/c")
+    assert !fleet_icm_verify.match_rel_path("")
+}
+
+test "extract_from_line yields link tokens and ignores malformed links" {
+    let one = fleet_icm_verify.extract_from_line("[ok](docs/a.md)", "/home/u")
+    assert one.len() == 1
+    assert one[0].kind == fleet_icm_verify.CandidateKind.Link
+    assert one[0].token == "docs/a.md"
+    assert fleet_icm_verify.extract_from_line("[x](a b.md)", "/home/u").len() == 0
+    assert fleet_icm_verify.extract_from_line("[x](docs/a.md \"title\")", "/home/u").len() == 0
+    assert fleet_icm_verify.extract_from_line("[x]()", "/home/u").len() == 0
+}
+
+test "extract_from_line finds multiple links in source order" {
+    let got = fleet_icm_verify.extract_from_line("[a](x/a.md) and [b](y/b.md)", "/home/u")
+    assert got.len() == 2
+    assert got[0].token == "x/a.md"
+    assert got[1].token == "y/b.md"
+}
+
+test "extract_from_line scans absolute paths under HOME and vetoes word prefixes" {
+    let got = fleet_icm_verify.extract_from_line("see /home/u/a.md and /home/u/", "/home/u")
+    assert got.len() == 2
+    assert got[0].kind == fleet_icm_verify.CandidateKind.Abs
+    assert got[0].token == "/home/u/a.md"
+    assert got[1].token == "/home/u/"
+    assert fleet_icm_verify.extract_from_line("foo/home/u/a.md", "/home/u").len() == 0
+}
+
+test "extract_from_line finds tilde paths only at token starts" {
+    let got = fleet_icm_verify.extract_from_line("~/docs/a.md and ~/x", "/home/u")
+    assert got.len() == 2
+    assert got[0].kind == fleet_icm_verify.CandidateKind.Tilde
+    assert got[0].token == "~/docs/a.md"
+    assert got[1].token == "~/x"
+    assert fleet_icm_verify.extract_from_line("a~/x", "/home/u").len() == 0
+    assert fleet_icm_verify.extract_from_line("~~/x", "/home/u").len() == 0
+}
+
+test "extract_from_line extracts code-span relative and path-like tokens" {
+    let got = fleet_icm_verify.extract_from_line("`bin/file.md --json` and `./dot/x` and `foo`", "/home/u")
+    assert got.len() == 1
+    assert got[0].kind == fleet_icm_verify.CandidateKind.Rel
+    assert got[0].token == "bin/file.md"
+    let trimmed = fleet_icm_verify.extract_from_line("`  dir/a.md   --flag`", "/home/u")
+    assert trimmed.len() == 1
+    assert trimmed[0].token == "dir/a.md"
+}
+
+test "extract_from_line keeps overlapping abs/tilde rule candidates before code candidates" {
+    let got = fleet_icm_verify.extract_from_line("`/home/u/x.md` and `~/y.md`", "/home/u")
+    assert got.len() == 4
+    assert got[0].kind == fleet_icm_verify.CandidateKind.Abs
+    assert got[0].token == "/home/u/x.md"
+    assert got[1].kind == fleet_icm_verify.CandidateKind.Tilde
+    assert got[1].token == "~/y.md"
+    assert got[2].kind == fleet_icm_verify.CandidateKind.Code
+    assert got[3].kind == fleet_icm_verify.CandidateKind.Code
+}
+
+test "extract_from_line handles doubled backticks like the Python regex scan" {
+    let got = fleet_icm_verify.extract_from_line("``dir/x.md``", "/home/u")
+    assert got.len() == 1
+    assert got[0].kind == fleet_icm_verify.CandidateKind.Rel
+    assert got[0].token == "dir/x.md"
+}
+
+test "split_lines_py handles LF, CRLF, lone CR, and trailing newline" {
+    let a = fleet_icm_verify.split_lines_py("a\nb\n")
+    assert a.len() == 2
+    assert a[0] == "a"
+    assert a[1] == "b"
+    let b = fleet_icm_verify.split_lines_py("a\r\n\r\nb\rc")
+    assert b.len() == 4
+    assert b[0] == "a"
+    assert b[1] == ""
+    assert b[2] == "b"
+    assert b[3] == "c"
+    assert fleet_icm_verify.split_lines_py("").len() == 0
+}
+
+test "should_ignore_line matches the explicit escape marker" {
+    assert fleet_icm_verify.should_ignore_line("see docs/x.md icm-verify:ignore")
+    assert !fleet_icm_verify.should_ignore_line("icm-verify checks docs/x.md")
+}
+
+test "skip helpers cover skip prefixes, chars, dirs, and first segments" {
+    assert fleet_icm_verify.starts_with_skip_prefix("https://example.com/x")
+    assert fleet_icm_verify.starts_with_skip_prefix("#anchor")
+    assert fleet_icm_verify.starts_with_skip_prefix("git@github.com:a/b")
+    assert !fleet_icm_verify.starts_with_skip_prefix("docs/a.md")
+    assert fleet_icm_verify.has_skip_char("docs/{x}.md")
+    assert fleet_icm_verify.has_skip_char("docs/a*b.md")
+    assert fleet_icm_verify.has_skip_char("docs/a\\b.md")
+    assert !fleet_icm_verify.has_skip_char("docs/a-b_c.md")
+    assert fleet_icm_verify.is_skip_dir(".git")
+    assert fleet_icm_verify.is_skip_dir("05_Working_Artifacts") == false
+    assert fleet_icm_verify.first_segment("docs/a/b.md") == "docs"
+    assert fleet_icm_verify.first_segment("bare") == "bare"
+}
+
+test "home helpers expand tilde and normalize trailing slashes" {
+    assert fleet_icm_verify.home_prefix("/home/u") == "/home/u/"
+    assert fleet_icm_verify.home_prefix("/home/u/") == "/home/u/"
+    assert fleet_icm_verify.home_prefix("/") == "/"
+    assert fleet_icm_verify.expand_tilde("~/x", "/home/u") == "/home/u/x"
+    assert fleet_icm_verify.expand_tilde("~", "/home/u") == "/home/u"
+    assert fleet_icm_verify.expand_tilde("~other/x", "/home/u") == "~other/x"
+    assert fleet_icm_verify.expand_tilde("/abs", "/home/u") == "/abs"
+    assert fleet_icm_verify.normalize_home("/home/u/") == "/home/u"
+    assert fleet_icm_verify.normalize_home("/") == "/"
+    assert fleet_icm_verify.normalize_home("") == "."
+    assert fleet_icm_verify.default_root("/home/u") == "/home/u/ICM"
+}
+
+test "parent_or_self mirrors pathlib parents" {
+    assert fleet_icm_verify.parent_or_self("/ws/L0/a.md") == "/ws/L0"
+    assert fleet_icm_verify.parent_or_self("/ws") == "/"
+    assert fleet_icm_verify.parent_or_self("/") == "/"
+    assert fleet_icm_verify.parent_or_self("a") == "."
+    assert fleet_icm_verify.parent_or_self("") == "."
+}
+
+test "relative_bases orders source dir, root, root parent, HOME" {
+    assert fleet_icm_verify.relative_bases("/ws/L0/notes.md", "/ws", "/home/u")
+        == ["/ws/L0", "/ws", "/", "/home/u"]
+}
+
+test "classify_resolution skips empty, relative dots, prefixes, and unsafe chars" {
+    let c = ctx()
+    let src = "/ws/L0/notes.md"
+    assert fleet_icm_verify.classify_resolution("", src, c) == fleet_icm_verify.Resolved.Skip
+    assert fleet_icm_verify.classify_resolution(".", src, c) == fleet_icm_verify.Resolved.Skip
+    assert fleet_icm_verify.classify_resolution("..", src, c) == fleet_icm_verify.Resolved.Skip
+    assert fleet_icm_verify.classify_resolution("/", src, c) == fleet_icm_verify.Resolved.Skip
+    assert fleet_icm_verify.classify_resolution("http://x/y", src, c) == fleet_icm_verify.Resolved.Skip
+    assert fleet_icm_verify.classify_resolution("#frag", src, c) == fleet_icm_verify.Resolved.Skip
+    assert fleet_icm_verify.classify_resolution("docs/{x}.md", src, c) == fleet_icm_verify.Resolved.Skip
+    assert fleet_icm_verify.classify_resolution("docs/a[1].md", src, c) == fleet_icm_verify.Resolved.Skip
+}
+
+test "classify_resolution resolves tilde and HOME-prefixed absolute targets" {
+    let c = ctx()
+    let src = "/ws/L0/notes.md"
+    assert fleet_icm_verify.classify_resolution("~/docs/a.md", src, c)
+        == fleet_icm_verify.Resolved.Direct { target: "/home/u/docs/a.md" }
+    assert fleet_icm_verify.classify_resolution("/home/u/x.md", src, c)
+        == fleet_icm_verify.Resolved.Direct { target: "/home/u/x.md" }
+    assert fleet_icm_verify.classify_resolution("/home/other/x.md", src, c) == fleet_icm_verify.Resolved.Skip
+    assert fleet_icm_verify.classify_resolution("/etc/passwd", src, c) == fleet_icm_verify.Resolved.Skip
+}
+
+test "classify_resolution yields ordered relative bases" {
+    let c = ctx()
+    let got = fleet_icm_verify.classify_resolution("docs/a.md", "/ws/L0/notes.md", c)
+    let expected = fleet_icm_verify.Resolved.Relative { bases: ["/ws/L0", "/ws", "/", "/home/u"] }
+    assert got == expected
+    let bare = fleet_icm_verify.classify_resolution("docs", "/ws/L0/notes.md", c)
+    let bare_expected = fleet_icm_verify.Resolved.Relative { bases: ["/ws/L0", "/ws", "/", "/home/u"] }
+    assert bare == bare_expected
+}
+
+test "select_relative picks the first base whose first segment is a directory" {
+    let bases = fleet_icm_verify.relative_bases("/ws/L0/notes.md", "/ws", "/home/u")
+    assert fleet_icm_verify.select_relative("L0/a.md", bases, [false, true, false, false])
+        == .Some("/ws/L0/a.md")
+    assert fleet_icm_verify.select_relative("L0/a.md", bases, [true, false, false, false])
+        == .Some("/ws/L0/L0/a.md")
+    assert fleet_icm_verify.select_relative("L0/a.md", bases, [false, false, false, true])
+        == .Some("/home/u/L0/a.md")
+    assert fleet_icm_verify.select_relative("L0/a.md", bases, [false, false, false, false]) == .None
+}
+
+test "parse_args reads flags before and after the positional root" {
+    assert fleet_icm_verify.parse_args(["--json", "/ws", "--quiet", "--include-artifacts", "--strict-links"])
+        == fleet_icm_verify.Command.Run {
+            root: .Some("/ws"),
+            include_artifacts: true,
+            quiet: true,
+            strict_links: true,
+            json: true,
+        }
+    assert fleet_icm_verify.parse_args(["/ws"]) == fleet_icm_verify.Command.Run {
+        root: .Some("/ws"),
+        include_artifacts: false,
+        quiet: false,
+        strict_links: false,
+        json: false,
+    }
+    assert fleet_icm_verify.parse_args([]) == fleet_icm_verify.Command.Run {
+        root: .None,
+        include_artifacts: false,
+        quiet: false,
+        strict_links: false,
+        json: false,
+    }
+}
+
+test "parse_args honors double-dash positional safety and lone dash" {
+    assert fleet_icm_verify.parse_args(["--", "--json"]) == fleet_icm_verify.Command.Run {
+        root: .Some("--json"),
+        include_artifacts: false,
+        quiet: false,
+        strict_links: false,
+        json: false,
+    }
+    assert fleet_icm_verify.parse_args(["-"]) == fleet_icm_verify.Command.Run {
+        root: .Some("-"),
+        include_artifacts: false,
+        quiet: false,
+        strict_links: false,
+        json: false,
+    }
+}
+
+test "parse_args help wins over other arguments but not after double-dash" {
+    assert fleet_icm_verify.parse_args(["-h"]) == fleet_icm_verify.Command.Help
+    assert fleet_icm_verify.parse_args(["--bogus", "-h"]) == fleet_icm_verify.Command.Help
+    let after = fleet_icm_verify.parse_args(["--", "-h"])
+    assert after == fleet_icm_verify.Command.Run {
+        root: .Some("-h"),
+        include_artifacts: false,
+        quiet: false,
+        strict_links: false,
+        json: false,
+    }
+}
+
+test "parse_args reports argparse-shaped errors" {
+    assert fleet_icm_verify.parse_args(["--bogus"])
+        == fleet_icm_verify.Command.Error { message: "unrecognized arguments: --bogus" }
+    assert fleet_icm_verify.parse_args(["a", "b"])
+        == fleet_icm_verify.Command.Error { message: "unrecognized arguments: b" }
+    assert fleet_icm_verify.parse_args(["--json=true"])
+        == fleet_icm_verify.Command.Error { message: "argument --json: ignored explicit argument 'true'" }
+    assert fleet_icm_verify.parse_args(["--quiet=x"])
+        == fleet_icm_verify.Command.Error { message: "argument --quiet: ignored explicit argument 'x'" }
+}
+
+test "help and usage text match argparse layout" {
+    assert fleet_icm_verify.usage_line()
+        == "usage: icm-verify [-h] [--include-artifacts] [--quiet] [--strict-links]\n                  [--json]\n                  [root]"
+    let help = fleet_icm_verify.help_text()
+    assert help.starts_with("usage: icm-verify [-h] [--include-artifacts]")
+    assert help.contains("validate ICM workspace references")
+    assert help.contains("--include-artifacts  also check 05_Working_Artifacts (historical run output)")
+    assert help.contains("--json\n")
+}
+
+test "kind_label maps every candidate kind to its report tag" {
+    assert fleet_icm_verify.kind_label(.Link) == "link"
+    assert fleet_icm_verify.kind_label(.Abs) == "abs"
+    assert fleet_icm_verify.kind_label(.Tilde) == "tilde"
+    assert fleet_icm_verify.kind_label(.Code) == "code"
+    assert fleet_icm_verify.kind_label(.Rel) == "rel"
+}
+
+test "json_string matches Python ensure_ascii escapes" {
+    assert fleet_icm_verify.json_string("plain") == "\"plain\""
+    assert fleet_icm_verify.json_string("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert fleet_icm_verify.json_string("a\nb\tc") == "\"a\\nb\\tc\""
+    assert fleet_icm_verify.json_string("é😀") == "\"\\u00e9\\ud83d\\ude00\""
+    let del = "a"
+    std.text.push_scalar(mut del, 127)
+    assert fleet_icm_verify.json_string(del) == "\"a\\u007f\""
+    let nul = "a"
+    std.text.push_scalar(mut nul, 0)
+    assert fleet_icm_verify.json_string(nul) == "\"a\\u0000\""
+}
+
+test "render_json matches Python indent-2 output" {
+    let findings = Vec.new<fleet_icm_verify.Finding>()
+    findings.push(fleet_icm_verify.Finding {
+        file: "ws/L0/a.md",
+        line: 3,
+        kind: .Link,
+        token: "docs/missing.md",
+    })
+    findings.push(fleet_icm_verify.Finding {
+        file: "ws/L0/a.md",
+        line: 4,
+        kind: .Code,
+        token: "~/missing.md",
+    })
+    let report = fleet_icm_verify.ScanReport { root: "/tmp/ws", files: 2, findings }
+    let want = "{\n  \"root\": \"/tmp/ws\",\n  \"files\": 2,\n  \"missing\": [\n    {\n      \"file\": \"ws/L0/a.md\",\n      \"line\": 3,\n      \"kind\": \"link\",\n      \"token\": \"docs/missing.md\"\n    },\n    {\n      \"file\": \"ws/L0/a.md\",\n      \"line\": 4,\n      \"kind\": \"code\",\n      \"token\": \"~/missing.md\"\n    }\n  ]\n}"
+    assert fleet_icm_verify.render_json(report) == want
+}
+
+test "render_json prints an empty missing array compactly" {
+    let report = fleet_icm_verify.ScanReport { root: "/tmp/ws", files: 0, findings: [] }
+    let want = "{\n  \"root\": \"/tmp/ws\",\n  \"files\": 0,\n  \"missing\": []\n}"
+    assert fleet_icm_verify.render_json(report) == want
+}
+
+test "render_text prints findings and the L0-L3 summary" {
+    let findings = Vec.new<fleet_icm_verify.Finding>()
+    findings.push(fleet_icm_verify.Finding {
+        file: "ws/L0/a.md",
+        line: 3,
+        kind: .Link,
+        token: "docs/missing.md",
+    })
+    let report = fleet_icm_verify.ScanReport { root: "/tmp/ws", files: 1, findings }
+    assert fleet_icm_verify.render_text(report, false)
+        == "MISSING  ws/L0/a.md:3  [link] docs/missing.md\n\nicm-verify: 1 markdown files checked [L0-L3 (artifacts skipped)], 1 unresolved reference(s) in /tmp/ws\n"
+}
+
+test "render_text prints only the summary when clean and flips scope for artifacts" {
+    let report = fleet_icm_verify.ScanReport { root: "/tmp/ws", files: 3, findings: [] }
+    assert fleet_icm_verify.render_text(report, false)
+        == "\nicm-verify: 3 markdown files checked [L0-L3 (artifacts skipped)], 0 unresolved reference(s) in /tmp/ws\n"
+    assert fleet_icm_verify.render_text(report, true)
+        == "\nicm-verify: 3 markdown files checked [L0-L4 (artifacts included)], 0 unresolved reference(s) in /tmp/ws\n"
+}
+
+test "context_for records the resolved root, parent, and home" {
+    let c = fleet_icm_verify.context_for("/ws", "/home/u")
+    assert c.root == "/ws"
+    assert c.root_parent == "/"
+    assert c.home == "/home/u"
+}
