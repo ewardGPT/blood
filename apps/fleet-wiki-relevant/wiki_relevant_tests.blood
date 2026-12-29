@@ -1,0 +1,109 @@
+namespace fleet_wiki_relevant_tests
+
+test "tokens lowercases, keeps hyphens, and drops stopwords and short words" {
+    let got = fleet_wiki_relevant.tokens("The EVAL-Harness and a loop-engineering of TO")
+    assert got.len() == 2
+    assert got.contains_str("eval-harness")
+    assert got.contains_str("loop-engineering")
+}
+
+test "tokens ignores punctuation and keeps numeric tokens" {
+    let got = fleet_wiki_relevant.tokens("agent-fleet, graph2; x y z")
+    assert got.contains_str("agent-fleet")
+    assert got.contains_str("graph2")
+    assert !got.contains_str("x")
+}
+
+test "parse_frontmatter reads quoted title, description, and inline tags" {
+    let text = "---\ntitle: \"Agent Cortex\"\ndescription: 'Retired helper'\ntags: [agent-fleet, cortex, \"memory\"]\n---\nbody"
+    let meta = fleet_wiki_relevant.parse_frontmatter(text) ?? fleet_wiki_relevant.Meta { title: "", description: "", tags: [] }
+    assert meta.title == "Agent Cortex"
+    assert meta.description == "Retired helper"
+    assert meta.tags.len() == 3
+    assert meta.tags[0] == "agent-fleet"
+    assert meta.tags[1] == "cortex"
+    assert meta.tags[2] == "memory"
+}
+
+test "parse_frontmatter reads block tags and ignores unrelated keys" {
+    let text = "---\ntitle: Plain\ntags:\n  - wiki\n  - process\nstatus: stable\n---\nbody"
+    let meta = fleet_wiki_relevant.parse_frontmatter(text) ?? fleet_wiki_relevant.Meta { title: "", description: "", tags: [] }
+    assert meta.title == "Plain"
+    assert meta.description == ""
+    assert meta.tags.len() == 2
+    assert meta.tags[0] == "wiki"
+    assert meta.tags[1] == "process"
+}
+
+test "parse_frontmatter rejects text without delimiters" {
+    assert fleet_wiki_relevant.parse_frontmatter("# no frontmatter") is .None
+    assert fleet_wiki_relevant.parse_frontmatter("---\ntitle: missing close\n") is .None
+}
+
+test "page_allowed skips index pages and raw or archive directories" {
+    assert fleet_wiki_relevant.page_allowed("entities/alpha.md")
+    assert !fleet_wiki_relevant.page_allowed("index.md")
+    assert !fleet_wiki_relevant.page_allowed("concepts/index.md")
+    assert !fleet_wiki_relevant.page_allowed("raw/articles/a.md")
+    assert !fleet_wiki_relevant.page_allowed("entities/_archive/old.md")
+}
+
+test "score counts overlapping query tokens across title, description, and tags" {
+    let q = fleet_wiki_relevant.tokens("memory graph fleet")
+    let meta = fleet_wiki_relevant.Meta {
+        title: "Agent Fleet Memory",
+        description: "graph store",
+        tags: ["memory"],
+    }
+    assert fleet_wiki_relevant.score(q, meta) == 3
+}
+
+test "rank keeps positive scores, orders descending, and takes top three" {
+    let q = fleet_wiki_relevant.tokens("alpha beta")
+    let pages = Vec.new<fleet_wiki_relevant.Page>()
+    pages.push(fleet_wiki_relevant.Page {
+        rel: "entities/none.md",
+        meta: fleet_wiki_relevant.Meta { title: "gamma", description: "", tags: [] },
+    })
+    pages.push(fleet_wiki_relevant.Page {
+        rel: "entities/one.md",
+        meta: fleet_wiki_relevant.Meta { title: "alpha", description: "", tags: [] },
+    })
+    pages.push(fleet_wiki_relevant.Page {
+        rel: "entities/two.md",
+        meta: fleet_wiki_relevant.Meta { title: "alpha beta", description: "", tags: [] },
+    })
+    pages.push(fleet_wiki_relevant.Page {
+        rel: "entities/three.md",
+        meta: fleet_wiki_relevant.Meta { title: "alpha", description: "", tags: ["beta"] },
+    })
+    pages.push(fleet_wiki_relevant.Page {
+        rel: "entities/four.md",
+        meta: fleet_wiki_relevant.Meta { title: "alpha", description: "", tags: [] },
+    })
+    let got = fleet_wiki_relevant.rank(q, pages)
+    assert got.len() == 3
+    assert got[0].page.rel == "entities/two.md"
+    assert got[0].score == 2
+    assert got[1].page.rel == "entities/three.md"
+    assert got[2].page.rel == "entities/one.md"
+}
+
+test "render_match formats title, path, and description with fallback title" {
+    let with_title = fleet_wiki_relevant.Match {
+        score: 2,
+        page: fleet_wiki_relevant.Page {
+            rel: "entities/a.md",
+            meta: fleet_wiki_relevant.Meta { title: "Alpha", description: "desc", tags: [] },
+        },
+    }
+    assert fleet_wiki_relevant.render_match(with_title) == "- [Alpha](~/wiki/entities/a.md) — desc\n"
+    let no_title = fleet_wiki_relevant.Match {
+        score: 1,
+        page: fleet_wiki_relevant.Page {
+            rel: "entities/b.md",
+            meta: fleet_wiki_relevant.Meta { title: "", description: "", tags: [] },
+        },
+    }
+    assert fleet_wiki_relevant.render_match(no_title) == "- [entities/b.md](~/wiki/entities/b.md) — \n"
+}
