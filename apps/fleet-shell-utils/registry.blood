@@ -1,0 +1,110 @@
+namespace fleet_shell_utils
+
+/// One `templates[]` catalog record, preserving the fields the ported tools use.
+pub struct TemplateEntry {
+    pub id: str,
+    pub path: Option<str>,
+    pub description: Option<str>,
+    pub version: Option<str>,
+    pub kind: Option<str>,
+    pub tier: str,
+    pub aliases: Vec<str>,
+}
+
+/// Parsed `templates/registry.json`.
+pub struct Registry {
+    pub templates: Vec<TemplateEntry>,
+}
+
+/// Fetch an object field, cloning it (matching the script's `.get`).
+pub fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(value.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+/// Convert a JSON scalar to its Python `str()` text; null is `None` here so
+/// callers that want the literal text can use `json_scalar_or_none`.
+pub fn json_scalar(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: raw } => .Some(raw.clone()),
+        .Number { value: number } => .Some(number.text.clone()),
+        .Bool { value: flag } => .Some(if flag { "True" } else { "False" }),
+        .Null => .None,
+        .List { .. } | .Object { .. } => .None,
+    }
+}
+
+pub fn field_scalar(value: std.json.Value, key: str) -> Option<str> {
+    match json_field(value, key) {
+        .Some(field) => json_scalar(field),
+        .None => .None,
+    }
+}
+
+priv fn parse_aliases(value: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match json_field(value, key) {
+        .Some(field) => {
+            if field is .List { .. } {
+                let n = field.len()
+                for i in 0..n {
+                    let item = try { field.at(i)? } catch { NotFound { .. } => continue }
+                    if json_scalar(item) is .Some(text) {
+                        out.push(text)
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn parse_template(value: std.json.Value) -> Option<TemplateEntry> {
+    if !(value is .Object { .. }) { return .None }
+    let id = field_scalar(value, "id") ?? "None"
+    let path = field_scalar(value, "path")
+    let description = field_scalar(value, "description")
+    let version = field_scalar(value, "version")
+    let kind = field_scalar(value, "kind")
+    let tier = if json_field(value, "tier") is .Some(tier_val) {
+        json_scalar(tier_val) ?? "None"
+    } else {
+        "experimental"
+    }
+    let aliases = parse_aliases(value, "aliases")
+    .Some(TemplateEntry { id, path, description, version, kind, tier, aliases })
+}
+
+/// Parse registry JSON; malformed input yields an empty catalog.
+pub fn parse_registry(text: str) -> Registry {
+    let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return Registry { templates: Vec.new<TemplateEntry>() } }
+    let templates = Vec.new<TemplateEntry>()
+    match json_field(root, "templates") {
+        .Some(list) => {
+            let n = list.len()
+            for i in 0..n {
+                let item = try { list.at(i)? } catch { NotFound { .. } => continue }
+                if parse_template(item) is .Some(entry) {
+                    templates.push(entry)
+                }
+            }
+        },
+        .None => (),
+    }
+    Registry { templates }
+}
+
+pub fn registry_has_id(registry: Registry, id: str) -> bool {
+    for entry in registry.templates {
+        if entry.id == id { return true }
+    }
+    false
+}
+
+pub fn registry_kind(registry: Registry, id: str) -> Option<str> {
+    let found: Option<str> = .None
+    for entry in registry.templates {
+        if entry.id == id { found = entry.kind.clone() }
+    }
+    found
+}

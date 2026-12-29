@@ -1,0 +1,145 @@
+namespace fleet_shell_utils
+
+/// Python `os.path.join(base, child)` for POSIX paths.
+pub fn join_path(base: str, child: str) -> str {
+    if child.len() > 0 && child.byte(0) == '/' { return child.clone() }
+    if base.len() == 0 { return child.clone() }
+    let out: str = ""
+    out.push(base)
+    if base.byte(base.len() - 1) != '/' {
+        out.push("/")
+    }
+    out.push(child)
+    out
+}
+
+/// Split on LF, keeping a trailing empty piece (like Python `str.split("\n")`).
+pub fn split_lf(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            let piece: view str = text[start..i]
+            out.push(piece.to_owned())
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail: view str = text[start..text.len()]
+    out.push(tail.to_owned())
+    out
+}
+
+/// Python `str.strip("\"'")`: strip any leading and trailing quote characters.
+pub fn strip_quotes(text: str) -> str {
+    let start: u64 = 0
+    let end: u64 = text.len()
+    while start < end {
+        let b = text.byte(start)
+        if b == '"' || b == '\'' { start += 1 } else { break }
+    }
+    while end > start {
+        let b = text.byte(end - 1)
+        if b == '"' || b == '\'' { end -= 1 } else { break }
+    }
+    let piece: view str = text[start..end]
+    piece.to_owned()
+}
+
+/// Find `needle` in `text` starting at `from`.
+pub fn find_from_opt(text: str, needle: str, from: u64) -> Option<u64> {
+    try { .Some(std.text.find_from(text, needle, from)?) } catch { NotFound { .. } => .None }
+}
+
+/// Python `None` text for an absent optional string.
+pub fn option_or_none(value: Option<str>) -> str {
+    match value {
+        .Some(text) => text.clone(),
+        .None => "None",
+    }
+}
+
+/// Left-pad a string with spaces to `width` characters.
+pub fn pad_left(text: str, width: u64) -> str {
+    let count = std.text.char_count(text)
+    let out: str = ""
+    if count < width {
+        out.push(std.text.repeat(" ", width - count))
+    }
+    out.push(text)
+    out
+}
+
+/// Right-pad a string with spaces to `width` characters.
+pub fn pad_right(text: str, width: u64) -> str {
+    let count = std.text.char_count(text)
+    let out: str = ""
+    out.push(text)
+    if count < width {
+        out.push(std.text.repeat(" ", width - count))
+    }
+    out
+}
+
+pub fn u64_text(value: u64) -> str {
+    let out: str = ""
+    out.push_u64(value)
+    out
+}
+
+pub fn i64_text(value: i64) -> str {
+    let out: str = ""
+    out.push_i64(value)
+    out
+}
+
+/// Fixed-decimal formatting with Python's ties-to-even rounding.
+pub fn fmt_fixed(value: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, decimals)
+}
+
+/// Python `str(float)`-style shortest round-trip formatting.
+pub fn fmt_shortest(value: f64) -> str {
+    let out: str = ""
+    std.text.push_f64_shortest(mut out, value)
+    out
+}
+
+/// Python `len(text.splitlines())`.
+pub fn count_splitlines(text: str) -> u64 {
+    if text.len() == 0 { return 0 }
+    let breaks: u64 = 0
+    let last_was_break: bool = false
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        let is_break: Option<u64> = if b == '\n' {
+            .Some(1u64)
+        } else if b == '\r' {
+            if i + 1 < n && text.byte(i + 1) == '\n' { .Some(2u64) } else { .Some(1u64) }
+        } else if b == 0x0b || b == 0x0c || b == 0x1c || b == 0x1d || b == 0x1e {
+            .Some(1u64)
+        } else if b == 0xc2 && i + 1 < n && text.byte(i + 1) == 0x85 {
+            .Some(2u64)
+        } else if b == 0xe2 && i + 2 < n && text.byte(i + 1) == 0x80
+            && (text.byte(i + 2) == 0xa8 || text.byte(i + 2) == 0xa9) {
+            .Some(3u64)
+        } else {
+            .None
+        }
+        match is_break {
+            .Some(width) => {
+                breaks += 1
+                last_was_break = true
+                i += width
+            },
+            .None => {
+                last_was_break = false
+                i += 1
+            },
+        }
+    }
+    if last_was_break { breaks } else { breaks + 1 }
+}

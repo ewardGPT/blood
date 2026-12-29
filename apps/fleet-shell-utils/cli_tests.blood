@@ -1,0 +1,43 @@
+namespace fleet_shell_utils_tests
+
+test "parse_cli dispatches all six subcommands with remaining args" {
+    let install = fleet_shell_utils.parse_cli(["install-templates", "src", "dst"])
+    assert install.command is .InstallTemplates
+    assert install.error is .None
+    assert install.args.len() == 2
+    assert install.args[0] == "src"
+
+    let seed = fleet_shell_utils.parse_cli(["seed-with-template", "--title", "T"])
+    assert seed.command is .SeedWithTemplate
+    assert seed.args.len() == 2
+
+    let promote = fleet_shell_utils.parse_cli(["promote-templates", "--apply"])
+    assert promote.command is .PromoteTemplates
+    assert promote.args.len() == 1
+    assert promote.args[0] == "--apply"
+
+    let tmux = fleet_shell_utils.parse_cli(["tmux-sessionizer"])
+    assert tmux.command is .TmuxSessionizer
+    assert tmux.args.len() == 0
+
+    let nav = fleet_shell_utils.parse_cli(["tmux-sessionizer-nav", "/tmp"])
+    assert nav.command is .TmuxSessionizerNav
+    assert nav.args.len() == 1
+    assert nav.args[0] == "/tmp"
+
+    let fzf = fleet_shell_utils.parse_cli(["fzf-find", "src"])
+    assert fzf.command is .FzfFind
+    assert fzf.args.len() == 1
+}
+
+test "parse_cli handles help version missing and unknown" {
+    assert fleet_shell_utils.parse_cli(["--help"]).command is .Help
+    assert fleet_shell_utils.parse_cli(["-h"]).command is .Help
+    assert fleet_shell_utils.parse_cli(["help"]).command is .Help
+    assert fleet_shell_utils.parse_cli(["--version"]).command is .Version
+    assert fleet_shell_utils.parse_cli(["-V"]).command is .Version
+    assert fleet_shell_utils.parse_cli([]).command is .Missing
+    let unknown = fleet_shell_utils.parse_cli(["nope"])
+    assert unknown.command is .Unknown
+    assert unknown.error is .Some("unknown subcommand 'nope'")
+}

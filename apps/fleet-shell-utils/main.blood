@@ -1,0 +1,566 @@
+namespace fleet_shell_utils
+
+const VERSION_LINE: str = "fleet-shell-utils 0.1.0\n"
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn emit_err(text: str) needs { std.sys.Stdio } {
+    if text.len() > 0 {
+        std.sys.Stdio.eprintln(text)
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_opt(path) {
+        .Some(info) => info.kind is .File,
+        .None => false,
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match stat_opt(path) {
+        .Some(info) => info.kind is .Dir,
+        .None => false,
+    }
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_opt(path) {
+        .Some(info) => info.kind is .File && (info.mode & 73u16) != 0u16,
+        .None => false,
+    }
+}
+
+priv fn list_dir_names(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return out }
+    for entry in entries {
+        if entry.kind is .Dir { out.push(entry.name.clone()) }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv fn make_plan(program: str, args: [str]) -> CmdPlan {
+    let copied = Vec.new<str>()
+    for arg in args {
+        copied.push(arg.clone())
+    }
+    CmdPlan { program: program.clone(), args: copied }
+}
+
+priv fn run_plan(plan: CmdPlan, cwd: str) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd: std.sys.Command = std.sys.command(plan.program)
+    let i: u64 = 0
+    while i < plan.args.len() {
+        cmd.args.push(plan.args[i].clone())
+        i += 1
+    }
+    if cwd.len() > 0 {
+        cmd.cwd = cwd.clone()
+    }
+    try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: ${plan.program}: ${path}: ${kind}")
+            .None
+        },
+    }
+}
+
+priv fn exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { .. } => 1,
+        .Unknown => 1,
+    }
+}
+
+priv fn exit_is_success(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn forward_output(output: std.sys.Output) needs { std.sys.Stdio } {
+    emit(output.stdout)
+    if output.stderr.len() > 0 {
+        let trimmed = output.stderr.trim()
+        if trimmed.len() > 0 {
+            std.sys.Stdio.eprintln(trimmed)
+        }
+    }
+}
+
+/// Feed `input` on the child's stdin, capture its stdout/stderr, and return its output.
+priv fn run_plan_stdin(plan: CmdPlan, input: str) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd: std.sys.Command = std.sys.command(plan.program)
+    let i: u64 = 0
+    while i < plan.args.len() {
+        cmd.args.push(plan.args[i].clone())
+        i += 1
+    }
+    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: ${plan.program}: ${path}: ${kind}")
+            return .None
+        },
+    }
+    let bytes = std.bytes.of_str(input)
+    let wrote = try { child.write_all(bytes)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.PipeChild.close_stdin(mut child)
+    let output = try { std.sys.PipeChild.close(move child)? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: ${plan.program}: ${path}: ${kind}")
+            return .None
+        },
+    }
+    if !wrote {
+        return .None
+    }
+    .Some(output)
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } {
+    let bytes = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { std.sys.IoError { .. } => return "" }
+    let text = try { bytes.to_str()? } catch { std.Malformed { .. } => return "" }
+    text
+}
+
+priv fn copy_tree(from_path: str, to_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat(from_path)?
+    match info.kind {
+        .Dir => {
+            std.sys.Fs.make_dir_all(to_path)?
+            let entries = std.sys.Fs.list(from_path)?
+            for entry in entries {
+                copy_tree(join_path(from_path, entry.name), join_path(to_path, entry.name))?
+            }
+        },
+        .Symlink => {
+            let target = std.sys.Fs.read_link(from_path)?
+            std.sys.Fs.symlink(target, to_path)?
+        },
+        .File => {
+            let _ = std.sys.Fs.copy_file(from_path, to_path)?
+        },
+        .Other => (),
+    }
+}
+
+priv fn install_templates_to(src: str, dest: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !is_dir(src) {
+        emit("FAIL: source missing: ${src}\n")
+        return 1
+    }
+    try { std.sys.Fs.make_dir_all(dest)? } catch {
+        std.sys.IoError { path, kind } => {
+            emit("FAIL: cannot create ${dest}: ${path}: ${kind}\n")
+            return 1
+        },
+    }
+    let names = list_dir_names(src)
+    let candidates = Vec.new<InstallCandidate>()
+    for name in names {
+        let skill_md = join_path(join_path(src, name), "SKILL.md")
+        candidates.push(InstallCandidate { name: name.clone(), has_skill_md: is_file(skill_md) })
+    }
+    let plan = plan_install(candidates)
+    let rendered = InstallPlan { actions: plan.actions.clone(), total: plan.total }
+    for action in plan.actions {
+        match action {
+            .Skip { .. } => (),
+            .Install { name } => {
+                let skill_from = join_path(src, name)
+                let skill_to = join_path(dest, name)
+                try {
+                    std.sys.Fs.remove_tree(skill_to)?
+                    copy_tree(skill_from, skill_to)?
+                } catch {
+                    std.sys.IoError { path, kind } => {
+                        emit("FAIL: copy ${name}: ${path}: ${kind}\n")
+                        return 1
+                    },
+                }
+            },
+        }
+    }
+    emit(render_install_plan(rendered, dest))
+    0
+}
+
+priv fn run_install_templates(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let home = std.sys.Env.var("HOME")
+    let parsed = parse_install_args(args, home)
+    install_templates_to(parsed.src, parsed.dest)
+}
+
+priv fn run_seed_with_template(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let parsed = parse_seed_args(args)
+    if parsed.error is .Some(message) {
+        std.sys.Stdio.eprintln(message)
+        return 1
+    }
+    let body = if parsed.body.len() == 0 {
+        read_stdin_text()
+    } else {
+        parsed.body.clone()
+    }
+    let reg_path = join_path(join_path(parsed.root, "templates"), "registry.json")
+    let registry_text = read_text_opt(reg_path)
+    let selected: Option<str> = match registry_text {
+        .Some(text) => select_template_id(text, body),
+        .None => .None,
+    }
+    let final_body = append_template_tag(body, selected)
+    let plan = make_plan("sd", ["create", "--title", parsed.title, "--body", final_body])
+    match run_plan(plan, "") {
+        .Some(output) => {
+            let code = exit_code(output.status)
+            forward_output(output)
+            code
+        },
+        .None => 1,
+    }
+}
+
+priv fn validate_root(root: str) -> Findings needs { std.sys.Fs } {
+    let skills_dir = join_path(join_path(root, "templates"), "skills")
+    let reg_path = join_path(join_path(root, "templates"), "registry.json")
+    let reg_text_opt = read_text_opt(reg_path)
+    let has_registry = reg_text_opt is .Some(_)
+    let reg_text = reg_text_opt ?? ""
+    let registry = parse_registry(reg_text)
+
+    let report = findings_new()
+    if is_dir(skills_dir) {
+        let names = list_dir_names(skills_dir)
+        for name in names {
+            let skill_dir = join_path(skills_dir, name)
+            let skill_md_path = join_path(skill_dir, "SKILL.md")
+            let has_skill_md = is_file(skill_md_path)
+            let text = if has_skill_md { read_text_opt(skill_md_path) ?? "" } else { "" }
+            let has_template_md = is_file(join_path(skill_dir, "template.md"))
+            let validate_sh_path = join_path(skill_dir, "validate.sh")
+            let has_validate_sh = is_file(validate_sh_path)
+            let executable = has_validate_sh && is_executable_file(validate_sh_path)
+            let check = SkillCheck {
+                sid: name.clone(),
+                text,
+                kind: registry_kind(registry, name),
+                has_skill_md,
+                has_template_md,
+                has_validate_sh,
+                validate_sh_executable: executable,
+                strict: registry_has_id(registry, name),
+            }
+            findings_merge(mut report, validate_skill_check(check))
+        }
+    } else {
+        findings_add_fail(mut report, "templates/skills/ not found at ${skills_dir}")
+    }
+
+    let existing_dirs = Vec.new<str>()
+    for entry in registry.templates {
+        let rel = entry.path ?? ""
+        let full = join_path(root, rel)
+        if is_dir(full) { existing_dirs.push(full) }
+    }
+    let registry_option: Option<str> = if has_registry { .Some(reg_text.clone()) } else { .None }
+    findings_merge(mut report, validate_registry_opt(registry_option, root, existing_dirs))
+    report
+}
+
+priv fn run_drift_phase(root: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let reg_path = join_path(join_path(root, "templates"), "registry.json")
+    let reg_text = match read_text_opt(reg_path) {
+        .Some(text) => text,
+        .None => return "",
+    }
+    let registry = parse_registry(reg_text)
+    let now = std.sys.Clock.wall()
+    let inputs = Vec.new<DriftInput>()
+    for entry in registry.templates {
+        let rel = entry.path ?? ""
+        let dir_path = join_path(root, rel)
+        let skill_md = join_path(dir_path, "SKILL.md")
+        let fm_version: Option<str> = if is_file(skill_md) {
+            match read_text_opt(skill_md) {
+                .Some(text) => frontmatter_version(text),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let age_days: Option<f64> = if is_dir(dir_path) {
+            match stat_opt(skill_md) {
+                .Some(info) => {
+                    let diff_ns = now.ns - info.modified.ns
+                    .Some(diff_ns.to_f64() / 86_400_000_000_000.0)
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        inputs.push(DriftInput {
+            id: entry.id.clone(),
+            registry_version: entry.version.clone(),
+            frontmatter_version: fm_version,
+            age_days,
+        })
+    }
+    let flagged = drift_findings(inputs, 60)
+    render_drift_report(flagged)
+}
+
+priv fn run_promote_templates(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let parsed = parse_promote_args(args)
+    if parsed.error is .Some(message) {
+        std.sys.Stdio.eprintln(message)
+        return 1
+    }
+    let root = parsed.root
+
+    emit("=== template validator ===\n")
+    let findings = validate_root(root)
+    let failed = findings.fails.len() > 0
+    emit(render_validation(findings))
+    if failed {
+        emit("validator failed — aborting\n")
+        return 1
+    }
+
+    emit("=== template scores ===\n")
+    let reg_path = join_path(join_path(root, "templates"), "registry.json")
+    let reg_text = match read_text_opt(reg_path) {
+        .Some(text) => text,
+        .None => {
+            std.sys.Stdio.eprintln("error: cannot read ${reg_path}")
+            return 1
+        },
+    }
+    let task_log_path = join_path(join_path(root, ".mulch"), "expertise/task-log.jsonl")
+    let task_log = read_text_opt(task_log_path) ?? ""
+    let result = score_registry(reg_text, task_log)
+    if parsed.apply && result.changes.len() > 0 {
+        let now = std.sys.Clock.wall()
+        let updated = apply_tier_changes(reg_text, result.changes, now.ns)
+        try { std.sys.Fs.write(reg_path, std.bytes.of_str(updated))? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: cannot write ${reg_path}")
+                return 1
+            },
+        }
+    }
+    emit(render_score_report(result, parsed.apply, reg_path))
+
+    emit("=== drift check ===\n")
+    emit(run_drift_phase(root))
+
+    emit("=== install to .agents/skills ===\n")
+    let home = std.sys.Env.var("HOME")
+    let dest = match home {
+        .Some(value) if value.len() > 0 => join_path(value, ".agents/skills"),
+        _ => ".agents/skills",
+    }
+    let src = join_path(join_path(root, "templates"), "skills")
+    let install_code = install_templates_to(src, dest)
+    if install_code != 0 {
+        return install_code
+    }
+
+    if parsed.commit {
+        let diff_plan = make_plan("git", ["diff", "--quiet", "--", "templates/registry.json"])
+        let changed = match run_plan(diff_plan, root) {
+            .Some(output) => !exit_is_success(output.status),
+            .None => return 1,
+        }
+        if changed {
+            let add_plan = make_plan("git", ["add", "templates/registry.json"])
+            match run_plan(add_plan, root) {
+                .Some(output) => {
+                    if !exit_is_success(output.status) {
+                        forward_output(output)
+                        return 1
+                    }
+                },
+                .None => return 1,
+            }
+            let log_plan = make_plan("git", ["log", "-1", "--format=%h"])
+            let short_hash: Option<str> = match run_plan(log_plan, root) {
+                .Some(output) if exit_is_success(output.status) => {
+                    let trimmed = output.stdout.trim()
+                    if trimmed.len() > 0 { .Some(trimmed.clone()) } else { .None }
+                },
+                _ => .None,
+            }
+            let message = commit_message(short_hash)
+            let commit_plan = make_plan("git", ["commit", "-m", message])
+            match run_plan(commit_plan, root) {
+                .Some(output) => {
+                    let ok = exit_is_success(output.status)
+                    forward_output(output)
+                    if !ok {
+                        return 1
+                    }
+                },
+                .None => return 1,
+            }
+            emit("committed registry tier changes\n")
+        } else {
+            emit("no registry changes to commit\n")
+        }
+    }
+    0
+}
+
+priv fn run_tmux(src: Command, args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let home = std.sys.Env.var("HOME")
+    let selected = if src is .TmuxSessionizer {
+        match parse_tmux_selected(args) {
+            .Some(value) => value,
+            .None => {
+                let roots = default_project_roots(home)
+                let search = fd_search_plan(roots)
+                let candidates = match run_plan(search, "") {
+                    .Some(output) => output.stdout,
+                    .None => "",
+                }
+                let fzf = fzf_prompt_plan("session> ")
+                match run_plan_stdin(fzf, candidates) {
+                    .Some(output) => strip_trailing_newlines(output.stdout),
+                    .None => "",
+                }
+            },
+        }
+    } else {
+        let root = parse_nav_root(args, home)
+        let roots = Vec.new<str>()
+        roots.push(root)
+        let search = fd_search_plan(roots)
+        let candidates = match run_plan(search, "") {
+            .Some(output) => output.stdout,
+            .None => "",
+        }
+        let fzf = fzf_prompt_plan("nav> ")
+        match run_plan_stdin(fzf, candidates) {
+            .Some(output) => strip_trailing_newlines(output.stdout),
+            .None => "",
+        }
+    }
+    if selected.len() == 0 {
+        return 0
+    }
+    let tmux_running = match run_plan(make_plan("pgrep", ["tmux"]), "") {
+        .Some(output) => exit_is_success(output.status),
+        .None => false,
+    }
+    let in_tmux = match std.sys.Env.var("TMUX") {
+        .Some(value) => value.len() > 0,
+        .None => false,
+    }
+    let has_session = match run_plan(make_plan("tmux", ["has-session", "-t=${session_name(selected)}"]), "") {
+        .Some(output) => exit_is_success(output.status),
+        .None => false,
+    }
+    let plans = tmux_command_plan(selected, TmuxContext { tmux_running, in_tmux, has_session })
+    let code: u8 = 0
+    for plan in plans {
+        match run_plan(plan, "") {
+            .Some(output) => {
+                let status = exit_code(output.status)
+                forward_output(output)
+                if status != 0 { code = status }
+            },
+            .None => code = 1,
+        }
+    }
+    code
+}
+
+priv fn run_fzf_find(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match std.sys.which("fzf", .AllowScripts) {
+        .Some(_) => (),
+        .None => {
+            emit("fzf is not installed\n")
+            return 1
+        },
+    }
+    let has_fd = std.sys.which("fd", .AllowScripts) is .Some(_)
+    let search = build_search_plan(has_fd, args)
+    let inputs = match run_plan(search, "") {
+        .Some(output) => output.stdout,
+        .None => "",
+    }
+    let selected = match run_plan_stdin(fzf_find_fzf_plan(), inputs) {
+        .Some(output) => strip_trailing_newlines(output.stdout),
+        .None => "",
+    }
+    if selected.len() == 0 {
+        return 0
+    }
+    let has_nvim = std.sys.which("nvim", .AllowScripts) is .Some(_)
+    let has_vim = std.sys.which("vim", .AllowScripts) is .Some(_)
+    let editor = std.sys.Env.var("EDITOR")
+    let editor_plan = choose_editor(EditorProbe { has_nvim, has_vim, editor }, selected)
+    let editor_args = Vec.new<str>()
+    for arg in editor_plan.prefix_args {
+        editor_args.push(arg.clone())
+    }
+    editor_args.push(editor_plan.selected)
+    let plan = CmdPlan { program: editor_plan.program, args: editor_args }
+    match run_plan(plan, "") {
+        .Some(output) => {
+            let code = exit_code(output.status)
+            forward_output(output)
+            code
+        },
+        .None => 1,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    let cli = parse_cli(args)
+    if cli.error is .Some(message) {
+        std.sys.Stdio.eprintln(message)
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    match cli.command {
+        .InstallTemplates => run_install_templates(cli.args),
+        .SeedWithTemplate => run_seed_with_template(cli.args),
+        .PromoteTemplates => run_promote_templates(cli.args),
+        .TmuxSessionizer => run_tmux(Command.TmuxSessionizer, cli.args),
+        .TmuxSessionizerNav => run_tmux(Command.TmuxSessionizerNav, cli.args),
+        .FzfFind => run_fzf_find(cli.args),
+        .Help => {
+            emit(USAGE)
+            0
+        },
+        .Version => {
+            emit(VERSION_LINE)
+            0
+        },
+        .Unknown | .Missing => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        },
+    }
+}

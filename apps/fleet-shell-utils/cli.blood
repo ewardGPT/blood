@@ -1,0 +1,87 @@
+namespace fleet_shell_utils
+
+@derive(Copy, Eq)
+pub enum Command {
+    InstallTemplates,
+    SeedWithTemplate,
+    PromoteTemplates,
+    TmuxSessionizer,
+    TmuxSessionizerNav,
+    FzfFind,
+    Help,
+    Version,
+    Unknown,
+    Missing,
+}
+
+pub struct Cli {
+    pub command: Command,
+    pub args: Vec<str>,
+    pub error: Option<str>,
+}
+
+pub const USAGE: str = "usage: fleet-shell-utils <command> [options]
+
+Commands:
+  install-templates [SRC] [DEST]
+      Copy templates/skills/* into $$HOME/.agents/skills (or DEST).
+  seed-with-template --title TITLE [--body BODY] [--root DIR]
+      Rank templates by token overlap and tag the seed body before `sd create`.
+  promote-templates [--apply] [--commit] [--root DIR]
+      Validate, score, drift-check and install templates; optionally git commit.
+  tmux-sessionizer [DIR]
+      Fuzzy-find a project directory and create/switch a tmux session.
+  tmux-sessionizer-nav [PATH]
+      Fuzzy-find a directory under PATH (default $$HOME) and switch tmux sessions.
+  fzf-find [SEARCH_ARGS...]
+      Fuzzy-find files with preview and open in nvim/vim/$$EDITOR/less.
+  help, -h, --help
+  version, -V, --version
+
+Environment defaults: HOME supplies $$HOME/.agents/skills, tmux search roots and nav root.
+"
+
+/// Top-level subcommand dispatch. `args` starts at the first user argument.
+pub fn parse_cli(args: [str]) -> Cli {
+    let rest = Vec.new<str>()
+    if args.len() == 0 {
+        return Cli { command: Command.Missing, args: rest, error: .None }
+    }
+    let first = args[0]
+    let command: Command = if first == "install-templates" {
+        Command.InstallTemplates
+    } else if first == "seed-with-template" {
+        Command.SeedWithTemplate
+    } else if first == "promote-templates" {
+        Command.PromoteTemplates
+    } else if first == "tmux-sessionizer" {
+        Command.TmuxSessionizer
+    } else if first == "tmux-sessionizer-nav" {
+        Command.TmuxSessionizerNav
+    } else if first == "fzf-find" {
+        Command.FzfFind
+    } else if first == "-h" || first == "--help" || first == "help" {
+        Command.Help
+    } else if first == "-V" || first == "--version" || first == "version" {
+        Command.Version
+    } else {
+        Command.Unknown
+    }
+    if command is .Help | .Version | .Unknown | .Missing {
+        let error: Option<str> = if command is .Unknown {
+            let message: str = "unknown subcommand '"
+            message.push(first)
+            message.push("'")
+            .Some(message)
+        } else {
+            .None
+        }
+        return Cli { command, args: rest, error }
+    }
+    let i: u64 = 1
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1
+    }
+    Cli { command, args: rest, error: .None }
+}

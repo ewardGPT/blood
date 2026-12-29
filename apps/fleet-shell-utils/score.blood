@@ -1,0 +1,265 @@
+namespace fleet_shell_utils
+
+pub const PROMOTE_MIN_RUNS: u64 = 5
+pub const PROMOTE_MIN_PASS_RATE: f64 = 0.8
+pub const DEMOTE_MAX_PASS_RATE: f64 = 0.5
+pub const DEMOTE_MIN_RUNS: u64 = 3
+
+pub struct TierChange {
+    pub id: str
+    pub old_tier: str
+    pub new_tier: str
+}
+
+pub struct ScoreResult {
+    pub table: str
+    pub changes: Vec<TierChange>
+}
+
+/// Mirror `template-score.py`'s quality formula (round to 3 decimals).
+pub fn quality_score(runs: u64, passed: u64, hours: Vec<f64>) -> f64 {
+    if runs == 0 { return 0.0 }
+    let rate = passed.to_f64() / runs.to_f64()
+    let raw_confidence = runs.to_f64() / PROMOTE_MIN_RUNS.to_f64()
+    let confidence = if raw_confidence < 1.0 { raw_confidence } else { 1.0 }
+    let speed: f64 = if hours.len() > 0 {
+        let total: f64 = 0.0
+        for value in hours {
+            total += value
+        }
+        let avg = total / hours.len().to_f64()
+        let raw_speed = 1.0 - avg / 24.0
+        if raw_speed > 0.0 { raw_speed } else { 0.0 }
+    } else {
+        0.5
+    }
+    let raw = 0.6 * rate + 0.25 * confidence + 0.15 * speed
+    let rounded_text = fmt_fixed(raw, 3)
+    std.num.parse_f64(rounded_text) ?? raw
+}
+
+pub fn recommend_tier(tier: str, runs: u64, passed: u64) -> str {
+    let rate: f64 = if runs > 0 { passed.to_f64() / runs.to_f64() } else { 0.0 }
+    if tier == "experimental" && runs >= PROMOTE_MIN_RUNS && rate >= PROMOTE_MIN_PASS_RATE {
+        "curated"
+    } else if tier == "curated" && runs >= DEMOTE_MIN_RUNS && rate <= DEMOTE_MAX_PASS_RATE {
+        "experimental"
+    } else {
+        tier.clone()
+    }
+}
+
+pub fn score_registry(registry_text: str, task_log_text: str) -> ScoreResult {
+    let registry = parse_registry(registry_text)
+    let task_rows = parse_jsonl(task_log_text)
+    let outcomes = extract_outcomes(task_rows)
+
+    let table: str = ""
+    table.push(pad_right("template", 14))
+    table.push(" ")
+    table.push(pad_left("runs", 5))
+    table.push(" ")
+    table.push(pad_left("pass%", 6))
+    table.push(" ")
+    table.push(pad_left("score", 6))
+    table.push(" ")
+    table.push(pad_right("tier", 14))
+    table.push(" -> ")
+    table.push(pad_right("recommend", 14))
+    table.push("\n")
+
+    let changes = Vec.new<TierChange>()
+    for entry in registry.templates {
+        let outs = match outcomes.lookup_str(entry.id) {
+            .Some(list) => list,
+            .None => Vec.new<bool>(),
+        }
+        let runs = outs.len()
+        let passed: u64 = 0
+        for value in outs {
+            if value { passed += 1 }
+        }
+        let rate: f64 = if runs > 0 { 100.0 * passed.to_f64() / runs.to_f64() } else { 0.0 }
+        let score = quality_score(runs, passed, Vec.new<f64>())
+        let tier = entry.tier.clone()
+        let recommend = recommend_tier(tier, runs, passed)
+        if recommend != tier {
+            changes.push(TierChange { id: entry.id.clone(), old_tier: tier.clone(), new_tier: recommend.clone() })
+        }
+        table.push(pad_right(entry.id, 14))
+        table.push(" ")
+        table.push(pad_left(u64_text(runs), 5))
+        table.push(" ")
+        table.push(pad_left(fmt_fixed(rate, 0), 5))
+        table.push("% ")
+        table.push(pad_left(fmt_shortest(score), 6))
+        table.push(" ")
+        table.push(pad_right(tier, 14))
+        table.push(" -> ")
+        table.push(pad_right(recommend, 14))
+        table.push("\n")
+    }
+    ScoreResult { table, changes }
+}
+
+pub fn render_score_report(result: ScoreResult, apply: bool, registry_path: str) -> str {
+    let out: str = ""
+    out.push(result.table)
+    if result.changes.len() == 0 {
+        out.push("\nno tier changes recommended\n")
+        return out
+    }
+    out.push("\nrecommended changes:\n")
+    for change in result.changes {
+        out.push("  ")
+        out.push(change.id)
+        out.push(": ")
+        out.push(change.old_tier)
+        out.push(" -> ")
+        out.push(change.new_tier)
+        out.push("\n")
+    }
+    if !apply {
+        out.push("\n(dry run — pass --apply to write; promotion needs review per synthesis B5)\n")
+    } else {
+        out.push("\napplied ")
+        out.push_u64(result.changes.len())
+        out.push(" tier change(s) to ")
+        out.push(registry_path)
+        out.push("\n")
+    }
+    out
+}
+
+/// Build Python-style UTC ISO timestamp from wall-clock nanoseconds.
+pub fn isoformat_utc(now_ns: i64) -> str {
+    let sec_ns: i64 = 1_000_000_000
+    let secs = now_ns / sec_ns
+    let rem = now_ns % sec_ns
+    let micros = rem / 1000
+    let stamp = std.time.Timestamp { ns: secs * sec_ns }
+    let full = std.time.format_rfc3339(stamp)
+    let base: view str = full[0..full.len() - 1]
+    let out: str = ""
+    out.push(base)
+    if micros > 0 {
+        out.push(".")
+        out.push(pad_zero_u64(micros, 6))
+    }
+    out.push("+00:00")
+    out
+}
+
+priv fn pad_zero_u64(value: i64, width: u64) -> str {
+    let digits = i64_text(value)
+    let out: str = ""
+    if digits.len() < width {
+        out.push(std.text.repeat("0", width - digits.len()))
+    }
+    out.push(digits)
+    out
+}
+
+/// Apply tier/updated_at edits and return pretty-printed JSON plus trailing newline.
+pub fn apply_tier_changes(registry_text: str, changes: Vec<TierChange>, now_ns: i64) -> str {
+    let parsed = try { std.json.Value.parse(registry_text)? } catch {
+        std.json.Bad { .. } => return registry_text.clone(),
+    }
+    let now_iso = isoformat_utc(now_ns)
+    let updated = update_registry_root(parsed, changes, now_iso)
+    let compact = std.json.Value.encode(updated)
+    let pretty = try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+    let out: str = ""
+    out.push(pretty)
+    out.push("\n")
+    out
+}
+
+priv fn change_for(changes: Vec<TierChange>, id: str) -> Option<str> {
+    for change in changes {
+        if change.id == id { return .Some(change.new_tier.clone()) }
+    }
+    .None
+}
+
+priv fn update_registry_root(value: std.json.Value, changes: Vec<TierChange>, now_iso: str) -> std.json.Value {
+    if !(value is .Object { .. }) { return value.clone() }
+    let obj = std.json.object()
+    let keys = match value {
+        .Object { keys, .. } => keys,
+        _ => return value.clone(),
+    }
+    let values = match value {
+        .Object { values, .. } => values,
+        _ => return value.clone(),
+    }
+    let n = keys.len()
+    for i in 0..n {
+        let key = keys.get(i).clone()
+        let field_value = values.get(i).clone()
+        if key == "templates" {
+            obj.push(key, update_templates(field_value, changes, now_iso))
+        } else {
+            obj.push(key, field_value)
+        }
+    }
+    obj.finish()
+}
+
+priv fn update_templates(value: std.json.Value, changes: Vec<TierChange>, now_iso: str) -> std.json.Value {
+    if !(value is .List { .. }) { return value.clone() }
+    let out = std.buf.new<std.json.Value>()
+    let n = value.len()
+    for i in 0..n {
+        let item = try { value.at(i)? } catch { NotFound { .. } => continue }
+        out.push(update_template_object(item, changes, now_iso))
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn update_template_object(
+    value: std.json.Value,
+    changes: Vec<TierChange>,
+    now_iso: str,
+) -> std.json.Value {
+    if !(value is .Object { .. }) { return value.clone() }
+    let id = match field_scalar(value, "id") {
+        .Some(text) => text,
+        .None => return value.clone(),
+    }
+    let new_tier = match change_for(changes, id) {
+        .Some(tier) => tier,
+        .None => return value.clone(),
+    }
+    let keys = match value {
+        .Object { keys, .. } => keys,
+        _ => return value.clone(),
+    }
+    let values = match value {
+        .Object { values, .. } => values,
+        _ => return value.clone(),
+    }
+    let obj = std.json.object()
+    let saw_tier: bool = false
+    let saw_updated: bool = false
+    let n = keys.len()
+    for i in 0..n {
+        let key = keys.get(i).clone()
+        if key == "tier" {
+            saw_tier = true
+            obj.push(key, std.json.Value.Str { value: new_tier.clone() })
+        } else if key == "updated_at" {
+            saw_updated = true
+            obj.push(key, std.json.Value.Str { value: now_iso.clone() })
+        } else {
+            obj.push(key, values.get(i).clone())
+        }
+    }
+    if !saw_tier {
+        obj.push("tier", std.json.Value.Str { value: new_tier.clone() })
+    }
+    if !saw_updated {
+        obj.push("updated_at", std.json.Value.Str { value: now_iso.clone() })
+    }
+    obj.finish()
+}
