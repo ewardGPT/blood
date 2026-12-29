@@ -1,0 +1,220 @@
+namespace fleet_jev
+
+priv struct SessionEvent {
+    index: u64
+    ts: i64
+    iso: str
+    kind: str
+    tool: Option<str>
+    text: str
+    is_error: bool
+}
+
+priv struct SessionDoc {
+    id: str
+    path: str
+    first: i64
+    last: i64
+    events: Vec<SessionEvent>
+}
+
+priv fn text_of_blocks(blocks: std.json.Value) -> str {
+    if !blocks.is_array() {
+        return ""
+    }
+    let parts = Vec.new<str>()
+    for item in jv_items(blocks) {
+        if !item.is_object() {
+            continue
+        }
+        match jv_get(item, "text") {
+            .Some(tv) => match value_as_string(tv) {
+                .Some(s) => parts.push(s),
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    let joined = std.text.join(parts, "\n")
+    if joined.len() > 20000 {
+        let cut = joined.floor_char_boundary(20000)
+        joined[0..cut].clone()
+    } else {
+        joined
+    }
+}
+
+priv fn build_event(index: u64, ts: i64, iso: str, kind: str, tool: Option<str>, text: str, is_error: bool) -> SessionEvent {
+    SessionEvent {
+        index,
+        ts,
+        iso: iso.clone(),
+        kind: kind.clone(),
+        tool: tool.clone(),
+        text: text.clone(),
+        is_error,
+    }
+}
+
+priv fn events_from_entry(entry: std.json.Value) -> Vec<SessionEvent> {
+    let out = Vec.new<SessionEvent>()
+    if !entry.is_object() {
+        return out
+    }
+    let iso = match jv_get(entry, "timestamp") {
+        .Some(v) => value_as_string(v) ?? "",
+        .None => "",
+    }
+    let ts: i64 = match parse_iso_ms(iso) {
+        .Some(ms) => ms,
+        .None => 0,
+    }
+    let typ = match jv_get(entry, "type") {
+        .Some(v) => value_as_string(v) ?? "",
+        .None => "",
+    }
+    let custom = match jv_get(entry, "customType") {
+        .Some(v) => value_as_string(v) ?? "",
+        .None => "",
+    }
+    if typ == "message" {
+        let message = match jv_get(entry, "message") {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
+        let role = match jv_get(message, "role") {
+            .Some(v) => value_as_string(v) ?? "",
+            .None => "",
+        }
+        let content = match jv_get(message, "content") {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
+        if role == "toolResult" {
+            let tool: Option<str> = match jv_get(message, "toolName") {
+                .Some(v) => value_as_string(v),
+                .None => .None,
+            }
+            let is_error = match jv_get(message, "isError") {
+                .Some(v) => value_as_bool(v) ?? false,
+                .None => false,
+            }
+            out.push(build_event(0, ts, iso, "toolResult", tool, text_of_blocks(content), is_error))
+            return out
+        }
+        if role == "user" {
+            out.push(build_event(0, ts, iso, "user", .None, text_of_blocks(content), false))
+            return out
+        }
+        if role == "assistant" {
+            let blocks = jv_items(content)
+            for raw in blocks {
+                if !raw.is_object() {
+                    continue
+                }
+                let block_type = match jv_get(raw, "type") {
+                    .Some(v) => value_as_string(v) ?? "",
+                    .None => "",
+                }
+                if block_type == "thinking" {
+                    out.push(build_event(0, ts, iso, "thinking", .None, "", false))
+                } else if block_type == "text" {
+                    let raw_block_text = match jv_get(raw, "text") {
+                        .Some(v) => value_as_string(v) ?? "",
+                        .None => "",
+                    }
+                    let block_text: str = if raw_block_text.len() > 20000 {
+                        let cut = raw_block_text.floor_char_boundary(20000)
+                        raw_block_text[0..cut].clone()
+                    } else {
+                        raw_block_text
+                    }
+                    out.push(build_event(0, ts, iso, "assistant", .None, block_text, false))
+                } else if block_type == "toolCall" {
+                    let tool: Option<str> = match jv_get(raw, "name") {
+                        .Some(v) => value_as_string(v),
+                        .None => .None,
+                    }
+                    out.push(build_event(0, ts, iso, "toolCall", tool, "", false))
+                }
+            }
+            return out
+        }
+        return out
+    }
+    if contains_plain(typ, "compact") || contains_plain(custom, "compact") {
+        out.push(build_event(0, ts, iso, "compaction", .None, "", false))
+    }
+    out
+}
+
+priv fn session_doc_from_text(path: str, raw: str) -> SessionDoc {
+    let events = Vec.new<SessionEvent>()
+    let doc_id = ""
+    let first: i64 = 0
+    let last: i64 = 0
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let parsed = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => std.json.Value.Null }
+        if !parsed.is_object() {
+            continue
+        }
+        let typ = match jv_get(parsed, "type") {
+            .Some(v) => value_as_string(v) ?? "",
+            .None => "",
+        }
+        if typ == "session" {
+            match jv_get(parsed, "id") {
+                .Some(v) => match value_as_string(v) {
+                    .Some(s) => doc_id = s,
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+        let produced = events_from_entry(parsed)
+        for pi in 0..produced.len() {
+            let ev = produced[pi].clone()
+            let idx = events.len()
+            ev.index = idx
+            if ev.ts != 0 {
+                if first == 0 || ev.ts < first {
+                    first = ev.ts
+                }
+                if ev.ts > last {
+                    last = ev.ts
+                }
+            }
+            events.push(ev)
+        }
+    }
+    SessionDoc {
+        id: doc_id,
+        path: path.clone(),
+        first,
+        last,
+        events,
+    }
+}
+
+priv fn is_execution_tool(tool: Option<str>) -> bool {
+    match tool {
+        .None => false,
+        .Some(t) => t == "bash" || t == "python" || t == "javascript" || t == "exec" || t == "shell" || t == "sh" || t == "eval",
+    }
+}
+
+priv fn failure_events(doc: SessionDoc) -> Vec<SessionEvent> {
+    let out = Vec.new<SessionEvent>()
+    for event in doc.events {
+        if event.kind == "toolResult" && is_execution_tool(event.tool)
+            && (event.is_error || is_failure_text(event.text))
+        {
+            out.push(event.clone())
+        }
+    }
+    out
+}

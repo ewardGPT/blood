@@ -1,0 +1,719 @@
+namespace fleet_jev
+
+priv fn contains_any_token(low: str, tokens: [str]) -> bool {
+    for t in tokens {
+        if contains_token_low(low, t) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn any_line_package_not_found(low: str) -> bool {
+    for line in low.lines() {
+        if find_plain_from(line, "package ", 0) is .Some(start) {
+            if word_before_ok(line, start) && find_plain_from(line, " not found", start + 8) is .Some(end_at) {
+                let end = end_at + 10
+                if word_after_ok(line, end) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn any_line_missing_command_bin(low: str) -> bool {
+    for line in low.lines() {
+        if find_plain_from(line, "no such file or directory: ", 0) is .Some(start) {
+            if word_before_ok(line, start) && find_plain_from(line, "bin/", start + 27) is .Some(_) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn any_line_blocked(low: str) -> bool {
+    let tokens = ["jev-gate", "jev-verify", "jev-reflex", "speculative-verify", "self-compact"]
+    for line in low.lines() {
+        for t in tokens {
+            let at: u64 = 0
+            while true {
+                let found = find_plain_from(line, t, at)
+                match found {
+                    .Some(pos) => {
+                        if word_before_ok(line, pos) && word_after_ok(line, pos + t.len()) {
+                            let rest = line[pos + t.len()..]
+                            if contains_token_low(rest, "blocked") || contains_token_low(rest, "refused") {
+                                return true
+                            }
+                        }
+                        at = pos + 1
+                    },
+                    .None => break,
+                }
+            }
+        }
+    }
+    contains_token_low(low, "this block is final")
+        || contains_token_low(low, "every tool except self_compact is blocked")
+}
+
+priv fn any_line_expected_got(low: str) -> bool {
+    for line in low.lines() {
+        let at: u64 = 0
+        while true {
+            match find_plain_from(line, "expected", at) {
+                .Some(pos) => {
+                    if word_before_ok(line, pos) && word_after_ok(line, pos + 8) {
+                        let rest = line[pos + 8..]
+                        if contains_plain(rest, " got") || contains_plain(rest, " received")
+                            || contains_plain(rest, " but got") || contains_plain(rest, " but received")
+                        {
+                            return true
+                        }
+                    }
+                    at = pos + 1
+                },
+                .None => break,
+            }
+        }
+    }
+    false
+}
+
+priv fn any_line_not_ok(low: str) -> bool {
+    for line in low.lines() {
+        let at: u64 = 0
+        while true {
+            match find_plain_from(line, "not ok ", at) {
+                .Some(pos) => {
+                    if word_before_ok(line, pos) {
+                        let d = pos + 7
+                        if d < line.len() && is_digit_byte(line.byte(d)) {
+                            return true
+                        }
+                    }
+                    at = pos + 1
+                },
+                .None => break,
+            }
+        }
+    }
+    false
+}
+
+priv fn any_line_digit_noun_failed(low: str) -> bool {
+    let nouns = ["tests", "test", "failures", "failure"]
+    for line in low.lines() {
+        let i: u64 = 0
+        while i < line.len() {
+            if is_digit_byte(line.byte(i)) && (i == 0 || !is_word_byte(line.byte(i - 1))) {
+                let start = i
+                while i < line.len() && is_digit_byte(line.byte(i)) {
+                    i += 1
+                }
+                let after_digits = i
+                if after_digits > start && after_digits < line.len() && is_js_space_byte(line.byte(after_digits)) {
+                    let p = after_digits
+                    while p < line.len() && is_js_space_byte(line.byte(p)) {
+                        p += 1
+                    }
+                    for noun in nouns {
+                        if starts_at(line, p, noun) {
+                            let q = p + noun.len()
+                            if q >= line.len() || !is_word_byte(line.byte(q)) {
+                                let r = q
+                                while r < line.len() && is_js_space_byte(line.byte(r)) {
+                                    r += 1
+                                }
+                                if starts_at(line, r, "failed") && word_after_ok(line, r + 6) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+priv fn classify_blocked(low: str) -> bool {
+    if any_line_blocked(low) {
+        return true
+    }
+    contains_token_low(low, "this block is final")
+        || contains_token_low(low, "every tool except self_compact is blocked")
+}
+
+priv fn classify_quota(low: str) -> bool {
+    contains_token_low(low, "insufficient balance")
+        || contains_token_low(low, "insufficient quota")
+        || contains_token_low(low, "insufficient funds")
+        || contains_token_low(low, "quota exceeded")
+        || contains_token_low(low, "rate limit")
+        || contains_token_low(low, "429 too many")
+        || contains_token_low(low, "credit")
+}
+
+priv fn classify_missing_dependency(low: str) -> bool {
+    contains_any_token(low, [
+        "module not found",
+        "cannot find module",
+        "no module named",
+        "modulenotfounderror",
+        "importerror",
+        "is not installed",
+        "missing dependency",
+        "unmet dependency",
+    ]) || any_line_package_not_found(low)
+}
+
+priv fn classify_missing_command(low: str) -> bool {
+    contains_any_token(low, [
+        "command not found",
+        "executable file not found",
+    ]) || any_line_missing_command_bin(low)
+}
+
+priv fn classify_permission(low: str) -> bool {
+    contains_any_token(low, [
+        "permission denied",
+        "eacces",
+        "operation not permitted",
+        "read-only file system",
+    ])
+}
+
+priv fn classify_network(low: str) -> bool {
+    contains_any_token(low, [
+        "econnrefused",
+        "etimedout",
+        "enotfound",
+        "ehostunreach",
+        "eai_again",
+        "connection refused",
+        "connection timed out",
+        "network is unreachable",
+        "temporary failure in name resolution",
+        "could not resolve host",
+    ])
+}
+
+priv fn classify_timeout(low: str) -> bool {
+    contains_any_token(low, [
+        "timed out",
+        "timeout after",
+        "deadline exceeded",
+        "took too long",
+    ])
+}
+
+priv fn classify_syntax(low: str) -> bool {
+    contains_any_token(low, [
+        "syntaxerror",
+        "parse error",
+        "unexpected token",
+        "indentationerror",
+        "cannot parse",
+    ])
+}
+
+priv fn classify_assertion(low: str) -> bool {
+    if contains_token_low(low, "assertionerror")
+        || contains_token_low(low, "assertion failed")
+        || contains_token_low(low, "assert failed")
+    {
+        return true
+    }
+    any_line_expected_got(low) || any_line_not_ok(low)
+}
+
+priv fn classify_test_failure(low: str) -> bool {
+    contains_any_token(low, [
+        "test failed",
+        "tests failed",
+        "failing test",
+        "failing tests",
+        "failed in test",
+        "failure in test",
+    ]) || any_line_digit_noun_failed(low)
+}
+
+priv fn classify_not_found(low: str) -> bool {
+    contains_any_token(low, [
+        "404",
+        "not found",
+        "no such table",
+        "does not exist",
+        "unresolved reference",
+    ])
+}
+
+priv fn classify_failure(text: str) -> str {
+    let head: str = if text.len() > 8000 {
+        let cut = text.floor_char_boundary(8000)
+        text[0..cut].clone()
+    } else {
+        text.clone()
+    }
+    let low = ascii_low(head)
+    if classify_blocked(low) { return "blocked" }
+    if classify_quota(low) { return "quota" }
+    if classify_missing_dependency(low) { return "missing_dependency" }
+    if classify_missing_command(low) { return "missing_command" }
+    if classify_permission(low) { return "permission" }
+    if classify_network(low) { return "network" }
+    if classify_timeout(low) { return "timeout" }
+    if classify_syntax(low) { return "syntax" }
+    if classify_assertion(low) { return "assertion" }
+    if classify_test_failure(low) { return "test_failure" }
+    if classify_not_found(low) { return "not_found" }
+    "unknown"
+}
+
+priv fn recovery_hints(kind: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if kind == "missing_dependency" {
+        out.push("install the missing package explicitly and record the version")
+        out.push("check whether the venv or node_modules the command used is the one you edited")
+    } else if kind == "missing_command" {
+        out.push("find the binary's real path (which/type) and use it, or install it")
+        out.push("check PATH in the shell the command actually ran in")
+    } else if kind == "permission" {
+        out.push("run the read with the right user or fix the file mode; never chmod -R 777")
+        out.push("check whether the path is read-only by design (a mount, a generated file)")
+    } else if kind == "network" {
+        out.push("check the service is up before retrying (curl the health endpoint)")
+        out.push("this is environmental: report it instead of retrying in a loop")
+    } else if kind == "not_found" {
+        out.push("check the path or identifier against the current state, not against memory")
+        out.push("regenerate the missing artifact rather than editing around its absence")
+    } else if kind == "syntax" {
+        out.push("show the surrounding lines and fix the parse error before running again")
+        out.push("check the file was not truncated by a partial write")
+    } else if kind == "test_failure" {
+        out.push("run the single failing test with verbose output")
+        out.push("check whether the test or the code is wrong before changing either")
+    } else if kind == "assertion" {
+        out.push("read the expected vs actual; if the expectation is wrong, say why before changing it")
+        out.push("do not delete the assertion to get green")
+    } else if kind == "timeout" {
+        out.push("check whether the work is genuinely slow or the process is stuck")
+        out.push("raise the timeout only with a measurement that shows the real duration")
+    } else if kind == "quota" {
+        out.push("this is an account or provider limit: stop and report it, retries cannot fix it")
+    } else if kind == "blocked" {
+        out.push("a policy blocked this: read the reason, then either change the approach or report the block — do not re-run it in another shape, and do not work around it")
+    } else {
+        out.push("the output did not name a cause: read the exact command and its output before retrying anything")
+        out.push("if the output is empty, run the command again with its exit path visible (set -x, or run the script directly) — an exit code with no output is the command's own error handling")
+    }
+    out
+}
+
+priv fn normalize_failure(text: str) -> str {
+    // Pass 1: digit runs -> '#'
+    let p1 = ""
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if is_digit_byte(text.byte(i)) {
+            if i > run_start {
+                p1.push(text[run_start..i])
+            }
+            while i < text.len() && is_digit_byte(text.byte(i)) {
+                i += 1
+            }
+            p1.push("#")
+            run_start = i
+        } else {
+            i += 1
+        }
+    }
+    if run_start < text.len() {
+        p1.push(text[run_start..])
+    }
+
+    // Pass 2: hex runs of length >= 8 -> '#'
+    let p2 = ""
+    run_start = 0
+    i = 0
+    while i < p1.len() {
+        let b = p1.byte(i)
+        let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if is_hex {
+            let j = i
+            while j < p1.len() {
+                let c = p1.byte(j)
+                if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if j - i >= 8 {
+                if i > run_start {
+                    p2.push(p1[run_start..i])
+                }
+                p2.push("#")
+                run_start = j
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    if run_start < p1.len() {
+        p2.push(p1[run_start..])
+    }
+
+    // Pass 3: whitespace runs -> single space, then trim
+    let p3 = ""
+    run_start = 0
+    i = 0
+    while i < p2.len() {
+        if is_js_space_byte(p2.byte(i)) {
+            if i > run_start {
+                p3.push(p2[run_start..i])
+            }
+            while i < p2.len() && is_js_space_byte(p2.byte(i)) {
+                i += 1
+            }
+            p3.push(" ")
+            run_start = i
+        } else {
+            i += 1
+        }
+    }
+    if run_start < p2.len() {
+        p3.push(p2[run_start..])
+    }
+    p3.trim().clone()
+}
+
+priv fn failure_signature(text: str) -> str {
+    let norm = normalize_failure(text)
+    let cut: u64 = if norm.len() > 4000 { norm.floor_char_boundary(4000) } else { norm.len() }
+    let part = norm[0..cut]
+    let bytes = std.bytes.of_str(part)
+    let digest = std.crypto.sha256(bytes)
+    let hex = std.enc.hex_32(digest)
+    hex[0..16].clone()
+}
+
+priv fn is_exit_code_marker(low: str) -> bool {
+    let at: u64 = 0
+    while true {
+        let found: Option<(u64, u64)> = if find_plain_from(low, "exited", at) is .Some(p) && word_before_ok(low, p) {
+            .Some((p, p + 6))
+        } else if find_plain_from(low, "exit", at) is .Some(p) && word_before_ok(low, p) && word_after_ok(low, p + 4) {
+            .Some((p, p + 4))
+        } else {
+            .None
+        }
+        match found {
+            .Some(pair) => {
+                let pos = pair.1
+                let q = pos
+                while q < low.len() && is_js_space_byte(low.byte(q)) {
+                    q += 1
+                }
+                if starts_at(low, q, "with") && word_after_ok(low, q + 4) {
+                    q += 4
+                    while q < low.len() && is_js_space_byte(low.byte(q)) {
+                        q += 1
+                    }
+                }
+                if starts_at(low, q, "code") && word_after_ok(low, q + 4) {
+                    q += 4
+                    while q < low.len() && is_js_space_byte(low.byte(q)) {
+                        q += 1
+                    }
+                } else if starts_at(low, q, "status") && word_after_ok(low, q + 6) {
+                    q += 6
+                    while q < low.len() && is_js_space_byte(low.byte(q)) {
+                        q += 1
+                    }
+                }
+                if q < low.len() && (low.byte(q) == ':' || low.byte(q) == '=') {
+                    q += 1
+                    while q < low.len() && is_js_space_byte(low.byte(q)) {
+                        q += 1
+                    }
+                }
+                if q < low.len() && low.byte(q) >= '1' && low.byte(q) <= '9' {
+                    let r = q
+                    while r < low.len() && is_digit_byte(low.byte(r)) {
+                        r += 1
+                    }
+                    if word_after_ok(low, r) {
+                        return true
+                    }
+                }
+                at = pair.0 + 1
+            },
+            .None => return false,
+        }
+    }
+    false
+}
+
+priv fn is_digits_failed_marker(low: str) -> bool {
+    let nouns = ["tests", "test", "failures", "failure", "checks", "check", "assertions", "assertion", "errors", "error"]
+    let i: u64 = 0
+    while i < low.len() {
+        if is_digit_byte(low.byte(i)) && (i == 0 || !is_word_byte(low.byte(i - 1))) {
+            let start = i
+            while i < low.len() && is_digit_byte(low.byte(i)) {
+                i += 1
+            }
+            let after_digits = i
+            if after_digits > start && after_digits < low.len() && is_js_space_byte(low.byte(after_digits)) {
+                let p = after_digits
+                while p < low.len() && is_js_space_byte(low.byte(p)) {
+                    p += 1
+                }
+                if starts_at(low, p, "failed") && word_after_ok(low, p + 6) {
+                    return true
+                }
+                for noun in nouns {
+                    if starts_at(low, p, noun) && word_after_ok(low, p + noun.len()) {
+                        let r = p + noun.len()
+                        while r < low.len() && is_js_space_byte(low.byte(r)) {
+                            r += 1
+                        }
+                        if starts_at(low, r, "failed") && word_after_ok(low, r + 6) {
+                            return true
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn is_leading_error_line(head: str) -> bool {
+    let low = ascii_low(head)
+    for line in low.lines() {
+        let p: u64 = 0
+        while p < line.len() && is_js_space_byte(line.byte(p)) {
+            p += 1
+        }
+        if starts_at(line, p, "error:") || starts_at(line, p, "fatal:") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_failure_text(text: str) -> bool {
+    let head: str = if text.len() > 20000 {
+        let cut = text.floor_char_boundary(20000)
+        text[0..cut].clone()
+    } else {
+        text.clone()
+    }
+    let low = ascii_low(head)
+    if is_exit_code_marker(low) { return true }
+    if is_digits_failed_marker(low) { return true }
+    if contains_token_low(low, "assertion failed") { return true }
+    if contains_token_case(head, "AssertionError")
+        || contains_token_case(head, "SyntaxError")
+        || contains_token_case(head, "TypeError")
+        || contains_token_case(head, "ValueError")
+        || contains_token_case(head, "KeyError")
+        || contains_token_case(head, "IndexError")
+        || contains_token_case(head, "ModuleNotFoundError")
+        || contains_token_case(head, "ImportError")
+        || contains_token_case(head, "RuntimeError")
+        || contains_token_case(head, "ZeroDivisionError")
+        || contains_token_case(head, "AttributeError")
+        || contains_token_case(head, "FileNotFoundError")
+    {
+        return true
+    }
+    if contains_token_case(head, "Traceback") { return true }
+    if find_plain_from(head, "panic:", 0) is .Some(p) && word_before_ok(head, p) {
+        return true
+    }
+    if is_leading_error_line(head) { return true }
+    if contains_token_case(head, "Error") || contains_token_case(head, "ERROR") || contains_token_case(head, "FATAL") {
+        return true
+    }
+    if contains_any_token(low, [
+        "command not found",
+        "no such file or directory",
+        "permission denied",
+        "connection refused",
+        "could not connect",
+        "connection timed out",
+        "network is unreachable",
+    ]) {
+        return true
+    }
+    if contains_any_token(head, [
+        "ECONNREFUSED",
+        "ETIMEDOUT",
+        "ENOTFOUND",
+        "EADDRINUSE",
+        "EPIPE",
+        "EHOSTUNREACH",
+    ]) {
+        return true
+    }
+    any_line_not_ok(low)
+}
+
+priv struct FailurePattern {
+    signature: str
+    kind: str
+    first_seen: str
+    last_seen: str
+    count: u64
+    sessions: u64
+    last_session: str
+}
+
+priv fn pattern_note(pattern: Option<FailurePattern>, min_sessions: u64) -> str {
+    match pattern {
+        .None => "",
+        .Some(p) => {
+            if p.sessions < min_sessions {
+                return ""
+            }
+            let hints = recovery_hints(p.kind)
+            let hint_part = if hints.len() > 0 {
+                let max_n = if hints.len() < 2 { hints.len() } else { 2 }
+                let joined = ""
+                for i in 0..max_n {
+                    if i > 0 { joined.push("; ") }
+                    joined.push(hints[i])
+                }
+                " What has worked or is worth trying: $joined."
+            } else {
+                ""
+            }
+            let date_cut = if p.first_seen.len() > 10 { 10 } else { p.first_seen.len() }
+            "This exact failure has now happened ${p.count} time(s) across ${p.sessions} sessions since ${p.first_seen[0..date_cut]} (kind: ${p.kind}).$hint_part"
+        },
+    }
+}
+
+priv fn patterns_from_text(text: str) -> Vec<FailurePattern> {
+    let sigs = Vec.new<str>()
+    let kinds = Vec.new<str>()
+    let firsts = Vec.new<str>()
+    let lasts = Vec.new<str>()
+    let counts = Vec.new<u64>()
+    let session_counts = Vec.new<u64>()
+    let last_sessions = Vec.new<str>()
+    let session_sets = Vec.new<Vec<str>>()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let parsed = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => std.json.Value.Null }
+        if !parsed.is_object() {
+            continue
+        }
+        let signature: Option<str> = match jv_get(parsed, "signature") {
+            .Some(v) => value_as_string(v),
+            .None => .None,
+        }
+        let sig = match signature {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let kind = match jv_get(parsed, "kind") {
+            .Some(v) => value_as_string(v) ?? "unknown",
+            .None => "unknown",
+        }
+        let ts = match jv_get(parsed, "ts") {
+            .Some(v) => value_as_string(v) ?? "",
+            .None => "",
+        }
+        let session = match jv_get(parsed, "session") {
+            .Some(v) => value_as_string(v) ?? "",
+            .None => "",
+        }
+        let found: Option<u64> = .None
+        for i in 0..sigs.len() {
+            if sigs[i] == sig {
+                found = .Some(i)
+                break
+            }
+        }
+        match found {
+            .None => {
+                sigs.push(sig)
+                kinds.push(kind)
+                firsts.push(ts.clone())
+                lasts.push(ts)
+                counts.push(1)
+                session_counts.push(1)
+                last_sessions.push(session.clone())
+                let set = Vec.new<str>()
+                set.push(session)
+                session_sets.push(set)
+            },
+            .Some(idx) => {
+                counts[idx] += 1
+                if ts.len() > 0 && ts > lasts[idx] {
+                    lasts[idx] = ts.clone()
+                    last_sessions[idx] = session.clone()
+                    kinds[idx] = kind
+                }
+                if ts.len() > 0 && ts < firsts[idx] {
+                    firsts[idx] = ts.clone()
+                }
+                let seen = false
+                let set = session_sets[idx].view_of()
+                for s in set {
+                    if s == session {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    session_counts[idx] += 1
+                    session_sets[idx].push(session)
+                }
+            },
+        }
+    }
+    let out = Vec.new<FailurePattern>()
+    for i in 0..sigs.len() {
+        out.push(FailurePattern {
+            signature: sigs[i].clone(),
+            kind: kinds[i].clone(),
+            first_seen: firsts[i].clone(),
+            last_seen: lasts[i].clone(),
+            count: counts[i],
+            sessions: session_counts[i],
+            last_session: last_sessions[i].clone(),
+        })
+    }
+    // Newest last_seen first (stable insertion sort).
+    let sorted = Vec.new<FailurePattern>()
+    for i in 0..out.len() {
+        sorted.push(out[i].clone())
+        let j_pos = sorted.len() - 1
+        while j_pos > 0 && sorted[j_pos - 1].last_seen < sorted[j_pos].last_seen {
+            let tmp = sorted[j_pos].clone()
+            sorted[j_pos] = sorted[j_pos - 1].clone()
+            sorted[j_pos - 1] = tmp
+            j_pos -= 1
+        }
+    }
+    sorted
+}
