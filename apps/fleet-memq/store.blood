@@ -1,0 +1,305 @@
+/// Host filesystem and SQLite wiring for `memq`.
+namespace fleet_memq
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => "",
+    }
+}
+
+priv fn exists_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn mulch_paths(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir: str = std.path.join(home, ".mulch")
+    dir.push("/expertise")
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return Vec.new(),
+    }
+    let names = Vec.new<str>()
+    for entry in entries {
+        let name = entry.name.clone()
+        if !name.starts_with(".") && name.ends_with(".jsonl") { names.push(name) }
+    }
+    names.sort()
+    let out = Vec.new<str>()
+    for name in names {
+        let p: str = dir.clone()
+        p.push("/")
+        p.push(name)
+        out.push(p)
+    }
+    out
+}
+
+pub fn load_mulch_sources(home: str) -> Vec<MulchSource> needs { std.sys.Fs } {
+    let out = Vec.new<MulchSource>()
+    for path in mulch_paths(home) {
+        let body = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let base = try { std.path.file_name(path)? } catch { NotFound { .. } => continue }
+        let domain = std.text.replace(base, ".jsonl", "")
+        out.push(MulchSource { domain, text: body })
+    }
+    out
+}
+
+pub fn load_wiki_docs(home: str) -> Vec<WikiDoc> needs { std.sys.Fs } {
+    let out = Vec.new<WikiDoc>()
+    for d in ["entities", "concepts"] {
+        let dir: str = std.path.join(home, "wiki")
+        dir.push("/")
+        dir.push(d)
+        let entries = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let names = Vec.new<str>()
+        for entry in entries {
+            let name = entry.name.clone()
+            if !name.starts_with(".") && name.ends_with(".md") { names.push(name) }
+        }
+        names.sort()
+        for name in names {
+            let p: str = dir.clone()
+            p.push("/")
+            p.push(name)
+            let body = try { std.sys.Fs.read_text(p)? } catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            out.push(WikiDoc { dir: d.clone(), name: name.clone(), body })
+        }
+    }
+    out
+}
+
+pub fn load_wiki_slugs(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = Vec.new<str>()
+    for d in ["entities", "concepts"] {
+        let dir: str = std.path.join(home, "wiki")
+        dir.push("/")
+        dir.push(d)
+        let entries = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for entry in entries {
+            let name = entry.name.clone()
+            if name.starts_with(".") || !name.ends_with(".md") { continue }
+            if name.len() < 3 { continue }
+            let slug = name[0..name.len() - 3].clone()
+            let seen: bool = false
+            for existing in all {
+                if existing == slug { seen = true }
+            }
+            if !seen { all.push(slug) }
+        }
+    }
+    all.sort()
+    all
+}
+
+priv fn cell_clone(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<bsqlite.OwnedVal> {
+    let v: bsqlite.OwnedVal = rs.rows[row].vals[col].clone()
+    .Some(v)
+}
+
+priv fn cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(v) = cell_clone(rs, row, col) else { return .None }
+    match v {
+        .Null | .Blob(_) => .None,
+        .Text(bytes) => (try std.bytes.to_str(bytes.view_of())).ok(),
+        .Int(n) => {
+            let s: str = ""
+            s.push_i64(n)
+            .Some(s)
+        },
+        .Real(f) => .Some(std.json.encode(f)),
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(v) = cell_clone(rs, row, col) else { return .None }
+    match v {
+        .Int(n) => .Some(n),
+        .Real(f) => .Some(f.to_i64()),
+        .Text(bytes) => {
+            let .Ok(s) = (try std.bytes.to_str(bytes.view_of())) else { return .None }
+            try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        },
+        .Null | .Blob(_) => .None,
+    }
+}
+
+priv fn observation_rows(
+    db_path: str,
+    where_sql: str,
+    params_in: Vec<bsqlite.OwnedVal>,
+    limit: u64,
+    text_chars: u64,
+    with_epoch: bool,
+) -> Vec<RawObservation> needs { std.sys.Fs } {
+    let out = Vec.new<RawObservation>()
+    if !exists_file(db_path) { return out }
+    let sql: str = "SELECT id, project, type, title, concepts, substr(COALESCE(text,''),1,"
+    sql.push_u64(text_chars)
+    sql.push(") AS text")
+    if with_epoch { sql.push(", created_at_epoch") }
+    sql.push(" FROM observations")
+    if where_sql.len() > 0 {
+        sql.push(" WHERE ")
+        sql.push(where_sql)
+    }
+    sql.push(" ORDER BY created_at_epoch DESC LIMIT ?")
+    let params = params_in.clone()
+    params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+    let db_res = try bsqlite.Database.open(db_path)
+    let .Ok(db) = db_res else { return out }
+    defer bsqlite.Database.close(move db)
+    let rows_res = try db.query_params(sql, params.view_of())
+    let .Ok(rs) = rows_res else { return out }
+    for i in 0..rs.len() {
+        let id = cell_i64(rs, i, 0) ?? 0
+        let project = cell_text(rs, i, 1)
+        let kind = cell_text(rs, i, 2)
+        let title = cell_text(rs, i, 3)
+        let concepts = cell_text(rs, i, 4)
+        let text = cell_text(rs, i, 5) ?? ""
+        let epoch = if with_epoch { cell_i64(rs, i, 6) } else { Option<i64>.None }
+        out.push(RawObservation { id, project, kind, title, concepts, text, created_at_epoch: epoch })
+    }
+    out
+}
+
+priv fn like_of(q: str) -> str {
+    let like: str = "%"
+    like.push(q)
+    like.push("%")
+    like
+}
+
+pub fn claude_search_db(db_path: str, q: str, limit: u64) -> Vec<RawObservation> needs { std.sys.Fs } {
+    let like = like_of(q)
+    let params = Vec.new<bsqlite.OwnedVal>()
+    for _k in 0..4 { params.push(bsqlite.OwnedVal.text(like)) }
+    observation_rows(
+        db_path,
+        "title LIKE ? OR text LIKE ? OR concepts LIKE ? OR facts LIKE ?",
+        params,
+        limit,
+        200,
+        false,
+    )
+}
+
+pub fn community_rows_db(db_path: str, q: str) -> Vec<RawObservation> needs { std.sys.Fs } {
+    let like = like_of(q)
+    let params = Vec.new<bsqlite.OwnedVal>()
+    for _k in 0..4 { params.push(bsqlite.OwnedVal.text(like)) }
+    observation_rows(
+        db_path,
+        "title LIKE ? OR text LIKE ? OR concepts LIKE ? OR facts LIKE ?",
+        params,
+        OBS_ROW_LIMIT,
+        500,
+        true,
+    )
+}
+
+pub fn all_observations_db(db_path: str, limit: u64) -> Vec<RawObservation> needs { std.sys.Fs } {
+    observation_rows(db_path, "", Vec.new<bsqlite.OwnedVal>(), limit, 200, false)
+}
+
+pub fn fanout_search_db(db_path: str, entity: str, limit: u64) -> Fanout needs { std.sys.Fs } {
+    let empty = Fanout { entity: entity.clone(), matches: Vec.new<RawObservation>(), neighbors: Vec.new<RawObservation>() }
+    let tokens = fanout_tokens(entity)
+    if tokens.len() == 0 { return empty }
+    let clauses = Vec.new<str>()
+    let params = Vec.new<bsqlite.OwnedVal>()
+    for token in tokens {
+        clauses.push("(title LIKE ? OR text LIKE ? OR concepts LIKE ? OR facts LIKE ?)")
+        let like = like_of(token)
+        for _k in 0..4 { params.push(bsqlite.OwnedVal.text(like)) }
+    }
+    let where_sql = std.text.join(clauses, " OR ")
+    let matches = observation_rows(db_path, where_sql, params, limit * 4, 500, true)
+    let concepts = fanout_concepts(matches)
+    let neighbors = Vec.new<RawObservation>()
+    if concepts.len() > 0 {
+        let cclauses = Vec.new<str>()
+        let cparams = Vec.new<bsqlite.OwnedVal>()
+        for concept in concepts {
+            cclauses.push("concepts LIKE ?")
+            let like = like_of(concept)
+            cparams.push(bsqlite.OwnedVal.text(like))
+        }
+        let cwhere = std.text.join(cclauses, " OR ")
+        let rows = observation_rows(db_path, cwhere, cparams, limit, 500, true)
+        for r in rows { neighbors.push(r.clone()) }
+    }
+    build_fanout(entity, matches, neighbors, limit)
+}
+
+pub fn link_obs_for_query(db_path: str, q: str, limit: u64) -> Vec<LinkObs> needs { std.sys.Fs } {
+    let out = Vec.new<LinkObs>()
+    if q.len() > 0 {
+        let raw = claude_search_db(db_path, q, LINK_SEARCH_LIMIT)
+        for h in claude_hits_from_rows(raw) {
+            out.push(LinkObs {
+                id: h.id,
+                title: .Some(h.title.clone()),
+                concepts: .Some(h.concepts.clone()),
+                text: h.text.clone(),
+            })
+        }
+    } else {
+        for r in all_observations_db(db_path, limit) {
+            out.push(LinkObs {
+                id: r.id,
+                title: r.title.clone(),
+                concepts: r.concepts.clone(),
+                text: r.text.clone(),
+            })
+        }
+    }
+    out
+}
+
+pub fn selftest(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let db_path: str = std.path.join(home, ".claude-mem")
+    db_path.push("/claude-mem.db")
+    if !exists_file(db_path) {
+        std.sys.Stdio.eprintln("memq selftest failed: missing claude-mem db $db_path")
+        return 1
+    }
+    if mulch_paths(home).len() == 0 {
+        std.sys.Stdio.eprintln("memq selftest failed: no mulch expertise jsonl")
+        return 1
+    }
+    let slugs = load_wiki_slugs(home)
+    if slugs.len() <= 5 {
+        std.sys.Stdio.eprintln("memq selftest failed: expected wiki entity slugs")
+        return 1
+    }
+    let _r = claude_search_db(db_path, "warren", 1)
+    let _c = community_rows_db(db_path, "warren")
+    let _f = fanout_search_db(db_path, "warren", 1)
+    let parsed = try { std.json.Value.parse("{\"ok\": true}")? } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("memq selftest failed: json roundtrip")
+            return 1
+        },
+    }
+    if !(parsed is .Object { .. }) {
+        std.sys.Stdio.eprintln("memq selftest failed: json roundtrip")
+        return 1
+    }
+    let out: str = "memq selftest: PASS\n"
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}

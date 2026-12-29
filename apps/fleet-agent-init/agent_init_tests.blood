@@ -1,0 +1,106 @@
+namespace fleet_agent_init_tests
+
+test "parse_agents reads agents list with fallbacks and capability count" {
+    let text = "{\"agents\":[{\"slug\":\"hermes\",\"environment\":\"prod\",\"capability_count\":4,\"status\":\"ok\"},{\"id\":\"coder\",\"env\":\"dev\",\"capabilities\":[\"a\",\"b\"]}]}"
+    let agents = fleet_agent_init.parse_agents(text)
+    assert agents.len() == 2
+    assert agents[0] == fleet_agent_init.Agent { slug: "hermes", env: "prod", caps: 4, status: "ok" }
+    assert agents[1] == fleet_agent_init.Agent { slug: "coder", env: "dev", caps: 2, status: "?" }
+}
+
+test "parse_agents falls back from agents to nodes and tolerates bad json" {
+    let text = "{\"nodes\":[{\"slug\":\"only\"}]}"
+    let agents = fleet_agent_init.parse_agents(text)
+    assert agents.len() == 1
+    assert agents[0].slug == "only"
+    assert agents[0].env == "?"
+    assert agents[0].caps == 0
+    assert fleet_agent_init.parse_agents("not json").len() == 0
+    assert fleet_agent_init.parse_agents("{\"agents\":42}").len() == 0
+}
+
+test "parse_services keeps known listening ports in line order" {
+    let text = "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nLISTEN 0 128 0.0.0.0:8084 0.0.0.0:*\nLISTEN 0 128 [::]:18888 [::]:*\nLISTEN 0 128 0.0.0.0:9999 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:8443 0.0.0.0:*"
+    let services = fleet_agent_init.parse_services(text)
+    assert services.len() == 2
+    assert services[0] == "warren:8084"
+    assert services[1] == "unified-memory:18888"
+}
+
+test "parse_services ignores non-listen lines and missing ports" {
+    assert fleet_agent_init.parse_services("ESTAB 0 0 127.0.0.1:8084 127.0.0.1:1").len() == 0
+    assert fleet_agent_init.parse_services("LISTEN 0 128 : 0.0.0.0:*").len() == 0
+}
+
+test "parse_options accepts quiet and json flags and ignores others" {
+    let a = fleet_agent_init.parse_options(["--json", "--other"])
+    assert a.json && !a.quiet
+    let b = fleet_agent_init.parse_options(["--quiet", "--json"])
+    assert b.json && b.quiet
+    let c = fleet_agent_init.parse_options([])
+    assert !c.json && !c.quiet
+}
+
+test "catalog_url_from defaults on none or empty" {
+    assert fleet_agent_init.catalog_url_from(.None) == "http://127.0.0.1:18420"
+    assert fleet_agent_init.catalog_url_from(.Some("")) == "http://127.0.0.1:18420"
+    assert fleet_agent_init.catalog_url_from(.Some("http://x:1")) == "http://x:1"
+}
+
+test "render_json matches indent-2 Python output including arrays" {
+    let agents = Vec.new<fleet_agent_init.Agent>()
+    agents.push(fleet_agent_init.Agent { slug: "a", env: "e", caps: 1, status: "ok" })
+    let services: Vec<str> = ["warren:8084"]
+    let snap = fleet_agent_init.Snapshot {
+        catalog_url: "http://127.0.0.1:18420",
+        catalog_alive: true,
+        agents,
+        services,
+        memory: [],
+        time: "2026-12-29T00:00:00Z",
+    }
+    let got = fleet_agent_init.render_json(snap)
+    let want = "{\n  \"catalog\": {\n    \"url\": \"http://127.0.0.1:18420\",\n    \"agents\": 1,\n    \"alive\": true\n  },\n  \"services\": [\n    \"warren:8084\"\n  ],\n  \"memory\": [],\n  \"time\": \"2026-12-29T00:00:00Z\"\n}\n"
+    assert got == want
+}
+
+test "render_text prints header, catalog rows, services, and footer" {
+    let agents = Vec.new<fleet_agent_init.Agent>()
+    agents.push(fleet_agent_init.Agent { slug: "hermes", env: "prod", caps: 4, status: "ok" })
+    let services: Vec<str> = ["warren:8084", "agent-catalog:18420"]
+    let snap = fleet_agent_init.Snapshot {
+        catalog_url: "http://127.0.0.1:18420",
+        catalog_alive: true,
+        agents,
+        services,
+        memory: [],
+        time: "2026-12-29 00:00:00 UTC",
+    }
+    let got = fleet_agent_init.render_text(snap)
+    assert got.contains("  Time:     2026-12-29 00:00:00 UTC\n")
+    assert got.contains("  Catalog:  http://127.0.0.1:18420 (1 agents)\n")
+    assert got.contains("    ├─ hermes               [prod]       4 caps  ok\n")
+    assert got.contains("  Services: warren:8084 agent-catalog:18420\n")
+    assert got.starts_with("═ agent-init ")
+    assert got.ends_with("═════════════════════════════════════════════════════════════\n")
+}
+
+test "render_text reports unreachable catalog and omits empty services" {
+    let snap = fleet_agent_init.Snapshot {
+        catalog_url: "http://127.0.0.1:18420",
+        catalog_alive: false,
+        agents: [],
+        services: [],
+        memory: [],
+        time: "2026-12-29 00:00:00 UTC",
+    }
+    let got = fleet_agent_init.render_text(snap)
+    assert got.contains("  Catalog:  http://127.0.0.1:18420 — not reachable\n")
+    assert !got.contains("Services:")
+}
+
+test "time format helpers render UTC with Z and UTC suffix" {
+    let now = std.time.Timestamp { ns: 0 }
+    assert fleet_agent_init.time_iso(now) == "1970-01-01T00:00:00Z"
+    assert fleet_agent_init.time_text(now) == "1970-01-01 00:00:00 UTC"
+}

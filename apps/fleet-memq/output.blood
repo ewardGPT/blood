@@ -1,0 +1,219 @@
+/// Pure text and JSON output shaping for `memq`.
+namespace fleet_memq
+
+priv fn jstr(v: str) -> std.json.Value {
+    .Str { value: v.clone() }
+}
+
+priv fn jopt_str(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => .Str { value: s.clone() },
+        .None => .Null,
+    }
+}
+
+priv fn jopt_i64(v: Option<i64>) -> std.json.Value {
+    match v {
+        .Some(n) => std.json.Value.from_i64(n),
+        .None => .Null,
+    }
+}
+
+priv fn raw_observation_json(r: RawObservation) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", std.json.Value.from_i64(r.id))
+    o.push("project", jopt_str(r.project))
+    o.push("type", jopt_str(r.kind))
+    o.push("title", jopt_str(r.title))
+    o.push("concepts", jopt_str(r.concepts))
+    o.push("text", jstr(r.text))
+    o.push("created_at_epoch", jopt_i64(r.created_at_epoch))
+    o.finish()
+}
+
+priv fn claude_hit_json(h: ClaudeHit) -> std.json.Value {
+    let o = std.json.object()
+    o.push("source", jstr("claude-mem"))
+    o.push("id", std.json.Value.from_i64(h.id))
+    o.push("project", jopt_str(h.project))
+    o.push("type", jopt_str(h.kind))
+    o.push("title", jstr(h.title))
+    o.push("concepts", jstr(h.concepts))
+    o.push("text", jstr(h.text))
+    o.finish()
+}
+
+priv fn mulch_hit_json(h: MulchHit) -> std.json.Value {
+    let o = std.json.object()
+    o.push("source", jstr("mulch"))
+    o.push("domain", jstr(h.domain))
+    o.push("name", jopt_str(h.name))
+    o.push("type", jopt_str(h.kind))
+    o.push("recorded_at", jopt_str(h.recorded_at))
+    o.push("text", jstr(h.text))
+    o.finish()
+}
+
+priv fn wiki_hit_json(h: WikiHit) -> std.json.Value {
+    let o = std.json.object()
+    o.push("source", jstr("wiki"))
+    o.push("page", jstr(h.page))
+    o.push("description", jstr(h.description))
+    o.finish()
+}
+
+priv fn link_json(l: Link) -> std.json.Value {
+    let o = std.json.object()
+    o.push("from", jstr(l.from))
+    o.push("entity", jstr(l.entity))
+    o.push("page", jstr(l.page))
+    o.push("match", jstr(l.match_text))
+    o.finish()
+}
+
+priv fn community_json(c: Community) -> std.json.Value {
+    let o = std.json.object()
+    o.push("community", jstr(c.name))
+    o.push("size", std.json.Value.from_u64(c.size))
+    o.push("summary", jstr(c.summary))
+    let ids: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for id in c.observation_ids { ids.push(std.json.Value.from_i64(id)) }
+    o.push("observation_ids", .List { items: move ids })
+    o.finish()
+}
+
+priv fn raw_list_json(rows: Vec<RawObservation>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for r in rows { items.push(raw_observation_json(r)) }
+    .List { items: move items }
+}
+
+priv fn fanout_json(f: Fanout) -> std.json.Value {
+    let o = std.json.object()
+    o.push("entity", jstr(f.entity))
+    o.push("matches", raw_list_json(f.matches))
+    o.push("neighbors", raw_list_json(f.neighbors))
+    o.finish()
+}
+
+/// Build the exact JSON value tree Python's `json.dumps` emits for a result
+pub fn results_value(res: Results) -> std.json.Value {
+    let o = std.json.object()
+    match res.mode {
+        .Global => {
+            o.push("mode", jstr("global"))
+            o.push("query", jstr(res.query))
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for c in res.communities { items.push(community_json(c)) }
+            o.push("communities", .List { items: move items })
+        },
+        .Local => {
+            o.push("mode", jstr("local"))
+            o.push("entity", jstr(res.entity))
+            let fan = match res.fanout.clone() {
+                .Some(f) => fanout_json(f),
+                .None => {
+                    let empty = Fanout { entity: res.entity.clone(), matches: Vec.new<RawObservation>(), neighbors: Vec.new<RawObservation>() }
+                    fanout_json(empty)
+                },
+            }
+            o.push("fanout", fan)
+        },
+        .Flat => {
+            let claude: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for h in res.claude { claude.push(claude_hit_json(h)) }
+            o.push("claude-mem", .List { items: move claude })
+            let mulch: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for h in res.mulch { mulch.push(mulch_hit_json(h)) }
+            o.push("mulch", .List { items: move mulch })
+            let wiki: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for h in res.wiki { wiki.push(wiki_hit_json(h)) }
+            o.push("wiki", .List { items: move wiki })
+        },
+    }
+    if res.with_links {
+        let links: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for l in res.links { links.push(link_json(l)) }
+        o.push("links", .List { items: move links })
+    }
+    o.finish()
+}
+
+/// Python `json.dumps(results, indent=1)` output, without the final newline
+pub fn results_json(res: Results) -> str {
+    let v = results_value(res)
+    std.json.encode_pretty_with(v, std.json.PrettyOptions { indent: 1, escape_non_ascii: true })
+}
+
+priv fn none_or_text(v: Option<str>) -> str {
+    match v {
+        .Some(s) => s.clone(),
+        .None => "None",
+    }
+}
+
+priv fn recorded_prefix(v: Option<str>) -> str {
+    match v {
+        .Some(s) => prefix_chars(s, 10),
+        .None => "",
+    }
+}
+
+/// Render the text report Python's `render()` builds, without a final newline
+pub fn render_results(res: Results) -> str {
+    let out: str = "memq: "
+    if res.query.len() == 0 { out.push("(all)") } else { out.push(res.query) }
+
+    out.push("\n[claude-mem] ")
+    out.push_u64(res.claude.len())
+    let ctake = std.num.min<u64>(TOP, res.claude.len())
+    for i in 0..ctake {
+        let r = res.claude[i]
+        out.push("\n  #")
+        out.push_i64(r.id)
+        out.push(" ")
+        out.push(none_or_text(r.project))
+        out.push("/")
+        out.push(none_or_text(r.kind))
+        out.push(" — ")
+        let title: str = if r.title.len() > 0 { r.title.clone() } else { prefix_chars(r.text, 60) }
+        out.push(title)
+    }
+
+    out.push("\n[mulch] ")
+    out.push_u64(res.mulch.len())
+    let mtake = std.num.min<u64>(TOP, res.mulch.len())
+    for i in 0..mtake {
+        let r = res.mulch[i]
+        out.push("\n  ")
+        out.push(r.domain)
+        out.push("/")
+        out.push(none_or_text(r.name))
+        out.push(" (")
+        out.push(none_or_text(r.kind))
+        out.push(") ")
+        out.push(recorded_prefix(r.recorded_at))
+    }
+
+    out.push("\n[wiki] ")
+    out.push_u64(res.wiki.len())
+    let wtake = std.num.min<u64>(TOP, res.wiki.len())
+    for i in 0..wtake {
+        let r = res.wiki[i]
+        out.push("\n  ")
+        out.push(r.page)
+        out.push(" — ")
+        out.push(prefix_chars(r.description, 80))
+    }
+
+    if res.with_links {
+        out.push("\n[links] entity cross-links (claude-mem → wiki)")
+        for l in res.links {
+            out.push("\n  ")
+            out.push(l.from)
+            out.push(" → ")
+            out.push(l.entity)
+        }
+    }
+    out
+}

@@ -1,0 +1,429 @@
+/// Pure search, grouping, tokenizing and formatting logic for `memq`.
+namespace fleet_memq
+
+/// First `n` UTF-8 scalars of `s` (Python `s[:n]`).
+pub fn prefix_chars(s: str, n: u64) -> str {
+    if n == 0 || s.len() == 0 { return "" }
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < s.len() && count < n {
+        let d = s.decode_char(at)
+        at += d.len
+        count += 1
+    }
+    if at >= s.len() { return s.clone() }
+    s[0..at].clone()
+}
+
+priv fn get_field(d: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !(d is .Object { .. }) { return .None }
+    try { .Some(d.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn py_repr(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => {
+            let out: str = "'"
+            for c: u32 in value.chars() {
+                if c == '\\' {
+                    out.push("\\\\")
+                } else if c == '\'' {
+                    out.push("\\'")
+                } else {
+                    out.push_scalar(c)
+                }
+            }
+            out.push("'")
+            out
+        },
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => py_str_json(v),
+    }
+}
+
+/// Python `str(value)` for JSON values (used for haystacks and community keys).
+pub fn py_str_json(v: std.json.Value) -> str {
+    match v {
+        .Null => "None",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let out: str = "["
+            let n = items.len()
+            for i in 0..n {
+                if i > 0 { out.push(", ") }
+                let item = items.get(i).clone()
+                out.push(py_repr(item))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let out: str = "{"
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if i > 0 { out.push(", ") }
+                let key: str = "'"
+                key.push(keys.get(i).clone())
+                key.push("'")
+                out.push(key)
+                out.push(": ")
+                let item = values.get(i).clone()
+                out.push(py_repr(item))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+priv fn hay_field(d: std.json.Value, key: str) -> str {
+    match get_field(d, key) {
+        .Some(v) => py_str_json(v),
+        .None => "",
+    }
+}
+
+priv fn output_field(d: std.json.Value, key: str) -> Option<str> {
+    match get_field(d, key) {
+        .None => .Some(""),
+        .Some(.Null) => .None,
+        .Some(.Str { value }) => .Some(value),
+        .Some(v) => .Some(py_str_json(v)),
+    }
+}
+
+priv fn description_field(d: std.json.Value) -> str {
+    match get_field(d, "description") {
+        .Some(.Str { value }) => prefix_chars(value, 200),
+        .None | .Some(.Null) | .Some(.Bool { .. }) | .Some(.Number { .. }) | .Some(.List { .. }) | .Some(.Object { .. }) => "",
+    }
+}
+
+pub fn claude_hits_from_rows(rows: Vec<RawObservation>) -> Vec<ClaudeHit> {
+    let out = Vec.new<ClaudeHit>()
+    for row in rows {
+        let title: str = match row.title.clone() {
+            .Some(t) => t,
+            .None => "",
+        }
+        let concepts: str = match row.concepts.clone() {
+            .Some(c) => c,
+            .None => "",
+        }
+        out.push(ClaudeHit {
+            id: row.id,
+            project: row.project.clone(),
+            kind: row.kind.clone(),
+            title,
+            concepts,
+            text: row.text.trim().clone(),
+        })
+    }
+    out
+}
+
+pub fn mulch_search(q: str, sources: Vec<MulchSource>, limit: u64) -> Vec<MulchHit> {
+    let out = Vec.new<MulchHit>()
+    let needle = q.lower()
+    for src in sources {
+        for line in src.text.lines() {
+            let parsed = try { std.json.Value.parse(line)? } catch {
+                std.json.Bad { .. } => continue,
+            }
+            if !(parsed is .Object { .. }) { continue }
+            let hay: str = ""
+            hay.push(hay_field(parsed, "name"))
+            hay.push(" ")
+            hay.push(hay_field(parsed, "description"))
+            hay.push(" ")
+            hay.push(hay_field(parsed, "tags"))
+            hay.push(" ")
+            hay.push(hay_field(parsed, "type"))
+            if !hay.lower().contains(needle) { continue }
+            out.push(MulchHit {
+                domain: src.domain.clone(),
+                name: output_field(parsed, "name"),
+                kind: output_field(parsed, "type"),
+                recorded_at: output_field(parsed, "recorded_at"),
+                text: description_field(parsed),
+            })
+            if out.len() >= limit { return out }
+        }
+    }
+    out
+}
+
+pub fn wiki_search(q: str, docs: Vec<WikiDoc>, limit: u64) -> Vec<WikiHit> {
+    let out = Vec.new<WikiHit>()
+    let needle = q.lower()
+    for doc in docs {
+        if !doc.body.lower().contains(needle) { continue }
+        let page: str = doc.dir.clone()
+        page.push("/")
+        page.push(doc.name)
+        out.push(WikiHit { page, description: extract_description(doc.body) })
+        if out.len() >= limit { return out }
+    }
+    out
+}
+
+pub fn extract_description(body: str) -> str {
+    let lines = body.lines()
+    let n = lines.len()
+    let i: u64 = 0
+    while i < n {
+        let line = lines[i]
+        if line.starts_with("description:") {
+            let rest = line[12..].trim()
+            if rest.len() > 0 { return rest.clone() }
+            let j = i + 1
+            while j < n {
+                let next = lines[j].trim()
+                if next.len() > 0 { return next.clone() }
+                j += 1
+            }
+            return ""
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn options_default_or(v: Option<str>, fallback: str) -> str {
+    match v {
+        .Some(s) => if s.len() > 0 { s.clone() } else { fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn concepts_first(raw: Option<str>) -> Option<str> {
+    let text: str = match raw {
+        .Some(s) => if s.len() > 0 { s } else { "[]" },
+        .None => "[]",
+    }
+    let parsed = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match parsed {
+        .List { items } => if items.len() > 0 {
+            .Some(py_str_json(items.get(0).clone()))
+        } else {
+            .None
+        },
+        .Str { value } => if value.len() > 0 { .Some(prefix_chars(value, 1)) } else { .None },
+        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => .None,
+    }
+}
+
+pub fn community_from_rows(rows: Vec<RawObservation>, limit: u64) -> Vec<Community> {
+    let names = Vec.new<str>()
+    let groups = Vec.new<Vec<RawObservation>>()
+    for row in rows {
+        let project = options_default_or(row.project, "<unknown>")
+        let kind = options_default_or(row.kind, "unknown")
+        let key: str = project
+        key.push(":")
+        key.push(kind)
+        if concepts_first(row.concepts) is .Some(c) {
+            key.push(":")
+            key.push(c)
+        }
+        let found: u64 = std.u64.MAX
+        for i in 0..names.len() {
+            if names[i] == key { found = i }
+        }
+        if found != std.u64.MAX {
+            groups[found].push(row.clone())
+        } else {
+            names.push(key)
+            let bucket = Vec.new<RawObservation>()
+            bucket.push(row.clone())
+            groups.push(bucket)
+        }
+    }
+    let order = Vec.new<u64>()
+    for i in 0..names.len() { order.push(i) }
+    // Stable descending size sort
+    let a: u64 = 1
+    while a < order.len() {
+        let item = order[a]
+        let b = a
+        while b > 0 && groups[order[b - 1]].len() < groups[item].len() {
+            order[b] = order[b - 1]
+            b -= 1
+        }
+        order[b] = item
+        a += 1
+    }
+    let out = Vec.new<Community>()
+    let take = std.num.min<u64>(limit, order.len())
+    for oi in 0..take {
+        let idx = order[oi]
+        let members = groups[idx].view_of()
+        let summary: str = ""
+        let mcount = std.num.min<u64>(3, members.len())
+        for k in 0..mcount {
+            if k > 0 { summary.push("; ") }
+            let member = members[k]
+            let title: str = match member.title.clone() {
+                .Some(t) => if t.len() > 0 { t } else { prefix_chars(member.text, 120) },
+                .None => prefix_chars(member.text, 120),
+            }
+            summary.push(title)
+        }
+        let ids = Vec.new<i64>()
+        let idcount = std.num.min<u64>(20, members.len())
+        for k in 0..idcount { ids.push(members[k].id) }
+        out.push(Community { name: names[idx].clone(), size: groups[idx].len(), summary, observation_ids: ids })
+    }
+    out
+}
+
+priv fn is_token_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
+pub fn fanout_tokens(entity: str) -> Vec<str> {
+    let lower = entity.lower()
+    let bytes: [u8] = lower
+    let out = Vec.new<str>()
+    let n = bytes.len
+    let i: u64 = 0
+    while i < n {
+        if is_token_byte(bytes[i]) {
+            let start = i
+            i += 1
+            while i < n && is_token_byte(bytes[i]) { i += 1 }
+            if i - start > 2 { out.push(lower[start..i].clone()) }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn push_unique(mut out: Vec<str>, value: str) {
+    for existing in out {
+        if existing == value { return }
+    }
+    out.push(value.clone())
+}
+
+pub fn fanout_concepts(rows: Vec<RawObservation>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for row in rows {
+        let raw: str = match row.concepts.clone() {
+            .Some(s) => if s.len() > 0 { s } else { "[]" },
+            .None => "[]",
+        }
+        let parsed = try { std.json.Value.parse(raw)? } catch {
+            std.json.Bad { .. } => continue,
+        }
+        match parsed {
+            .List { items } => {
+                let n = items.len()
+                for i in 0..n {
+                    let item = py_str_json(items.get(i).clone())
+                    push_unique(mut out, item.lower())
+                }
+            },
+            .Str { value } => {
+                let lower = value.lower()
+                for c: u32 in lower.chars() {
+                    push_unique(mut out, std.text.from_scalar(c))
+                }
+            },
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let key = keys.get(i).clone()
+                    push_unique(mut out, key.lower())
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } => {
+            },
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn build_fanout(
+    entity: str,
+    matches: Vec<RawObservation>,
+    neighbors: Vec<RawObservation>,
+    limit: u64,
+) -> Fanout {
+    let kept = Vec.new<RawObservation>()
+    let take = std.num.min<u64>(limit, matches.len())
+    for i in 0..take { kept.push(matches[i].clone()) }
+    let neigh = Vec.new<RawObservation>()
+    for n in neighbors { neigh.push(n.clone()) }
+    Fanout { entity: entity.clone(), matches: kept, neighbors: neigh }
+}
+
+priv fn is_slug_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+}
+
+pub fn contains_slug_word(blob: str, slug: str) -> bool {
+    if slug.len() == 0 { return false }
+    let hay: [u8] = blob
+    let nd: [u8] = slug
+    let n = hay.len
+    if nd.len > n { return false }
+    let from: u64 = 0
+    while from < n {
+        let pos = std.bytes.find(hay, from, n, nd)
+        if pos >= n { return false }
+        let before_ok: bool = pos == 0 || !is_slug_word_byte(hay[pos - 1])
+        let end = pos + nd.len
+        let after_ok: bool = end >= n || !is_slug_word_byte(hay[end])
+        if before_ok && after_ok { return true }
+        from = pos + 1
+    }
+    false
+}
+
+priv fn link_blob(o: LinkObs) -> str {
+    let out: str = ""
+    let title: str = match o.title.clone() {
+        .Some(t) => t,
+        .None => "None",
+    }
+    let concepts: str = match o.concepts.clone() {
+        .Some(c) => c,
+        .None => "None",
+    }
+    out.push(title)
+    out.push(" ")
+    out.push(concepts)
+    out.push(" ")
+    out.push(o.text)
+    out.lower()
+}
+
+pub fn link_matches(obs: Vec<LinkObs>, slugs: Vec<str>, limit: u64) -> Vec<Link> {
+    let out = Vec.new<Link>()
+    for o in obs {
+        let blob = link_blob(o)
+        for slug in slugs {
+            if contains_slug_word(blob, slug) {
+                let from: str = "claude-mem#"
+                from.push_i64(o.id)
+                let page: str = slug.clone()
+                page.push(".md")
+                out.push(Link {
+                    from,
+                    entity: slug.clone(),
+                    page,
+                    match_text: slug.clone(),
+                })
+                break
+            }
+        }
+        if out.len() >= limit { return out }
+    }
+    out
+}

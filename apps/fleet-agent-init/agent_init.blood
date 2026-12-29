@@ -1,0 +1,324 @@
+/// `fleet-agent-init`: bootstrap context printer for agent sessions.
+///
+/// Port of the fleet's `~/bin/agent-init` Bash script. Queries the Agent Catalog,
+/// scans listening local ports, and checks user memory services, then prints text
+/// or JSON context. A compiled binary cannot mutate its parent shell's environment,
+/// so callers that need AGENT_CATALOG_URL / AGENTS_REGISTERED / AGENT_INIT_TIME
+/// should set/read them at the wrapper level.
+namespace fleet_agent_init
+
+const DEFAULT_CATALOG_URL: str = "http://127.0.0.1:18420"
+const DEFAULT_CURL_TIMEOUT: str = "2"
+
+@derive(Eq, Show)
+pub struct Agent {
+    pub slug: str,
+    pub env: str,
+    pub caps: u64,
+    pub status: str,
+}
+
+@derive(Eq, Show, Copy)
+pub struct Options {
+    pub quiet: bool,
+    pub json: bool,
+}
+
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub catalog_url: str,
+    pub catalog_alive: bool,
+    pub agents: Vec<Agent>,
+    pub services: Vec<str>,
+    pub memory: Vec<str>,
+    pub time: str,
+}
+
+priv fn field_of(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    match field_of(v, key) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match field_of(v, key) {
+        .Some(found) => found.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn agent_text(v: std.json.Value, keys: [str], fallback: str) -> str {
+    for key in keys {
+        if field_str(v, key) is .Some(value) { return value }
+    }
+    fallback.clone()
+}
+
+priv fn capabilities_count(v: std.json.Value) -> u64 {
+    if field_u64(v, "capability_count") is .Some(count) { return count }
+    if field_of(v, "capabilities") is .Some(found) {
+        if found is .List { .. } {
+            return found.len()
+        }
+    }
+    0
+}
+
+priv fn parse_agent(v: std.json.Value) -> Agent {
+    if !(v is .Object { .. }) {
+        return Agent { slug: "?", env: "?", caps: 0, status: "?" }
+    }
+    Agent {
+        slug: agent_text(v, ["slug", "id"], "?"),
+        env: agent_text(v, ["environment", "env"], "?"),
+        caps: capabilities_count(v),
+        status: agent_text(v, ["status"], "?"),
+    }
+}
+
+/// Parse an Agent Catalog `/json` body. `agents` wins over `nodes`; a missing or
+/// malformed document yields no agents, matching the script's `except: print(0)`.
+pub fn parse_agents(text: str) -> Vec<Agent> {
+    let out = Vec.new<Agent>()
+    let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return out }
+    if !(root is .Object { .. }) { return out }
+    let list_val: Option<std.json.Value> = match field_of(root, "agents") {
+        .Some(found) => .Some(found),
+        .None => field_of(root, "nodes"),
+    }
+    let .Some(list) = list_val else { return out }
+    if list is .List { .. } {
+        for i in 0..list.len() {
+            let item = try { list.at(i)? } catch { NotFound { .. } => continue }
+            out.push(parse_agent(item))
+        }
+    }
+    out
+}
+
+priv fn known_port_name(port: str) -> Option<str> {
+    match port {
+        "8420" => .Some("tencentdb-memory"),
+        "18420" => .Some("agent-catalog"),
+        "8084" => .Some("warren"),
+        "8787" => .Some("headroom"),
+        "8085" => .Some("bifrost"),
+        "18789" => .Some("openclaw-gateway"),
+        "18888" => .Some("unified-memory"),
+        "37701" => .Some("claude-mem"),
+        "8080" => .Some("openclaw-dashboard"),
+        "4222" => .Some("nats"),
+        "8888" => .Some("searxng"),
+        "3000" => .Some("nexusgate-tech"),
+        "8999" => .Some("cortex-api"),
+        "9099" => .Some("agent-registry"),
+        _ => .None,
+    }
+}
+
+priv fn first_port(line: str) -> Option<str> {
+    let n = line.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if line.byte(i) == ':' {
+            let start = i + 1
+            let j = start
+            while j < n && line.byte(j) >= '0' && line.byte(j) <= '9' { j += 1 }
+            if j > start { return .Some(line[start..j].clone()) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Extract known listening services from `ss -tlnp` output in line order.
+pub fn parse_services(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in text.lines() {
+        if !line.contains("LISTEN") { continue }
+        if first_port(line) is .Some(port) {
+            if known_port_name(port) is .Some(name) {
+                out.push("$name:$port")
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_options(args: [str]) -> Options {
+    let opts = Options { quiet: false, json: false }
+    for arg in args {
+        if arg == "--quiet" { opts.quiet = true }
+        else if arg == "--json" { opts.json = true }
+    }
+    opts
+}
+
+pub fn catalog_url_from(raw: Option<str>) -> str {
+    match raw {
+        .Some(value) => if value.len() == 0 { DEFAULT_CATALOG_URL } else { value.clone() },
+        .None => DEFAULT_CATALOG_URL,
+    }
+}
+
+pub fn json_string(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+priv fn render_json_array(items: Vec<str>) -> str {
+    if items.len() == 0 { return "[]" }
+    let out = "[\n"
+    for i in 0..items.len() {
+        out.push("    ")
+        out.push(json_string(items[i]))
+        if i + 1 < items.len() { out.push(",") }
+        out.push("\n")
+    }
+    out.push("  ]")
+    out
+}
+
+pub fn render_json(snap: Snapshot) -> str {
+    let out = "{\n  \"catalog\": {\n    \"url\": "
+    out.push(json_string(snap.catalog_url))
+    out.push(",\n    \"agents\": ")
+    out.push_u64(snap.agents.len())
+    out.push(",\n    \"alive\": ")
+    out.push(if snap.catalog_alive { "true" } else { "false" })
+    out.push("\n  },\n  \"services\": ")
+    out.push(render_json_array(snap.services))
+    out.push(",\n  \"memory\": ")
+    out.push(render_json_array(snap.memory))
+    out.push(",\n  \"time\": ")
+    out.push(json_string(snap.time))
+    out.push("\n}\n")
+    out
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+pub fn render_text(snap: Snapshot) -> str {
+    let out = "═ agent-init ════════════════════════════════════════════════\n"
+    out.push("  Time:     ${snap.time}\n")
+    if snap.catalog_alive {
+        out.push("  Catalog:  ${snap.catalog_url} (${snap.agents.len()} agents)\n")
+        for agent in snap.agents {
+            out.push("    ├─ ")
+            out.push(pad_right(agent.slug, 20))
+            out.push(" ")
+            out.push(pad_right("[${agent.env}]", 12))
+            out.push(" ${agent.caps} caps  ${agent.status}\n")
+        }
+    } else {
+        out.push("  Catalog:  ${snap.catalog_url} — not reachable\n")
+    }
+    if snap.services.len() > 0 {
+        out.push("  Services: ${std.text.join(snap.services, " ")}\n")
+    }
+    out.push("═════════════════════════════════════════════════════════════\n")
+    out
+}
+
+pub fn time_iso(now: std.time.Timestamp) -> str {
+    std.time.format_civil(std.time.utc(now), "%Y-%m-%dT%H:%M:%SZ")
+}
+
+pub fn time_text(now: std.time.Timestamp) -> str {
+    std.time.format_civil(std.time.utc(now), "%Y-%m-%d %H:%M:%S UTC")
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 128 + number.to_u64(),
+        .Unknown => 0,
+    }
+}
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn fetch_catalog(url: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sf")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, DEFAULT_CURL_TIMEOUT)
+    std.sys.arg(mut cmd, "$url/json")
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => if exit_code(out.status) == 0 { .Some(out.stdout) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn scan_services() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out = Vec.new<str>()
+    if std.sys.which("ss", .AllowScripts) is .None { return out }
+    let cmd = std.sys.command("ss")
+    std.sys.arg(mut cmd, "-tlnp")
+    cmd.timeout_ns = 3_000_000_000
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(result) => return parse_services(result.stdout),
+        .Err(_) => return out,
+    }
+}
+
+priv fn active_memory() -> Vec<str> needs { std.sys.Process } {
+    let out = Vec.new<str>()
+    for svc in ["claude-mem", "mulch", "seeds", "unified-memory"] {
+        let cmd = std.sys.command("systemctl")
+        std.sys.arg(mut cmd, "--user")
+        std.sys.arg(mut cmd, "is-active")
+        std.sys.arg(mut cmd, "--quiet")
+        std.sys.arg(mut cmd, svc)
+        cmd.timeout_ns = 2_000_000_000
+        let result = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => continue }
+        if exit_code(result.status) == 0 { out.push(svc.clone()) }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let raw = std.os.args()
+    let args: [str] = if raw.len() > 1 { raw[1..] } else { [] }
+    let opts = parse_options(args)
+    let url = catalog_url_from(std.sys.Env.var("AGENT_CATALOG_URL"))
+    let now = std.sys.Clock.wall()
+    let body = fetch_catalog(url)
+    let agents = match body {
+        .Some(text) => parse_agents(text),
+        .None => Vec.new<Agent>(),
+    }
+    let snap = Snapshot {
+        catalog_url: url,
+        catalog_alive: body is .Some(_),
+        agents,
+        services: scan_services(),
+        memory: active_memory(),
+        time: time_iso(now),
+    }
+    if opts.json {
+        emit(render_json(snap))
+        return 0
+    }
+    if opts.quiet { return 0 }
+    let text_snap = Snapshot {
+        catalog_url: snap.catalog_url.clone(),
+        catalog_alive: snap.catalog_alive,
+        agents: snap.agents.clone(),
+        services: snap.services.clone(),
+        memory: snap.memory.clone(),
+        time: time_text(now),
+    }
+    emit(render_text(text_snap))
+    0
+}

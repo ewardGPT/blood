@@ -1,0 +1,8 @@
+/// `fleet-agent-init`: bootstrap context printer for agent sessions.
+Package {
+    name: "fleet_agent_init"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_agent_init.main"
+    caps: [.Env, .Stdio, .Tty, .Net, .Clock, .Fs, .Process, .Random, .Scheduler]
+}
