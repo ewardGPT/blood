@@ -1,0 +1,212 @@
+namespace fleet_jev_policy
+
+
+pub fn env_lookup(env: Vec<(str, str)>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < env.len() {
+        if env[i].0 == name {
+            return .Some(env[i].1.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn env_has(env: Vec<(str, str)>, name: str) -> bool {
+    env_lookup(env, name) is .Some(_)
+}
+
+pub fn env_mode(env: Vec<(str, str)>, name: str, fallback: str) -> str {
+    match env_lookup(env, name) {
+        .Some(value) => {
+            if value.len() == 0 {
+                fallback.clone()
+            } else {
+                let trimmed = value.trim()
+                if trimmed.len() > 0 {
+                    std.text.ascii_lower_str(trimmed)
+                } else {
+                    ""
+                }
+            }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn env_trimmed_or(env: Vec<(str, str)>, name: str, fallback: str) -> str {
+    match env_lookup(env, name) {
+        .Some(value) => {
+            let trimmed = value.trim()
+            if trimmed.len() > 0 {
+                trimmed
+            } else {
+                fallback.clone()
+            }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn path_resolve(cwd: str, p: str) -> str {
+    if p.len() > 0 && p.byte(0) == '/' {
+        return std.path.normalize(p)
+    }
+    if p.len() == 0 {
+        return std.path.normalize(cwd)
+    }
+    if cwd.len() == 0 {
+        return std.path.normalize(p)
+    }
+    std.path.normalize(std.path.join(cwd, p))
+}
+
+pub fn js_trim(s: str) -> str {
+    s.trim()
+}
+
+pub fn json_finite_number(v: std.json.Value) -> Option<f64> {
+    if !v.is_number() {
+        return .None
+    }
+    std.json.Value.as_f64(v)
+}
+
+pub fn jv_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() {
+        return .None
+    }
+    match try v.get(key) {
+        .Ok(x) => .Some(x),
+        .Err(_) => .None,
+    }
+}
+
+pub fn jv_get_str(v: std.json.Value, key: str) -> Option<str> {
+    match jv_get(v, key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn jv_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match jv_get(v, key) {
+        .Some(x) => x.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn jv_has_key(v: std.json.Value, key: str) -> bool {
+    if !v.is_object() {
+        return false
+    }
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn jv_keys(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            out.push(keys[i].clone())
+        }
+    }
+    out
+}
+
+pub fn jv_object_items(v: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    if !v.is_object() {
+        return .None
+    }
+    let out = Vec.new<(str, std.json.Value)>()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.push((keys[i].clone(), values[i].clone()))
+        }
+    }
+    .Some(out)
+}
+
+pub fn jv_array_items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !v.is_array() {
+        return .None
+    }
+    let out = Vec.new<std.json.Value>()
+    if v is .List { items } {
+        for i in 0..items.len() {
+            out.push(items[i].clone())
+        }
+    }
+    .Some(out)
+}
+
+pub fn is_safe_integer(x: f64) -> bool {
+    if x != x || x > 9007199254740991.0 || x < -9007199254740991.0 {
+        return false
+    }
+    std.f64.floor(x) == x
+}
+
+pub fn safe_int_to_i64(x: f64) -> Option<i64> {
+    if !is_safe_integer(x) {
+        return .None
+    }
+    .Some(x.to_i64())
+}
+
+pub fn safe_int_to_u64(x: f64) -> Option<u64> {
+    if !is_safe_integer(x) || x < 0.0 {
+        return .None
+    }
+    .Some(x.to_u64())
+}
+
+pub fn js_number_from_str(value: str) -> f64 {
+    let trimmed = value.trim()
+    if trimmed.len() == 0 {
+        return 0.0
+    }
+    match try std.num.parse_f64(trimmed) {
+        .Ok(x) => x,
+        .Err(_) => std.f64.NAN,
+    }
+}
+
+pub fn fmt_fixed_two(x: f64) -> str {
+    std.text.fmt_f64_fixed(x, 2)
+}
+
+pub fn pad2(s: str) -> str {
+    if s.len() >= 2 {
+        s.clone()
+    } else {
+        "0$s"
+    }
+}
+
+pub fn u64_text(n: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+pub fn i64_text(n: i64) -> str {
+    let out = ""
+    std.text.push_i64(mut out, n)
+    out
+}
+
+pub fn f64_text(x: f64) -> str {
+    if x != x {
+        return "NaN"
+    }
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, x)
+    out
+}

@@ -1,0 +1,9 @@
+/// `fleet_jev_policy`: Jev policy admission, outcome review, and merge triage CLIs.
+Package {
+    name: "fleet_jev_policy"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_jev_policy.main"
+    caps: [.Fs, .Env, .Clock, .Stdio, .Process]
+    deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }]
+}

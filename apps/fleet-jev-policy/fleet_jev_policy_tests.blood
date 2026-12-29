@@ -1,0 +1,742 @@
+namespace fleet_jev_policy
+
+priv const TEST_POLICY_TEXT: str = r###"{
+  "version": 1,
+  "maxConcurrent": {"jev": 2, "laya": 1},
+  "maxDeadlineMs": 1500,
+  "maxRequestBytes": 4096,
+  "maxDailyAdmissions": 50,
+  "dailyBudgetUsd": 2.5,
+  "reservationUsd": {"jev": 0.01, "laya": 0},
+  "approvedLayaRubrics": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  ],
+  "maxLayaInputBytes": 512
+}"###
+
+priv const TEST_POLICY_CANONICAL: str = r###"{"version":1,"maxConcurrent":{"jev":2,"laya":1},"maxDeadlineMs":1500,"maxRequestBytes":4096,"maxDailyAdmissions":50,"dailyBudgetUsd":2.5,"reservationUsd":{"jev":0.01,"laya":0},"approvedLayaRubrics":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],"maxLayaInputBytes":512}"###
+
+priv const TEST_POLICY_HASH: str = "01ebd769aaf80a3d4966f2a3933e832ec22a2bbe942bf00947f232b338cb64dc"
+
+priv fn t_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn t_policy() -> DecisionPolicy {
+    match parse_decision_policy(TEST_POLICY_TEXT) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            DecisionPolicy {
+                version: 1,
+                max_concurrent_jev: 1,
+                max_concurrent_laya: 1,
+                max_deadline_ms: 1,
+                max_request_bytes: 1,
+                max_daily_admissions: 1,
+                daily_budget_usd: 1.0,
+                reservation_usd_jev: 0.01,
+                reservation_usd_laya: 0.0,
+                approved_laya_rubrics: Vec.new<str>(),
+                max_laya_input_bytes: 1,
+            }
+        },
+    }
+}
+
+test "decision policy validates and hashes the canonical v1 object" {
+    let p = t_policy()
+    assert p.version == 1
+    assert p.max_concurrent_jev == 2 && p.max_concurrent_laya == 1
+    assert p.max_deadline_ms == 1500
+    assert p.max_request_bytes == 4096
+    assert p.max_daily_admissions == 50
+    assert p.daily_budget_usd == 2.5
+    assert p.reservation_usd_jev == 0.01 && p.reservation_usd_laya == 0.0
+    assert p.approved_laya_rubrics.len() == 2
+    assert p.max_laya_input_bytes == 512
+    assert json_compact(decision_policy_json(p)) == TEST_POLICY_CANONICAL
+    assert decision_policy_hash(p) == TEST_POLICY_HASH
+}
+
+test "decision policy rejects unknown keys and weakened bounds" {
+    let bad_unknown = r###"{"version":1,"maxConcurrent":{"jev":2,"laya":1},"maxDeadlineMs":1500,"maxRequestBytes":4096,"maxDailyAdmissions":50,"dailyBudgetUsd":2.5,"reservationUsd":{"jev":0.01,"laya":0},"approvedLayaRubrics":[],"maxLayaInputBytes":512,"extra":true}"###
+    let bad_version = r###"{"version":2,"maxConcurrent":{"jev":2,"laya":1},"maxDeadlineMs":1500,"maxRequestBytes":4096,"maxDailyAdmissions":50,"dailyBudgetUsd":2.5,"reservationUsd":{"jev":0.01,"laya":0},"approvedLayaRubrics":[],"maxLayaInputBytes":512}"###
+    let bad_concurrency = r###"{"version":1,"maxConcurrent":{"jev":9,"laya":1},"maxDeadlineMs":1500,"maxRequestBytes":4096,"maxDailyAdmissions":50,"dailyBudgetUsd":2.5,"reservationUsd":{"jev":0.01,"laya":0},"approvedLayaRubrics":[],"maxLayaInputBytes":512}"###
+    let bad_tiny_budget = r###"{"version":1,"maxConcurrent":{"jev":2,"laya":1},"maxDeadlineMs":1500,"maxRequestBytes":4096,"maxDailyAdmissions":50,"dailyBudgetUsd":0.0000000001,"reservationUsd":{"jev":0.01,"laya":0},"approvedLayaRubrics":[],"maxLayaInputBytes":512}"###
+    let bad_zero_budget = r###"{"version":1,"maxConcurrent":{"jev":2,"laya":1},"maxDeadlineMs":1500,"maxRequestBytes":4096,"maxDailyAdmissions":50,"dailyBudgetUsd":0,"reservationUsd":{"jev":0.01,"laya":0},"approvedLayaRubrics":[],"maxLayaInputBytes":512}"###
+    let bad_high_budget = r###"{"version":1,"maxConcurrent":{"jev":2,"laya":1},"maxDeadlineMs":1500,"maxRequestBytes":4096,"maxDailyAdmissions":50,"dailyBudgetUsd":21,"reservationUsd":{"jev":0.01,"laya":0},"approvedLayaRubrics":[],"maxLayaInputBytes":512}"###
+    let bad_neg_laya = r###"{"version":1,"maxConcurrent":{"jev":2,"laya":1},"maxDeadlineMs":1500,"maxRequestBytes":4096,"maxDailyAdmissions":50,"dailyBudgetUsd":2.5,"reservationUsd":{"jev":0.01,"laya":-1},"approvedLayaRubrics":[],"maxLayaInputBytes":512}"###
+    let bad_rubric = r###"{"version":1,"maxConcurrent":{"jev":2,"laya":1},"maxDeadlineMs":1500,"maxRequestBytes":4096,"maxDailyAdmissions":50,"dailyBudgetUsd":2.5,"reservationUsd":{"jev":0.01,"laya":0},"approvedLayaRubrics":["abc"],"maxLayaInputBytes":512}"###
+    let dup_rubric = r###"{"version":1,"maxConcurrent":{"jev":2,"laya":1},"maxDeadlineMs":1500,"maxRequestBytes":4096,"maxDailyAdmissions":50,"dailyBudgetUsd":2.5,"reservationUsd":{"jev":0.01,"laya":0},"approvedLayaRubrics":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"maxLayaInputBytes":512}"###
+    let missing_key = r###"{"version":1,"maxConcurrent":{"jev":2,"laya":1},"maxDeadlineMs":1500,"maxRequestBytes":4096,"maxDailyAdmissions":50,"dailyBudgetUsd":2.5,"reservationUsd":{"jev":0.01,"laya":0},"approvedLayaRubrics":[]}"###
+    assert parse_decision_policy(bad_unknown).is_err()
+    assert parse_decision_policy(bad_version).is_err()
+    assert parse_decision_policy(bad_concurrency).is_err()
+    assert parse_decision_policy(bad_tiny_budget).is_err()
+    assert parse_decision_policy(bad_zero_budget).is_err()
+    assert parse_decision_policy(bad_high_budget).is_err()
+    assert parse_decision_policy(bad_neg_laya).is_err()
+    assert parse_decision_policy(bad_rubric).is_err()
+    assert parse_decision_policy(dup_rubric).is_err()
+    assert parse_decision_policy(missing_key).is_err()
+    assert parse_decision_policy("not json").is_err()
+    assert parse_decision_policy("[]").is_err()
+    assert valid_expected_hash(TEST_POLICY_HASH)
+    assert !valid_expected_hash("ABC")
+}
+
+test "ts scanner matches Bun import and export extraction shapes" {
+    let src = r###"import x from "node:fs";
+import type { A } from "./a.ts";
+import { b, c } from "pkg";
+export { d } from "./d.ts";
+export * from "./e.ts";
+export * as ns from "./f.ts";
+export const z = 1; export function foo(){} export type T = string; export interface I {} export class K {} export default function bar(){} const q = require("req"); const d2 = await import("./dyn.ts");"###
+    let imports = scan_ts_imports(src)
+    assert imports.len() == 6
+    assert imports[0] == "node:fs"
+    assert imports[1] == "pkg"
+    assert imports[2] == "./d.ts"
+    assert imports[3] == "./e.ts"
+    assert imports[4] == "./f.ts"
+    assert imports[5] == "./dyn.ts"
+    let exports = scan_ts_exports(src)
+    assert exports.len() == 6
+    for name in ["K", "d", "default", "foo", "ns", "z"] {
+        assert exports.contains(name)
+    }
+    let src2 = r###"// import "comment.ts"
+const s = "import 'str.ts'";
+const r = /import "regex"/;
+import {
+ a,
+ b
+} from "./multi.ts";"###
+    let imports2 = scan_ts_imports(src2)
+    assert imports2.len() == 1 && imports2[0] == "./multi.ts"
+    assert scan_ts_exports(src2).len() == 0
+    let src3 = r###"export const a=1, b=2;
+export let { c, d: e } = obj;
+export enum E { A }
+export abstract class Ac {}
+export declare function df(): void;
+export function* gf(){}
+export default class Foo {}
+import type X from "t1"; import { type Y, z } from "t2"; import x = require("t3"); export type { A } from "t4";
+export * from "./a"; export type * from "./b"; export { default as dd } from "./c";"###
+    let ex3 = scan_ts_exports(src3)
+    assert ex3.len() == 9
+    for name in ["a", "b", "c", "e", "E", "Ac", "gf", "default", "dd"] {
+        assert ex3.contains(name)
+    }
+    assert !ex3.contains("df")
+    let im3 = scan_ts_imports(src3)
+    assert im3.len() == 3
+    assert im3[0] == "t2"
+    assert im3[1] == "./a"
+    assert im3[2] == "./c"
+}
+
+test "architecture policy validates imports and required exports" {
+    let guards = r###"{
+  "version": 1,
+  "imports": [
+    {"file": "lib/a.ts", "allowExact": ["node:fs"], "allowPrefix": ["./"], "forbidExact": ["node:child_process"], "code": "guard_a"}
+  ],
+  "requireExports": [
+    {"file": "lib/b.ts", "names": ["foo", "BAR"], "code": "api_guard"}
+  ]
+}"###
+    let pol = match parse_arch_policy(guards) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let files = Vec.new<(str, str)>()
+    files.push(("/agent/lib/a.ts", r###"import fs from "node:fs";
+import bad from "node:child_process";
+import other from "other";
+import local from "./x";
+import type T from "typeonly";
+export { z } from "./z.ts";"###))
+    files.push(("/agent/lib/b.ts", "export function foo(){} export const BAR=1;"))
+    let failures = match check_arch_policy("/agent", pol, files) {
+        .Ok(f) => f,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert failures.len() == 2
+    assert failures[0] == "guard_a: lib/a.ts imports node:child_process"
+    assert failures[1] == "guard_a: lib/a.ts imports other"
+    let missing = r###"{"version":1,"imports":[],"requireExports":[{"file":"lib/b.ts","names":["foo","BAR"],"code":"api_guard"}]}"###
+    let pol2 = match parse_arch_policy(missing) { .Ok(p) => p, .Err(_) => return }
+    let files2 = Vec.new<(str, str)>()
+    files2.push(("/agent/lib/b.ts", "export function foo(){}"))
+    let failures2 = match check_arch_policy("/agent", pol2, files2) {
+        .Ok(f) => f,
+        .Err(_) => Vec.new<str>(),
+    }
+    assert failures2.len() == 1 && failures2[0] == "api_guard: lib/b.ts missing BAR"
+    assert parse_arch_policy(r###"{"version":2,"imports":[],"requireExports":[]}"###).is_err()
+    assert parse_arch_policy(r###"{"version":1,"imports":{}}"###).is_err()
+    let missing_file_pol = match parse_arch_policy(missing) { .Ok(p) => p, .Err(_) => return }
+    assert check_arch_policy("/agent", missing_file_pol, Vec.new<(str, str)>()).is_err()
+}
+
+test "roles and required environment checks enforce managed modes" {
+    assert roles_policy_valid(r###"{"version":1,"roles":[{"role":"*"}]}"###)
+    assert !roles_policy_valid(r###"{"version":1,"roles":[]}"###)
+    assert !roles_policy_valid(r###"{"version":2,"roles":[{"role":"*"}]}"###)
+    assert !roles_policy_valid("bad")
+    let env = Vec.new<(str, str)>()
+    assert validate_required_env(env, "/agent", "/work").is_ok()
+    let ok_env = Vec.new<(str, str)>()
+    ok_env.push(("OMP_JEV_GATE", " ENFORCE "))
+    ok_env.push(("OMP_JEV_DELEGATE", "enforce"))
+    ok_env.push(("OMP_JEV_OUTAGE_POLICY", "rules"))
+    ok_env.push(("OMP_JEV_GATE_ENFORCE_RULES", "1"))
+    ok_env.push(("OMP_JEV_NOTICE", "on"))
+    ok_env.push(("OMP_DECISION_POLICY", "/work/agent/policy/decisions.json"))
+    ok_env.push(("OMP_DECISION_STATE_DIR", "/work/agent/decision-admission"))
+    assert validate_required_env(ok_env, "/work/agent", "/work").is_ok()
+    let bad_gate = Vec.new<(str, str)>()
+    bad_gate.push(("OMP_JEV_GATE", "warn"))
+    assert validate_required_env(bad_gate, "/agent", "/work").is_err()
+    let bad_outage = Vec.new<(str, str)>()
+    bad_outage.push(("OMP_JEV_OUTAGE_POLICY", "open"))
+    assert validate_required_env(bad_outage, "/agent", "/work").is_err()
+    let bad_rules = Vec.new<(str, str)>()
+    bad_rules.push(("OMP_JEV_GATE_ENFORCE_RULES", " 0 "))
+    assert validate_required_env(bad_rules, "/agent", "/work").is_err()
+    let bad_notice = Vec.new<(str, str)>()
+    bad_notice.push(("OMP_JEV_NOTICE", "OFF"))
+    assert validate_required_env(bad_notice, "/agent", "/work").is_err()
+    let bad_redirect = Vec.new<(str, str)>()
+    bad_redirect.push(("OMP_DECISION_POLICY", "/tmp/other.json"))
+    assert validate_required_env(bad_redirect, "/agent", "/work").is_err()
+    let rel_redirect = Vec.new<(str, str)>()
+    rel_redirect.push(("OMP_DECISION_STATE_DIR", "agent/decision-admission"))
+    assert validate_required_env(rel_redirect, "agent", "/work").is_ok()
+    let creds = Vec.new<(str, str)>()
+    assert !credential_env_present(creds)
+    creds.push(("TYPESAFE_API_KEY", "   "))
+    assert !credential_env_present(creds)
+    let good_creds = Vec.new<(str, str)>()
+    good_creds.push(("TYPESAFE_API_KEY", "synthetic-value"))
+    assert credential_env_present(good_creds)
+    let home_creds = Vec.new<(str, str)>()
+    home_creds.push(("HOME", "/home/tester"))
+    assert key_file_path(home_creds, "/home/tester") == "/home/tester/.config/typesafe/api_key"
+    home_creds.push(("TYPESAFE_KEY_FILE", " /keys/override "))
+    assert key_file_path(home_creds, "/home/tester") == "/keys/override"
+}
+
+test "recent binding tail counts events and malformed lines" {
+    let text = r###"{"event":"session-policy-ready","version":1,"restricted":true}
+{"event":"session-policy-ready","version":1,"restricted":false}
+{"event":"session-policy-ready","version":1,"restricted":"true"}
+{"event":"session-policy-ready","version":2,"restricted":true}
+{"event":"decision-work","kind":"x"}
+not json
+null
+42
+"###
+    let j = recent_bindings_tail(text, true)
+    assert json_compact(j) == r###"{"fullTool":1,"restricted":1,"decisionJobs":1,"truncated":true,"malformed":2}"###
+    assert json_compact(recent_bindings_zero()) == r###"{"fullTool":0,"restricted":0,"decisionJobs":0,"truncated":false,"malformed":0}"###
+}
+
+test "admission snapshot renders TS-compatible status JSON" {
+    let policy = t_policy()
+    let total = ChargeTotals { admissions: 3, reported: 10_000_000, estimated: 20_000_000, reserved: 0, unknown: 5_000_000, unknown_requests: 1, failed_requests: 2, recovered_owners: 1 }
+    let jev = ChargeTotals { admissions: 2, reported: 10_000_000, estimated: 0, reserved: 0, unknown: 5_000_000, unknown_requests: 1, failed_requests: 2, recovered_owners: 1 }
+    let laya = ChargeTotals { admissions: 1, reported: 0, estimated: 20_000_000, reserved: 0, unknown: 0, unknown_requests: 0, failed_requests: 0, recovered_owners: 0 }
+    let rejections = Vec.new<(str, i64)>()
+    rejections.push(("daily_budget", 2))
+    rejections.push(("policy", 1))
+    let snap = AdmissionSnapshot {
+        policy,
+        hash: TEST_POLICY_HASH,
+        day: "2026-12-29",
+        total,
+        jev,
+        jev_active: 1,
+        laya,
+        laya_active: 0,
+        rejections,
+        local_rejections: Vec.new<(str, i64)>(),
+    }
+    let out = json_pretty(admission_snapshot_json(snap))
+    assert out.contains(r###""hash": "01ebd769aaf80a3d4966f2a3933e832ec22a2bbe942bf00947f232b338cb64dc""###)
+    assert out.contains(r###""reportedUsd": 0.01"###)
+    assert out.contains(r###""unknownUsd": 0.005"###)
+    assert out.contains(r###""accountedUsd": 0.035"###)
+    assert out.contains(r###""knownUsd": 0.03"###)
+    assert out.contains(r###""overrunUsd": 0"###)
+    assert out.contains(r###""daily_budget": 2"###)
+    assert out.contains(r###""activeLeases": 1"###)
+    assert out.contains(r###""localRejections": {}"###)
+    let compact = json_compact(admission_snapshot_json(snap))
+    assert compact == r###"{"policy":{"version":1,"hash":"01ebd769aaf80a3d4966f2a3933e832ec22a2bbe942bf00947f232b338cb64dc","approvedLayaRubricCount":2,"maxConcurrent":{"jev":2,"laya":1},"maxDeadlineMs":1500,"maxRequestBytes":4096,"maxLayaInputBytes":512},"day":"2026-12-29","providers":{"jev":{"activeLeases":1,"admissions":2,"reportedUsd":0.01,"estimatedUsd":0,"knownUsd":0.01,"reservedUsd":0,"unknownUsd":0.005,"unknownRequests":1,"failedRequests":2,"recoveredOwners":1,"accountedUsd":0.015},"laya":{"activeLeases":0,"admissions":1,"reportedUsd":0,"estimatedUsd":0.02,"knownUsd":0.02,"reservedUsd":0,"unknownUsd":0,"unknownRequests":0,"failedRequests":0,"recoveredOwners":0,"accountedUsd":0.02}},"daily":{"admissions":3,"reportedUsd":0.01,"estimatedUsd":0.02,"knownUsd":0.03,"reservedUsd":0,"unknownUsd":0.005,"unknownRequests":1,"failedRequests":2,"recoveredOwners":1,"accountedUsd":0.035,"maxAdmissions":50,"budgetUsd":2.5,"overrunUsd":0},"rejections":{"daily_budget":2,"policy":1},"localRejections":{},"accounting":"Admission budget over reported, estimated, active reserved and retained unknown charges; not a provider billing guarantee."}"###
+}
+
+test "policy status JSON keeps required top-level order and token states" {
+    let status = policy_status_json(
+        recent_bindings_tail(r###"{"event":"decision-work"}"###, false),
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        jstr("admission-placeholder"),
+    )
+    let text = json_compact(status)
+    assert text == r###"{"requiredPolicyVersion":1,"requiredGuards":["gate","delegate","capabilities"],"mandatoryPolicy":true,"hostAttestation":"Requires patched OMP v1 host ABI; this CLI does not attest the running executable or other binaries.","recentBindings":{"fullTool":0,"restricted":0,"decisionJobs":1,"truncated":false,"malformed":0},"shadowControlsPromoted":false,"sourceHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","admission":"admission-placeholder"}"###
+}
+
+test "policy CLI argument parsing preserves help and strict adopt flags" {
+    assert policy_help_text().starts_with("Usage: jev-policy-check.ts [check|status|adopt --expected-policy-hash HASH]")
+    let def = parse_policy_args([], "/agent")
+    assert !def.error && !def.help && def.action == "check" && def.agent_dir == "/agent"
+    let st = parse_policy_args(["status"], "/agent")
+    assert !st.error && st.action == "status"
+    let adopt = parse_policy_args(["adopt", "--expected-policy-hash", TEST_POLICY_HASH], "/agent")
+    assert !adopt.error && adopt.action == "adopt" && adopt.expected_hash == TEST_POLICY_HASH
+    let override = parse_policy_args(["status", "--agent-dir", "/other"], "/agent")
+    assert !override.error && override.action == "status" && override.agent_dir == "/other"
+    let override_eq = parse_policy_args(["--agent-dir=/eq", "check"], "/agent")
+    assert !override_eq.error && override_eq.agent_dir == "/eq" && override_eq.action == "check"
+    let help = parse_policy_args(["--help"], "/agent")
+    assert help.help && !help.error
+    assert parse_policy_args(["status", "extra"], "/agent").error
+    assert parse_policy_args(["adopt"], "/agent").error
+    assert parse_policy_args(["adopt", "--expected-policy-hash"], "/agent").error
+    assert parse_policy_args(["check", "--agent-dir"], "/agent").error
+}
+
+test "outcome join keys and seed event mapping follow the narrow contract" {
+    let key = join_key_of_context(.Some(t_json(r###"{"join":{"kind":"seed","id":"  x  "}}"###)))
+    match key {
+        .Some(k) => assert k.kind == "seed" && k.id == "x",
+        .None => assert false,
+    }
+    assert join_key_of_context(.Some(t_json(r###"{"join":{"kind":"seed","id":"   "}}"###))).is_none()
+    assert join_key_of_context(.Some(t_json(r###"{"join":{"kind":"other","id":"x"}}"###))).is_none()
+    assert join_key_of_context(.None).is_none()
+    let seed_rows = parse_jsonl_objects(r###"{"id":"s1","status":"closed","closeReason":"done","closedAt":"2026-01-02T03:04:05Z"}
+{"id":"s2","status":"closed","closeReason":"duplicate of older task","updatedAt":"2026-01-03T00:00:00Z"}
+{"id":"s3","status":"open","updatedAt":"2026-01-04T00:00:00Z"}
+{"id":" s4 ","status":"closed","closeReason":"","closedAt":""}
+{"id":5,"status":"closed"}
+{"id":"s5","status":"closed","closeReason":"wont do","closedAt":"2026-01-05T00:00:00Z"}"###)
+    let events = seed_events_from(seed_rows)
+    assert events.len() == 5
+    assert events[0].kind == "seed" && events[0].id == "s1" && events[0].state == "succeeded"
+    assert events[0].at == "2026-01-02T03:04:05Z"
+    match events[0].note {
+        .Some(n) => assert n == "done",
+        .None => assert false,
+    }
+    match events[0].evidence {
+        .Some(e) => assert e == "seed:s1@2026-01-02T03:04:05Z:closed",
+        .None => assert false,
+    }
+    assert events[1].state == "abandoned" && events[1].at == "2026-01-03T00:00:00Z"
+    assert events[2].state == "open"
+    assert events[2].note.is_none() && events[2].evidence.is_none()
+    assert events[3].id == "s4" && events[3].state == "succeeded" && events[3].at == ""
+    assert events[3].note.is_none()
+    match events[3].evidence {
+        .Some(e) => assert e == "seed:s4@unknown:closed",
+        .None => assert false,
+    }
+    assert events[4].state == "abandoned"
+    assert abandoned_reason("won't fix") && abandoned_reason("Cancelled by team") && abandoned_reason("blocked on x")
+    assert !abandoned_reason("ship it")
+}
+
+test "explicit event files filter rows and preserve empty note or evidence" {
+    let events = parse_event_file_text(r###"{"kind":"run","id":"run-1","state":"failed","at":"2026-01-05T00:00:00Z","note":"exit 2","evidence":"warren:run-1"}
+{"kind":"pr","id":"pr-2","state":"open","at":"","note":"","evidence":""}
+{"kind":"seed","id":"  s-3  ","state":"succeeded","at":"2026-01-06T00:00:00Z"}
+{"kind":"other","id":"x","state":"succeeded"}
+{"kind":"run","id":"  ","state":"failed"}
+{"kind":"run","id":"r4","state":"unknown"}
+{"kind":"run","id":"r5","state":"succeeded","note":5}"###)
+    assert events.len() == 4
+    assert events[0].kind == "run" && events[0].id == "run-1" && events[0].state == "failed"
+    match events[0].note {
+        .Some(n) => assert n == "exit 2",
+        .None => assert false,
+    }
+    assert events[1].kind == "pr" && events[1].state == "open"
+    match events[1].note {
+        .Some(n) => assert n == "",
+        .None => assert false,
+    }
+    match events[1].evidence {
+        .Some(e) => assert e == "",
+        .None => assert false,
+    }
+    assert events[2].id == "s-3" && events[2].state == "succeeded"
+    assert events[2].note.is_none() && events[2].evidence.is_none()
+    assert events[3].id == "r5" && events[3].state == "succeeded" && events[3].note.is_none()
+}
+
+priv fn t_ctx(kind: str, id: str) -> Option<std.json.Value> {
+    .Some(t_json("{\"join\":{\"kind\":\"${kind}\",\"id\":\"${id}\"}}"))
+}
+
+priv fn t_entry(ts: str, question: str, kind: str, id: str, outcome: Option<i64>) -> LedgerEntry {
+    LedgerEntry { ts: ts.clone(), question: question.clone(), context: t_ctx(kind, id), outcome }
+}
+
+test "outcome join labels only explicit terminal events and reports skip counts" {
+    let events = parse_seed_events_text(r###"{"id":"s1","status":"closed","closeReason":"done","closedAt":"2026-01-02T03:04:05Z"}
+{"id":"s2","status":"closed","closeReason":"duplicate of older task","updatedAt":"2026-01-03T00:00:00Z"}
+{"id":"s3","status":"open","updatedAt":"2026-01-04T00:00:00Z"}"###)
+    let more = parse_event_file_text(r###"{"kind":"run","id":"run-9","state":"failed","at":"2026-01-05T00:00:00Z","note":"exit 2","evidence":"warren:run-9"}
+{"kind":"pr","id":"pr-7","state":"succeeded","at":"2026-01-06T00:00:00Z"}
+"###)
+    let all_events = Vec.new<OutcomeEvent>()
+    for ev in events {
+        all_events.push(ev.clone())
+    }
+    for ev in more {
+        all_events.push(ev.clone())
+    }
+    let entries = Vec.new<LedgerEntry>()
+    entries.push(t_entry("2026-01-01T00:00:00Z", "q1", "seed", " s1 ", .None))
+    entries.push(t_entry("2026-01-01T00:00:01Z", "q2", "seed", "s2", .None))
+    entries.push(t_entry("2026-01-01T00:00:02Z", "q3", "seed", "s3", .None))
+    entries.push(t_entry("2026-01-01T00:00:03Z", "q4", "run", "run-9", .None))
+    entries.push(t_entry("2026-01-01T00:00:04Z", "q5", "pr", "pr-7", .None))
+    entries.push(t_entry("2026-01-01T00:00:05Z", "q6", "seed", "missing", .None))
+    let no_key_entry = LedgerEntry { ts: "2026-01-01T00:00:06Z", question: "q7", context: .None, outcome: .None }
+    entries.push(no_key_entry)
+    entries.push(t_entry("2026-01-01T00:00:07Z", "q8", "run", "run-9", .Some(1)))
+    entries.push(t_entry("2026-01-01T00:00:08Z", "q9", "pr", "pr-7", .Some(0)))
+    let report = join_outcomes(entries, all_events, "2026-02-01T00:00:00.000Z")
+    assert report.joined == 4 && report.labels.len() == 4
+    assert report.skipped.no_key == 1 && report.skipped.no_event == 1
+    assert report.skipped.open == 1 && report.skipped.already_labeled == 2
+    assert report.labels[0].outcome == 1
+    assert report.labels[0].note == "joined seed s1: succeeded (done)"
+    assert report.labels[0].evidence == "seed:s1@2026-01-02T03:04:05Z:closed"
+    assert report.labels[1].outcome == 0
+    assert report.labels[1].note == "joined seed s2: abandoned (duplicate of older task)"
+    assert report.labels[2].question == "q4" && report.labels[2].outcome == 0
+    assert report.labels[2].note == "joined run run-9: failed (exit 2)"
+    assert report.labels[2].evidence == "warren:run-9"
+    assert report.labels[3].question == "q5" && report.labels[3].outcome == 1
+    assert report.labels[3].note == "joined pr pr-7: succeeded"
+    assert report.labels[3].evidence == "pr:pr-7@2026-01-06T00:00:00Z"
+    let dup_events = parse_event_file_text(r###"{"kind":"run","id":"d1","state":"succeeded","at":"a"}
+{"kind":"run","id":"d1","state":"failed","at":"b","note":"boom"}"###)
+    let dup_entries = Vec.new<LedgerEntry>()
+    dup_entries.push(t_entry("t", "q", "run", "d1", .None))
+    let dup_report = join_outcomes(dup_entries, dup_events, "now")
+    assert dup_report.joined == 1 && dup_report.labels[0].outcome == 0
+    assert dup_report.labels[0].note == "joined run d1: failed (boom)"
+    assert dup_report.labels[0].evidence == "run:d1@b"
+    let j = outcome_report_json(true, "/seeds.jsonl", 2, report)
+    let compact = json_compact(j)
+    assert compact == r###"{"dryRun":true,"seeds":"/seeds.jsonl","events":2,"labels":[{"ts":"2026-01-01T00:00:00Z","question":"q1","outcome":1,"note":"joined seed s1: succeeded (done)","labeledAt":"2026-02-01T00:00:00.000Z","outcomeSource":"observed","evidence":"seed:s1@2026-01-02T03:04:05Z:closed"},{"ts":"2026-01-01T00:00:01Z","question":"q2","outcome":0,"note":"joined seed s2: abandoned (duplicate of older task)","labeledAt":"2026-02-01T00:00:00.000Z","outcomeSource":"observed","evidence":"seed:s2@2026-01-03T00:00:00Z:closed"},{"ts":"2026-01-01T00:00:03Z","question":"q4","outcome":0,"note":"joined run run-9: failed (exit 2)","labeledAt":"2026-02-01T00:00:00.000Z","outcomeSource":"observed","evidence":"warren:run-9"},{"ts":"2026-01-01T00:00:04Z","question":"q5","outcome":1,"note":"joined pr pr-7: succeeded","labeledAt":"2026-02-01T00:00:00.000Z","outcomeSource":"observed","evidence":"pr:pr-7@2026-01-06T00:00:00Z"}],"joined":4,"skipped":{"noKey":1,"noEvent":1,"open":1,"alreadyLabeled":2}}"###
+    let report2 = join_outcomes(Vec.new<LedgerEntry>(), Vec.new<OutcomeEvent>(), "2026-02-01T00:00:00.000Z")
+    let text = outcome_text_report(true, 2, report2)
+    assert text == "would join 0 decision(s) from 2 event(s) (no key 0, no event 0, open 0, already labeled 0)\n"
+}
+
+test "ledger parsing merges labels only for uniquely identified rows" {
+    let ledger = r###"{"ts":"t1","question":"q1","decision":"yes","context":{"join":{"kind":"seed","id":"s1"}}}
+{"ts":"t1","question":"q1","decision":true}
+{"ts":"t2","question":"q2","decision":0.5,"outcome":1}
+{"ts":"t3","question":"q3","decision":false,"context":"not-object"}
+{"ts":"t4","question":"q4"}
+{"ts":"t5","question":"q5","decision":{"nested":true}}"""###
+    let labels = r###"{"ts":"t1","question":"q1","outcome":1}
+{"ts":"t2","question":"q2","outcome":0}
+{"ts":"t3","question":"q3","outcome":0}
+{"ts":"t4","question":"q4","outcome":1}
+{"ts":"t2","question":"q2","outcome":2}
+"###
+    let entries = parse_ledger_entries(ledger, labels)
+    assert entries.len() == 4
+    assert entries[0].ts == "t1" && entries[1].ts == "t1"
+    assert entries[0].outcome.is_none() && entries[1].outcome.is_none()
+    assert entries[2].ts == "t2" && entries[2].outcome.is_some()
+    match entries[2].outcome {
+        .Some(o) => assert o == 0,
+        .None => assert false,
+    }
+    assert entries[3].ts == "t3"
+    match entries[3].outcome {
+        .Some(o) => assert o == 0,
+        .None => assert false,
+    }
+    let filtered = filter_unlabeled(entries)
+    assert filtered.len() == 2 && filtered[0].ts == "t1"
+}
+
+test "outcome CLI flags, limits, report text, and basic redaction work purely" {
+    let args = parse_outcome_args(["run", "--dry-run", "--seeds", "s.jsonl", "--events", "e.jsonl", "--limit", "2", "--json"], "/def/issues.jsonl")
+    assert args.valid && args.dry_run && args.json
+    assert args.seeds_path == "s.jsonl"
+    match args.events_path {
+        .Some(p) => assert p == "e.jsonl",
+        .None => assert false,
+    }
+    match args.limit {
+        .Some(v) => assert v == 2.0,
+        .None => assert false,
+    }
+    let defaults = parse_outcome_args(["run"], "/home/u/.seeds/issues.jsonl")
+    assert defaults.valid && !defaults.dry_run && !defaults.json
+    assert defaults.seeds_path == "/home/u/.seeds/issues.jsonl" && defaults.events_path.is_none() && defaults.limit.is_none()
+    assert !parse_outcome_args([], "/x").valid
+    assert !parse_outcome_args(["status"], "/x").valid
+    let first = parse_outcome_args(["run", "--seeds", "first", "--seeds", "second"], "/def")
+    assert first.seeds_path == "first"
+    let items = Vec.new<LedgerEntry>()
+    for i in 0..4 {
+        items.push(LedgerEntry { ts: "t${i}", question: "q", context: .None, outcome: .None })
+    }
+    assert limit_entries(items, .None).len() == 4
+    assert limit_entries(items, .Some(0.0)).len() == 4
+    assert limit_entries(items, .Some(std.f64.NAN)).len() == 4
+    let last2 = limit_entries(items, .Some(2.0))
+    assert last2.len() == 2 && last2[0].ts == "t2" && last2[1].ts == "t3"
+    let last2f = limit_entries(items, .Some(2.5))
+    assert last2f.len() == 2 && last2f[0].ts == "t2"
+    let skip1 = limit_entries(items, .Some(-1.0))
+    assert skip1.len() == 3 && skip1[0].ts == "t1"
+    let skip2f = limit_entries(items, .Some(-2.5))
+    assert skip2f.len() == 2 && skip2f[0].ts == "t2"
+    let mark_one = "sk-"
+    let mark_two = "ghp_"
+    let fake_one = "${mark_one}synthetic1234"
+    let fake_two = "${mark_two}syntheticabcdefghijklmnop"
+    let short_one = "${mark_one}short"
+    let redacted = redact_label_text("key ${fake_one} and ${fake_two} and ${short_one}")
+    assert redacted.contains("[redacted]")
+    assert !redacted.contains(fake_one) && !redacted.contains(fake_two)
+    assert redacted.contains(short_one)
+    let only_one = Vec.new<OutcomeLabel>()
+    only_one.push(OutcomeLabel { ts: "t", question: "q", outcome: 1, note: "joined run r: succeeded (ok)", labeled_at: "now", outcome_source: "observed", evidence: "e" })
+    let rep = JoinReport { labels: only_one, joined: 1, skipped: JoinSkipped { no_key: 0, no_event: 0, open: 0, already_labeled: 0 } }
+    assert outcome_text_report(false, 1, rep) == "joined 1 decision(s) from 1 event(s) (no key 0, no event 0, open 0, already labeled 0)\n  t q = 1 (joined run r: succeeded (ok))\n"
+}
+
+test "merge path classes and test detection match the triage rules" {
+    assert test_file("tests/a.ts") && test_file("src/__tests__/x.js")
+    assert test_file("src/foo.test.ts") && test_file("src/foo.spec.mjs")
+    assert test_file("pkg/foo_test.go") && test_file("tools/test_thing.py")
+    assert !test_file("src/foo.ts") && !test_file("contest/x.ts") && !test_file("test_.py")
+    assert !test_file("src/foo.test.")
+    assert source_file("src/a.ts") && source_file("lib/x.py") && source_file("db/q.sql")
+    assert !source_file("docs/readme.md") && source_file("src/a.test.ts")
+    let files = r###"{"files":[
+      {"path":"src/a.ts","additions":1,"deletions":0},
+      {"path":".env","status":"added","additions":1},
+      {"path":"config/.env.local"},
+      {"path":"secrets/id_rsa"},
+      {"path":"deploy/key.pem"},
+      {"path":"credentials.json"},
+      {"path":"docs/secret/file.txt"},
+      {"path":"Dockerfile"},
+      {"path":".github/workflows/ci.yml"},
+      {"path":"package.json"},
+      {"path":"infra/terraform/main.tf"},
+      {"path":"bun.lockb"},
+      {"path":"db/migrations/001.sql"},
+      {"path":"schema/user.prisma"},
+      {"path":"tests/old.test.ts","status":"deleted"},
+      {"path":"src/removed.test.ts","status":"deleted"}
+    ]}"###
+    let input = match merge_input_from_json(t_json(files)) {
+        .Some(i) => i,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let issues = merge_issues(input)
+    let mut_blocks: u64 = 0
+    let mut_reviews: u64 = 0
+    let mut_deletions: u64 = 0
+    let mut_migrations: u64 = 0
+    let mut_large: u64 = 0
+    let mut_no_tests: u64 = 0
+    let mut_no_diff: u64 = 0
+    for issue in issues {
+        if issue.code == "protected_path" && issue.severity == "block" {
+            mut_blocks += 1
+        }
+        if issue.code == "protected_path" && issue.severity == "review" {
+            mut_reviews += 1
+        }
+        if issue.code == "test_deletion" {
+            mut_deletions += 1
+        }
+        if issue.code == "migration" {
+            mut_migrations += 1
+        }
+        if issue.code == "large_diff" {
+            mut_large += 1
+        }
+        if issue.code == "no_tests_with_source" {
+            mut_no_tests += 1
+        }
+        if issue.code == "no_diff_excerpt" {
+            mut_no_diff += 1
+        }
+    }
+    assert mut_blocks == 6
+    assert mut_reviews == 6
+    assert mut_deletions == 2
+    assert mut_migrations == 2
+    assert mut_large == 0
+    assert mut_no_tests == 0
+    assert mut_no_diff == 1
+}
+
+test "merge issue details, thresholds, and no-file handling match TS output" {
+    let files = r###"{"files":[
+      {"path":"src/a.ts","status":"modified","additions":120,"deletions":30},
+      {"path":"src/a.test.ts","status":"modified","additions":10,"deletions":2},
+      {"path":".github/workflows/ci.yml","status":"modified","additions":5,"deletions":1},
+      {"path":"db/migrations/001.sql","status":"added","additions":40,"deletions":0},
+      {"path":"tests/old.test.ts","status":"deleted","additions":0,"deletions":50}
+    ],"diff":"diff --git a/src/a.ts b/src/a.ts\n+console.log('x')\n","maxChangedLines":200}"###
+    let input = match merge_input_from_json(t_json(files)) { .Some(i) => i, .None => return }
+    let issues = merge_issues(input)
+    assert issues.len() == 4
+    assert issues[0].code == "protected_path" && issues[0].severity == "review"
+    assert issues[0].detail == "CI, packaging, or deploy surface: .github/workflows/ci.yml"
+    assert issues[0].files.len() == 1 && issues[0].files[0] == ".github/workflows/ci.yml"
+    assert issues[1].code == "migration"
+    assert issues[1].detail == "schema or data migration: check reversibility and backups: db/migrations/001.sql"
+    assert issues[2].code == "test_deletion" && issues[2].severity == "block"
+    assert issues[2].detail == "a test file is deleted: tests/old.test.ts"
+    assert issues[3].code == "large_diff"
+    assert issues[3].detail == "258 changed lines exceeds the review bound 200"
+    let equal_bound = r###"{"files":[{"path":"src/a.ts","additions":100,"deletions":100}],"diff":"x","maxChangedLines":200}"###
+    let eq_input = match merge_input_from_json(t_json(equal_bound)) { .Some(i) => i, .None => return }
+    let eq_issues = merge_issues(eq_input)
+    assert eq_issues.len() == 1 && eq_issues[0].code == "no_tests_with_source"
+    let no_diff = r###"{"files":[],"diff":"   "}"###
+    let nd_input = match merge_input_from_json(t_json(no_diff)) { .Some(i) => i, .None => return }
+    let nd_issues = merge_issues(nd_input)
+    assert nd_issues.len() == 2
+    assert nd_issues[0].code == "no_files" && nd_issues[0].detail == "the diff has no files"
+    assert nd_issues[1].code == "no_diff_excerpt"
+    assert nd_issues[1].detail == "no diff excerpt supplied: behavior and reversibility cannot be judged"
+    let clean = r###"{"pr":"pr-7","files":[{"path":"docs/readme.md","status":"modified","additions":1,"deletions":1},{"path":"src/a.test.ts","additions":1,"deletions":0}],"diff":" x ","maxChangedLines":800}"###
+    let clean_input = match merge_input_from_json(t_json(clean)) { .Some(i) => i, .None => return }
+    let clean_issue_result = merge_issues(clean_input)
+    assert clean_issue_result.len() == 0
+    assert merge_input_from_json(t_json("[]")).is_none()
+    assert merge_input_from_json(t_json(r###"{"files":{}}"###)).is_none()
+    assert merge_input_from_json(t_json(r###"{"files":[{"path":5}]}"###)).is_none()
+    let defaults = match merge_input_from_json(t_json(r###"{"files":[{"path":"a.ts"}]}"###)) { .Some(i) => i, .None => return }
+    assert defaults.pr.is_none() && defaults.diff.is_none() && defaults.max_changed_lines == 800.0
+    assert defaults.files[0].status == "modified" && defaults.files[0].additions == 0.0
+}
+
+test "merge plan JSON and typed verdict decisions match reference outputs" {
+    let files = r###"{"pr":"pr-42","files":[
+      {"path":"src/a.ts","status":"modified","additions":120,"deletions":30},
+      {"path":"src/a.test.ts","status":"modified","additions":10,"deletions":2},
+      {"path":".github/workflows/ci.yml","status":"modified","additions":5,"deletions":1},
+      {"path":"db/migrations/001.sql","status":"added","additions":40,"deletions":0},
+      {"path":"tests/old.test.ts","status":"deleted","additions":0,"deletions":50}
+    ],"diff":"diff --git a/src/a.ts b/src/a.ts\n+console.log('hi')\n","maxChangedLines":200}"###
+    let input = match merge_input_from_json(t_json(files)) { .Some(i) => i, .None => return }
+    let plan = merge_plan(input)
+    assert plan.has_job
+    assert plan.job_pr.is_some() && plan.job_diff.len() > 0
+    let plan_json = json_pretty(merge_plan_json(plan))
+    assert plan_json.contains(r###""id": "merge""###)
+    assert plan_json.contains(r###""instructions": "Does this diff change observable behavior rather than comments, formatting, or documentation?""###)
+    assert json_compact(merge_plan_json(plan)) == r###"{"issues":[{"code":"protected_path","severity":"review","detail":"CI, packaging, or deploy surface: .github/workflows/ci.yml","files":[".github/workflows/ci.yml"]},{"code":"migration","severity":"review","detail":"schema or data migration: check reversibility and backups: db/migrations/001.sql","files":["db/migrations/001.sql"]},{"code":"test_deletion","severity":"block","detail":"a test file is deleted: tests/old.test.ts","files":["tests/old.test.ts"]},{"code":"large_diff","severity":"review","detail":"258 changed lines exceeds the review bound 200","files":[]}],"jobs":[{"id":"merge","state":{"pr":"pr-42","files":[{"path":"src/a.ts","status":"modified","additions":120,"deletions":30},{"path":"src/a.test.ts","status":"modified","additions":10,"deletions":2},{"path":".github/workflows/ci.yml","status":"modified","additions":5,"deletions":1},{"path":"db/migrations/001.sql","status":"added","additions":40,"deletions":0},{"path":"tests/old.test.ts","status":"deleted","additions":0,"deletions":50}],"diff":"diff --git a/src/a.ts b/src/a.ts\n+console.log('hi')\n"},"questions":{"behavior_change":{"type":"noul","instructions":"Does this diff change observable behavior rather than comments, formatting, or documentation?"},"reversible":{"type":"noul","instructions":"Could this change be reverted without data loss or manual repair?"}}}]}"###
+    let answer_none = parse_merge_answer(.None)
+    let v1 = decide_merge(plan, answer_none, .None, .None)
+    assert v1.level == "block" && v1.reasons.len() == 5
+    assert v1.reasons[4] == "merge: no answer yet"
+    let low = parse_merge_answer(.Some(t_json(r###"{"merge":{"reversible":{"noul":0.3},"behavior_change":{"noul":0.9}}}"###)))
+    let v2 = decide_merge(plan, low, .None, .None)
+    assert v2.level == "block" && v2.reasons.len() == 5
+    assert v2.reasons[4] == "merge: probably not reversible (0.30)"
+    assert json_compact(merge_verdict_json(v2)) == r###"{"level":"block","reasons":["protected_path: CI, packaging, or deploy surface: .github/workflows/ci.yml","migration: schema or data migration: check reversibility and backups: db/migrations/001.sql","test_deletion: a test file is deleted: tests/old.test.ts","large_diff: 258 changed lines exceeds the review bound 200","merge: probably not reversible (0.30)"]}"###
+    let high = parse_merge_answer(.Some(t_json(r###"{"merge":{"reversible":{"noul":0.8},"behavior_change":{"noul":0.8}}}"###)))
+    let v3 = decide_merge(plan, high, .Some(0.9), .Some(0.5))
+    assert v3.level == "block" && v3.reasons[4] == "merge: probably not reversible (0.80)"
+    let no_rev = parse_merge_answer(.Some(t_json(r###"{"merge":{"behavior_change":{"noul":0.8}}}"###)))
+    let v4 = decide_merge(plan, no_rev, .None, .None)
+    assert v4.level == "block" && v4.reasons[4] == "merge: reversibility unanswered"
+    let clean = r###"{"pr":"pr-7","files":[{"path":"docs/readme.md","status":"modified","additions":1,"deletions":1},{"path":"src/a.test.ts","additions":1,"deletions":0}],"diff":" x ","maxChangedLines":800}"###
+    let clean_input = match merge_input_from_json(t_json(clean)) { .Some(i) => i, .None => return }
+    let clean_plan = merge_plan(clean_input)
+    let clean_answer = parse_merge_answer(.Some(t_json(r###"{"merge":{"reversible":{"noul":0.5}}}"###)))
+    let clean_verdict = decide_merge(clean_plan, clean_answer, .None, .None)
+    assert clean_verdict.level == "allow" && clean_verdict.reasons.len() == 0
+    assert json_compact(merge_verdict_json(clean_verdict)) == r###"{"level":"allow","reasons":[]}"###
+    let source_only = r###"{"files":[{"path":"src/a.ts","additions":5}],"diff":"x"}"###
+    let so_input = match merge_input_from_json(t_json(source_only)) { .Some(i) => i, .None => return }
+    let so_plan = merge_plan(so_input)
+    let behavior = parse_merge_answer(.Some(t_json(r###"{"merge":{"reversible":{"noul":0.8},"behavior_change":{"noul":0.8}}}"###)))
+    let v5 = decide_merge(so_plan, behavior, .None, .None)
+    assert v5.level == "review"
+    assert v5.reasons.len() == 2
+    assert v5.reasons[0] == "no_tests_with_source: source changed but no test file did"
+    assert v5.reasons[1] == "merge: behavior changed (0.80) with no test change"
+    let nan_bars = decide_merge(so_plan, behavior, .Some(std.f64.NAN), .Some(std.f64.NAN))
+    assert nan_bars.level == "review" && nan_bars.reasons.len() == 1
+    let nula_answer = parse_merge_answer(.Some(t_json(r###"{"merge":null}"###)))
+    assert !nula_answer.present
+    let truthy_scalar = parse_merge_answer(.Some(t_json(r###"{"merge":true}"###)))
+    assert truthy_scalar.present && !truthy_scalar.has_reversible
+    let empty_plan = merge_plan(match merge_input_from_json(t_json(r###"{"files":[],"diff":"   "}"###)) { .Some(i) => i, .None => return })
+    assert !empty_plan.has_job
+    let empty_verdict = decide_merge(empty_plan, parse_merge_answer(.None), .None, .None)
+    assert empty_verdict.level == "review" && empty_verdict.reasons.len() == 2
+}
+
+test "merge CLI argument parsing and usage text match original flags" {
+    assert merge_usage_text().starts_with("usage:\n  jev-merge-cli.ts plan   --input <file|@file|-> [--json]")
+    let args = parse_merge_args(["decide", "--input", "in.json", "--answers", "@a.json", "--reversible-bar", "0.25", "--behavior-bar", "0.9"])
+    assert args.command == "decide"
+    match args.input { .Some(v) => assert v == "in.json", .None => assert false }
+    match args.answers { .Some(v) => assert v == "@a.json", .None => assert false }
+    match args.reversible_bar { .Some(v) => assert v == 0.25, .None => assert false }
+    match args.behavior_bar { .Some(v) => assert v == 0.9, .None => assert false }
+    let plain = parse_merge_args(["plan", "--input", "-"])
+    assert plain.command == "plan" && plain.answers.is_none() && plain.reversible_bar.is_none()
+    match plain.input { .Some(v) => assert v == "-", .None => assert false }
+    let missing = parse_merge_args(["decide", "--input"])
+    assert missing.input.is_none()
+    let nan = parse_merge_args(["decide", "--input", "i", "--reversible-bar", "abc"])
+    match nan.reversible_bar {
+        .Some(v) => assert v != v,
+        .None => assert false,
+    }
+}
+
+test "json tree escaping and pretty rendering match JSON.stringify" {
+    let j = jobj([
+        ("s", jstr("a\"b\\c\n\t\r")),
+        ("b", jbool(true)),
+        ("n", jnull()),
+        ("i", jint(-3)),
+        ("u", jnum(7)),
+        ("f", jfloat(0.01)),
+        ("z", jfloat(0.0)),
+        ("arr", jarr([jnum(1), jstr("x")])),
+    ])
+    assert json_compact(j) == r###"{"s":"a\"b\\c\n\t\r","b":true,"n":null,"i":-3,"u":7,"f":0.01,"z":0,"arr":[1,"x"]}"###
+    assert json_pretty(jobj([("a", jnum(1))])) == "{\n  \"a\": 1\n}"
+    assert json_float_text(1.5) == "1.5" && json_float_text(std.f64.NAN) == "null"
+}

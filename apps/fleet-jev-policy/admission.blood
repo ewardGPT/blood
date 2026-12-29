@@ -1,0 +1,708 @@
+namespace fleet_jev_policy
+
+@derive(Copy, Eq)
+pub enum AdmError {
+    Busy
+    Storage
+    Policy
+    PolicyConflict
+    Operation
+}
+
+pub fn adm_error_code(e: AdmError) -> str {
+    match e {
+        .Busy => "storage",
+        .Storage => "storage",
+        .Policy => "policy",
+        .PolicyConflict => "policy_conflict",
+        .Operation => "operation",
+    }
+}
+
+priv fn map_db_error(e: bsqlite.Error) -> AdmError {
+    match e {
+        .Busy => .Busy,
+        _ => .Storage,
+    }
+}
+
+const SCHEMA_SQL: str = """
+PRAGMA synchronous=FULL;
+PRAGMA wal_autocheckpoint=1000;
+PRAGMA journal_size_limit=1048576;
+CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS daily (
+    day TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('jev','laya')),
+    admissions INTEGER NOT NULL DEFAULT 0 CHECK(admissions >= 0),
+    reported INTEGER NOT NULL DEFAULT 0 CHECK(reported >= 0),
+    estimated INTEGER NOT NULL DEFAULT 0 CHECK(estimated >= 0),
+    reserved INTEGER NOT NULL DEFAULT 0 CHECK(reserved >= 0),
+    unknown INTEGER NOT NULL DEFAULT 0 CHECK(unknown >= 0),
+    unknown_requests INTEGER NOT NULL DEFAULT 0 CHECK(unknown_requests >= 0),
+    failed_requests INTEGER NOT NULL DEFAULT 0 CHECK(failed_requests >= 0),
+    recovered_owners INTEGER NOT NULL DEFAULT 0 CHECK(recovered_owners >= 0),
+    PRIMARY KEY(day,provider)
+) STRICT;
+CREATE TABLE IF NOT EXISTS leases (
+    id TEXT PRIMARY KEY, provider TEXT NOT NULL CHECK(provider IN ('jev','laya')),
+    pid INTEGER NOT NULL, identity TEXT, day TEXT NOT NULL,
+    reservation INTEGER NOT NULL CHECK(reservation >= 0), deadline_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS rejections (
+    day TEXT NOT NULL, reason TEXT NOT NULL, count INTEGER NOT NULL CHECK(count >= 0),
+    PRIMARY KEY(day,reason)
+) STRICT;
+"""
+
+pub struct StorePaths {
+    pub policy_path: str
+    pub state_dir: str
+    pub db_path: str
+    pub events_file: str
+}
+
+pub fn storage_paths(agent_dir: str, env: Vec<(str, str)>, cwd: str) -> StorePaths {
+    let default_policy = std.path.join(agent_dir, "policy/decisions.json")
+    let default_state = std.path.join(agent_dir, "decision-admission")
+    let policy_raw = match env_lookup(env, "OMP_DECISION_POLICY") {
+        .Some(v) => v,
+        .None => default_policy,
+    }
+    let state_raw = match env_lookup(env, "OMP_DECISION_STATE_DIR") {
+        .Some(v) => v,
+        .None => default_state,
+    }
+    let state_dir = path_resolve(cwd, state_raw)
+    let policy_path = path_resolve(cwd, policy_raw)
+    StorePaths {
+        policy_path,
+        state_dir,
+        db_path: std.path.join(state_dir, "admission.sqlite"),
+        events_file: std.path.join(state_dir, "enforcement.jsonl"),
+    }
+}
+
+pub fn load_policy_file(path: str) -> Result<DecisionPolicy, AdmError> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(.Policy),
+    }
+    if st.len > MAX_POLICY_FILE_BYTES {
+        return .Err(.Policy)
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err(.Policy),
+        std.Malformed { .. } => return .Err(.Policy),
+    }
+    match parse_decision_policy(text) {
+        .Ok(p) => .Ok(p),
+        .Err(_) => .Err(.Policy),
+    }
+}
+
+priv fn secure_dir(path: str) -> Result<(), AdmError> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(.Storage),
+    }
+    if !(st.kind is .Dir) {
+        return .Err(.Storage)
+    }
+    let mode: u64 = st.mode.to_u64()
+    if (mode & 0o077) != 0 || (mode & 0o700) != 0o700 {
+        return .Err(.Storage)
+    }
+    .Ok(())
+}
+
+priv fn secure_file(path: str, optional_missing: bool) -> Result<(), AdmError> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s,
+        .Err(e) => {
+            if optional_missing && (e.kind is .NotFound) {
+                return .Ok(())
+            }
+            return .Err(.Storage)
+        },
+    }
+    if !(st.kind is .File) {
+        return .Err(.Storage)
+    }
+    let mode: u64 = st.mode.to_u64()
+    if (mode & 0o077) != 0 || (mode & 0o600) != 0o600 {
+        return .Err(.Storage)
+    }
+    .Ok(())
+}
+
+priv fn prepare_store(paths: StorePaths) -> Result<(), AdmError> needs { std.sys.Fs } {
+    let exists = match try std.sys.Fs.exists(paths.state_dir) {
+        .Ok(b) => b,
+        .Err(_) => return .Err(.Storage),
+    }
+    if !exists {
+        let parent = match try std.path.parent(paths.state_dir) {
+            .Ok(p) => p,
+            .Err(_) => "",
+        }
+        if parent.len() > 0 {
+            match try std.sys.Fs.make_dir_all(parent) {
+                .Ok(_) => (),
+                .Err(_) => return .Err(.Storage),
+            }
+        }
+        match try std.sys.Fs.create_dir_mode(paths.state_dir, 0o700) {
+            .Ok(_) => (),
+            .Err(e) => {
+                if !(e.kind is .Exists) {
+                    return .Err(.Storage)
+                }
+            },
+        }
+    }
+    secure_dir(paths.state_dir)?
+    let db_exists = match try std.sys.Fs.exists(paths.db_path) {
+        .Ok(b) => b,
+        .Err(_) => return .Err(.Storage),
+    }
+    if !db_exists {
+        match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(paths.db_path), .ReadWriteCreateNew, 0o600) {
+            .Ok(fd) => {
+                match try std.sys.Fs.close(move fd) {
+                    .Ok(_) => (),
+                    .Err(_) => return .Err(.Storage),
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is .Exists) {
+                    return .Err(.Storage)
+                }
+            },
+        }
+    }
+    secure_file(paths.db_path, false)?
+    secure_file("${paths.db_path}-wal", true)?
+    secure_file("${paths.db_path}-shm", true)?
+    .Ok(())
+}
+
+priv fn setup_database(mut db: bsqlite.Database) -> Result<(), AdmError> needs { std.sys.Fs } {
+    match try db.exec("PRAGMA busy_timeout=0") {
+        .Ok(_) => (),
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    match try db.exec("PRAGMA journal_mode=WAL") {
+        .Ok(_) => (),
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    let mode_rows = match try db.query("PRAGMA journal_mode") {
+        .Ok(rs) => rs,
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    let mode_text = match cell_text(mode_rows, 0, 0) {
+        .Some(s) => s,
+        .None => return .Err(.Storage),
+    }
+    if mode_text != "wal" {
+        return .Err(.Storage)
+    }
+    match try db.exec(SCHEMA_SQL) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    .Ok(())
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let r = rs.rows.get_cloned(row)?
+    let v = r.vals.get_cloned(col)?
+    v.as_i64()
+}
+
+priv fn cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let r = rs.rows.get_cloned(row)?
+    let v = r.vals.get_cloned(col)?
+    v.as_str()
+}
+
+priv fn cell_opt_text(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let r = rs.rows.get_cloned(row)?
+    let v = r.vals.get_cloned(col)?
+    match v {
+        .Null => .None,
+        _ => v.as_str(),
+    }
+}
+
+priv fn get_meta(mut db: bsqlite.Database, key: str) -> Result<Option<str>, AdmError> needs { std.sys.Fs } {
+    let params = [bsqlite.OwnedVal.text(key)]
+    let rs = match try db.query_params("SELECT value FROM metadata WHERE key=?", params) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    if rs.rows.len() == 0 {
+        return .Ok(.None)
+    }
+    match cell_text(rs, 0, 0) {
+        .Some(v) => .Ok(.Some(v)),
+        .None => .Err(.Storage),
+    }
+}
+
+priv fn bind_policy(mut db: bsqlite.Database, hash: str, initialize: bool) -> Result<(), AdmError> needs { std.sys.Fs } {
+    let existing = get_meta(mut db, "policy_hash")?
+    let existing_missing = existing.is_none()
+    match existing {
+        .Some(v) => {
+            if v != hash {
+                return .Err(.PolicyConflict)
+            }
+        },
+        .None => (),
+    }
+    let schema = get_meta(mut db, "schema_version")?
+    let schema_missing = schema.is_none()
+    match schema {
+        .Some(v) => {
+            if v != "1" {
+                return .Err(.Storage)
+            }
+        },
+        .None => (),
+    }
+    if !initialize && (existing_missing || schema_missing) {
+        return .Err(.Storage)
+    }
+    if existing_missing {
+        let params = [bsqlite.OwnedVal.text("policy_hash"), bsqlite.OwnedVal.text(hash)]
+        match try db.exec_params("INSERT INTO metadata(key,value) VALUES (?,?)", params) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(map_db_error(e)),
+        }
+    }
+    if schema_missing {
+        let params = [bsqlite.OwnedVal.text("schema_version"), bsqlite.OwnedVal.text("1")]
+        match try db.exec_params("INSERT INTO metadata(key,value) VALUES (?,?)", params) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(map_db_error(e)),
+        }
+    }
+    .Ok(())
+}
+
+const TOTALS_SQL: str = "SELECT COALESCE(SUM(admissions),0), COALESCE(SUM(reported),0), COALESCE(SUM(estimated),0), COALESCE(SUM(reserved),0), COALESCE(SUM(unknown),0), COALESCE(SUM(unknown_requests),0), COALESCE(SUM(failed_requests),0), COALESCE(SUM(recovered_owners),0) FROM daily WHERE day=?"
+
+priv fn load_totals(mut db: bsqlite.Database, day: str, provider: Option<str>) -> Result<ChargeTotals, AdmError> needs { std.sys.Fs } {
+    let rs = match provider {
+        .Some(p) => {
+            let params = [bsqlite.OwnedVal.text(day), bsqlite.OwnedVal.text(p)]
+            match try db.query_params("${TOTALS_SQL} AND provider=?", params) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(map_db_error(e)),
+            }
+        },
+        .None => {
+            let params = [bsqlite.OwnedVal.text(day)]
+            match try db.query_params(TOTALS_SQL, params) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(map_db_error(e)),
+            }
+        },
+    }
+    if rs.rows.len() == 0 {
+        return .Ok(zero_charge_totals())
+    }
+    .Ok(ChargeTotals {
+        admissions: cell_i64(rs, 0, 0) ?? 0,
+        reported: cell_i64(rs, 0, 1) ?? 0,
+        estimated: cell_i64(rs, 0, 2) ?? 0,
+        reserved: cell_i64(rs, 0, 3) ?? 0,
+        unknown: cell_i64(rs, 0, 4) ?? 0,
+        unknown_requests: cell_i64(rs, 0, 5) ?? 0,
+        failed_requests: cell_i64(rs, 0, 6) ?? 0,
+        recovered_owners: cell_i64(rs, 0, 7) ?? 0,
+    })
+}
+
+priv fn count_leases(mut db: bsqlite.Database, provider: Option<str>) -> Result<i64, AdmError> needs { std.sys.Fs } {
+    let rs = match provider {
+        .Some(p) => {
+            let params = [bsqlite.OwnedVal.text(p)]
+            match try db.query_params("SELECT COUNT(*) FROM leases WHERE provider=?", params) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(map_db_error(e)),
+            }
+        },
+        .None => match try db.query("SELECT COUNT(*) FROM leases") {
+            .Ok(r) => r,
+            .Err(e) => return .Err(map_db_error(e)),
+        },
+    }
+    match cell_i64(rs, 0, 0) {
+        .Some(n) => .Ok(n),
+        .None => .Err(.Storage),
+    }
+}
+
+priv fn status_snapshot(mut db: bsqlite.Database, policy: DecisionPolicy, hash: str, day: str) -> Result<AdmissionSnapshot, AdmError> needs { std.sys.Fs } {
+    let total = load_totals(mut db, day, .None)?
+    let jev = load_totals(mut db, day, .Some("jev"))?
+    let laya = load_totals(mut db, day, .Some("laya"))?
+    let jev_active = count_leases(mut db, .Some("jev"))?
+    let laya_active = count_leases(mut db, .Some("laya"))?
+    let params = [bsqlite.OwnedVal.text(day)]
+    let rejections_rs = match try db.query_params("SELECT reason,count FROM rejections WHERE day=? ORDER BY reason", params) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    let rejections = Vec.new<(str, i64)>()
+    for row in 0..rejections_rs.rows.len() {
+        let reason = match cell_text(rejections_rs, row, 0) {
+            .Some(s) => s,
+            .None => return .Err(.Storage),
+        }
+        let count = match cell_i64(rejections_rs, row, 1) {
+            .Some(n) => n,
+            .None => return .Err(.Storage),
+        }
+        rejections.push((reason, count))
+    }
+    .Ok(AdmissionSnapshot {
+        policy: policy.clone(),
+        hash: hash.clone(),
+        day: day.clone(),
+        total,
+        jev,
+        jev_active,
+        laya,
+        laya_active,
+        rejections,
+        local_rejections: Vec.new<(str, i64)>(),
+    })
+}
+
+pub struct OwnerInfo {
+    pub identity: Option<str>
+    pub dead: bool
+}
+
+priv fn fallback_owner(pid: i64) -> OwnerInfo needs { std.sys.Process } {
+    if pid <= 0 {
+        return OwnerInfo { identity: .None, dead: false }
+    }
+    match try std.sys.Process.kill(pid.to_u64(), 0) {
+        .Ok(_) => OwnerInfo { identity: .None, dead: false },
+        .Err(e) => OwnerInfo { identity: .None, dead: e.code == std.os.ESRCH },
+    }
+}
+
+priv fn owner_info(pid: i64) -> Result<OwnerInfo, AdmError> needs { std.sys.Fs, std.sys.Process } {
+    if pid <= 0 {
+        return .Ok(OwnerInfo { identity: .None, dead: false })
+    }
+    let stat_text = std.sys.Fs.read_text("/proc/${pid}/stat") catch {
+        std.sys.IoError { .. } => return .Ok(fallback_owner(pid)),
+        std.Malformed { .. } => return .Ok(fallback_owner(pid)),
+    }
+    let close = match try std.text.rfind(stat_text, ")") {
+        .Ok(i) => i,
+        .Err(_) => return .Ok(fallback_owner(pid)),
+    }
+    if close + 2 > stat_text.len() {
+        return .Ok(fallback_owner(pid))
+    }
+    let tail = stat_text[close + 2..stat_text.len()].clone()
+    let fields = tail.split_whitespace()
+    if fields.len() < 20 {
+        return .Ok(fallback_owner(pid))
+    }
+    let state = match cell_text_str(fields, 0) {
+        .Some(s) => s,
+        .None => return .Ok(fallback_owner(pid)),
+    }
+    let starttime = match cell_text_str(fields, 19) {
+        .Some(s) => s,
+        .None => return .Ok(fallback_owner(pid)),
+    }
+    if starttime.len() == 0 {
+        return .Ok(fallback_owner(pid))
+    }
+    for i in 0..starttime.len() {
+        let b = starttime.byte(i)
+        if b < '0' || b > '9' {
+            return .Ok(fallback_owner(pid))
+        }
+    }
+    let boot_raw = std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") catch {
+        std.sys.IoError { .. } => return .Ok(fallback_owner(pid)),
+        std.Malformed { .. } => return .Ok(fallback_owner(pid)),
+    }
+    let boot = boot_raw.trim()
+    if boot.len() == 0 {
+        return .Ok(fallback_owner(pid))
+    }
+    let dead = state == "Z" || state == "X"
+    .Ok(OwnerInfo { identity: .Some("${boot}:${starttime}"), dead })
+}
+
+priv fn cell_text_str(items: Vec<str>, index: u64) -> Option<str> {
+    if index >= items.len() {
+        return .None
+    }
+    .Some(items[index].clone())
+}
+
+pub struct LeaseRow {
+    pub id: str
+    pub provider: str
+    pub pid: i64
+    pub identity: Option<str>
+    pub day: str
+    pub reservation: i64
+    pub deadline_ms: i64
+}
+
+priv fn recover_dead_owners(mut db: bsqlite.Database, cutoff_day: str) -> Result<(), AdmError> needs { std.sys.Fs, std.sys.Process } {
+    let rs = match try db.query("SELECT id,provider,pid,identity,day,reservation,deadline_ms FROM leases") {
+        .Ok(r) => r,
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    let leases = Vec.new<LeaseRow>()
+    for row in 0..rs.rows.len() {
+        let id = match cell_text(rs, row, 0) { .Some(s) => s, .None => return .Err(.Storage) }
+        let provider = match cell_text(rs, row, 1) { .Some(s) => s, .None => return .Err(.Storage) }
+        let pid = match cell_i64(rs, row, 2) { .Some(n) => n, .None => return .Err(.Storage) }
+        let identity = cell_opt_text(rs, row, 3)
+        let day = match cell_text(rs, row, 4) { .Some(s) => s, .None => return .Err(.Storage) }
+        let reservation = match cell_i64(rs, row, 5) { .Some(n) => n, .None => return .Err(.Storage) }
+        let deadline_ms = match cell_i64(rs, row, 6) { .Some(n) => n, .None => return .Err(.Storage) }
+        leases.push(LeaseRow { id, provider, pid, identity, day, reservation, deadline_ms })
+    }
+    for lease in leases {
+        let current = owner_info(lease.pid)?
+        let changed_identity = match lease.identity {
+            .Some(old) => match current.identity {
+                .Some(now) => old.len() > 0 && now.len() > 0 && old != now,
+                .None => false,
+            },
+            .None => false,
+        }
+        if !current.dead && !changed_identity {
+            continue
+        }
+        let params = [
+            bsqlite.OwnedVal.Int(lease.reservation),
+            bsqlite.OwnedVal.Int(lease.reservation),
+            bsqlite.OwnedVal.text(lease.day),
+            bsqlite.OwnedVal.text(lease.provider),
+        ]
+        match try db.exec_params("UPDATE daily SET reserved=reserved-?, unknown=unknown+?, unknown_requests=unknown_requests+1, failed_requests=failed_requests+1, recovered_owners=recovered_owners+1 WHERE day=? AND provider=?", params) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(map_db_error(e)),
+        }
+        let del_params = [bsqlite.OwnedVal.text(lease.id)]
+        match try db.exec_params("DELETE FROM leases WHERE id=?", del_params) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(map_db_error(e)),
+        }
+    }
+    let cutoff_params = [bsqlite.OwnedVal.text(cutoff_day)]
+    match try db.exec_params("DELETE FROM daily WHERE day < ? AND day NOT IN (SELECT day FROM leases)", cutoff_params) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    let rej_params = [bsqlite.OwnedVal.text(cutoff_day)]
+    match try db.exec_params("DELETE FROM rejections WHERE day < ?", rej_params) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    .Ok(())
+}
+
+priv fn open_attempt_store(paths: StorePaths) -> Result<bsqlite.Database, AdmError> needs { std.sys.Fs } {
+    prepare_store(paths)?
+    match try bsqlite.Database.open_rw(paths.db_path) {
+        .Ok(db) => .Ok(db),
+        .Err(e) => .Err(map_db_error(e)),
+    }
+}
+
+priv fn status_attempt(paths: StorePaths, policy: DecisionPolicy, hash: str, day: str) -> Result<AdmissionSnapshot, AdmError> needs { std.sys.Fs } {
+    let db = open_attempt_store(paths)?
+    defer bsqlite.Database.close(move db)
+    setup_database(mut db)?
+    let existing = get_meta(mut db, "policy_hash")?
+    if existing.is_none() {
+        match try db.exec("BEGIN IMMEDIATE") {
+            .Ok(_) => (),
+            .Err(e) => return .Err(map_db_error(e)),
+        }
+        match bind_policy(mut db, hash, true) {
+            .Ok(_) => (),
+            .Err(e) => {
+                rollback_quiet(mut db)
+                return .Err(e)
+            },
+        }
+        let snapshot = match status_snapshot(mut db, policy, hash, day) {
+            .Ok(s) => s,
+            .Err(e) => {
+                rollback_quiet(mut db)
+                return .Err(e)
+            },
+        }
+        match try db.exec("COMMIT") {
+            .Ok(_) => (),
+            .Err(e) => return .Err(map_db_error(e)),
+        }
+        return .Ok(snapshot)
+    }
+    match try db.exec("BEGIN") {
+        .Ok(_) => (),
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    match bind_policy(mut db, hash, false) {
+        .Ok(_) => (),
+        .Err(e) => {
+            rollback_quiet(mut db)
+            return .Err(e)
+        },
+    }
+    let snapshot = match status_snapshot(mut db, policy, hash, day) {
+        .Ok(s) => s,
+        .Err(e) => {
+            rollback_quiet(mut db)
+            return .Err(e)
+        },
+    }
+    match try db.exec("COMMIT") {
+        .Ok(_) => (),
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    .Ok(snapshot)
+}
+
+pub fn admission_status(agent_dir: str, env: Vec<(str, str)>, cwd: str, day: str) -> Result<AdmissionSnapshot, AdmError> needs { std.sys.Fs, std.sys.Clock } {
+    let paths = storage_paths(agent_dir, env, cwd)
+    let policy = load_policy_file(paths.policy_path)?
+    let hash = decision_policy_hash(policy)
+    let started_ns = std.sys.Clock.now()
+    let deadline_ns = started_ns + (policy.max_deadline_ms * 1_000_000)
+    while true {
+        match status_attempt(paths, policy, hash, day) {
+            .Ok(snapshot) => return .Ok(snapshot),
+            .Err(e) => {
+                if !(e is .Busy) {
+                    return .Err(e)
+                }
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    return .Err(.Storage)
+                }
+                let remaining = deadline_ns - now
+                let wait_ns = if remaining > 10_000_000 { 10_000_000 } else { remaining }
+                std.sys.Clock.sleep(std.time.nanos(wait_ns))
+            },
+        }
+    }
+    .Err(.Storage)
+}
+
+pub fn adopt_policy(expected_hash: str, agent_dir: str, env: Vec<(str, str)>, cwd: str, day: str, cutoff_day: str) -> Result<AdmissionSnapshot, AdmError> needs { std.sys.Fs, std.sys.Process } {
+    if !valid_expected_hash(expected_hash) {
+        return .Err(.Operation)
+    }
+    let paths = storage_paths(agent_dir, env, cwd)
+    let policy = load_policy_file(paths.policy_path)?
+    let hash = decision_policy_hash(policy)
+    let db = open_attempt_store(paths)?
+    defer bsqlite.Database.close(move db)
+    setup_database(mut db)?
+    match try db.exec("BEGIN IMMEDIATE") {
+        .Ok(_) => (),
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    let previous = match get_meta(mut db, "policy_hash") {
+        .Ok(v) => v,
+        .Err(e) => {
+            rollback_quiet(mut db)
+            return .Err(e)
+        },
+    }
+    match previous {
+        .Some(v) => {
+            if v != expected_hash {
+                rollback_quiet(mut db)
+                return .Err(.PolicyConflict)
+            }
+        },
+        .None => {
+            rollback_quiet(mut db)
+            return .Err(.PolicyConflict)
+        },
+    }
+    let schema = match get_meta(mut db, "schema_version") {
+        .Ok(v) => v,
+        .Err(e) => {
+            rollback_quiet(mut db)
+            return .Err(e)
+        },
+    }
+    match schema {
+        .Some(v) => {
+            if v != "1" {
+                rollback_quiet(mut db)
+                return .Err(.Storage)
+            }
+        },
+        .None => {
+            rollback_quiet(mut db)
+            return .Err(.Storage)
+        },
+    }
+    match recover_dead_owners(mut db, cutoff_day) {
+        .Ok(_) => (),
+        .Err(e) => {
+            rollback_quiet(mut db)
+            return .Err(e)
+        },
+    }
+    let active = match count_leases(mut db, .None) {
+        .Ok(n) => n,
+        .Err(e) => {
+            rollback_quiet(mut db)
+            return .Err(e)
+        },
+    }
+    if active != 0 {
+        rollback_quiet(mut db)
+        return .Err(.PolicyConflict)
+    }
+    let update_params = [bsqlite.OwnedVal.text(hash)]
+    match try db.exec_params("UPDATE metadata SET value=? WHERE key='policy_hash'", update_params) {
+        .Ok(_) => (),
+        .Err(e) => {
+            rollback_quiet(mut db)
+            return .Err(map_db_error(e))
+        },
+    }
+    let snapshot = match status_snapshot(mut db, policy, hash, day) {
+        .Ok(s) => s,
+        .Err(e) => {
+            rollback_quiet(mut db)
+            return .Err(e)
+        },
+    }
+    match try db.exec("COMMIT") {
+        .Ok(_) => (),
+        .Err(e) => return .Err(map_db_error(e)),
+    }
+    .Ok(snapshot)
+}
+
+priv fn rollback_quiet(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match try db.exec("ROLLBACK") {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}

@@ -1,0 +1,634 @@
+namespace fleet_jev_policy
+
+pub const OUTCOME_USAGE: str = "usage:\n  jev-outcome-cli.ts run [--dry-run] [--seeds <issues.jsonl>] [--events <events.jsonl>] [--limit N] [--json]"
+
+pub struct OutcomeEvent {
+    pub kind: str
+    pub id: str
+    pub state: str
+    pub at: str
+    pub note: Option<str>
+    pub evidence: Option<str>
+}
+
+pub struct JoinKey {
+    pub kind: str
+    pub id: str
+}
+
+pub struct LedgerEntry {
+    pub ts: str
+    pub question: str
+    pub context: Option<std.json.Value>
+    pub outcome: Option<i64>
+}
+
+pub struct OutcomeLabel {
+    pub ts: str
+    pub question: str
+    pub outcome: i64
+    pub note: str
+    pub labeled_at: str
+    pub outcome_source: str
+    pub evidence: str
+}
+
+@derive(Copy)
+pub struct JoinSkipped {
+    pub no_key: u64
+    pub no_event: u64
+    pub open: u64
+    pub already_labeled: u64
+}
+
+pub struct JoinReport {
+    pub labels: Vec<OutcomeLabel>
+    pub joined: u64
+    pub skipped: JoinSkipped
+}
+
+pub struct OutcomeCliArgs {
+    pub valid: bool
+    pub dry_run: bool
+    pub json: bool
+    pub seeds_path: str
+    pub events_path: Option<str>
+    pub limit: Option<f64>
+}
+
+priv fn is_outcome_kind(kind: str) -> bool {
+    kind == "seed" || kind == "run" || kind == "pr"
+}
+
+priv fn is_terminal_state(state: str) -> bool {
+    state == "succeeded" || state == "failed" || state == "abandoned"
+}
+
+pub fn parse_jsonl_objects(text: str) -> Vec<std.json.Value> {
+    let rows = Vec.new<std.json.Value>()
+    for line in text.split("\n") {
+        if line.trim().len() == 0 {
+            continue
+        }
+        let parsed = std.json.Value.parse(line) catch {
+            std.json.Bad { .. } => continue,
+        }
+        if parsed.is_object() {
+            rows.push(parsed)
+        }
+    }
+    rows
+}
+
+pub fn abandoned_reason(reason: str) -> bool {
+    let lower = std.text.ascii_lower_str(reason)
+    lower.contains("won't") || lower.contains("wont") || lower.contains("not do") ||
+        lower.contains("duplicate") || lower.contains("superseded") || lower.contains("stale") ||
+        lower.contains("cancel") || lower.contains("abandon") || lower.contains("blocked") ||
+        lower.contains("fail")
+}
+
+pub fn seed_events_from(rows: Vec<std.json.Value>) -> Vec<OutcomeEvent> {
+    let out = Vec.new<OutcomeEvent>()
+    for row in rows {
+        let id = match jv_get_str(row, "id") {
+            .Some(s) => s.trim(),
+            .None => "",
+        }
+        if id.len() == 0 {
+            continue
+        }
+        let status = match jv_get_str(row, "status") { .Some(s) => s, .None => "" }
+        let at = match jv_get_str(row, "closedAt") {
+            .Some(s) => s,
+            .None => match jv_get_str(row, "updatedAt") {
+                .Some(s) => s,
+                .None => "",
+            },
+        }
+        if status != "closed" {
+            out.push(OutcomeEvent {
+                kind: "seed",
+                id,
+                state: "open",
+                at,
+                note: .None,
+                evidence: .None,
+            })
+            continue
+        }
+        let reason = match jv_get_str(row, "closeReason") { .Some(s) => s, .None => "" }
+        let state = if abandoned_reason(reason) { "abandoned" } else { "succeeded" }
+        let note: Option<str> = if reason.len() > 0 { .Some(reason.clone()) } else { .None }
+        let at_part = if at.len() > 0 { at.clone() } else { "unknown" }
+        let evidence = "seed:${id}@${at_part}:closed"
+        out.push(OutcomeEvent { kind: "seed", id, state, at, note, evidence: .Some(evidence) })
+    }
+    out
+}
+
+pub fn events_from_rows(rows: Vec<std.json.Value>) -> Vec<OutcomeEvent> {
+    let out = Vec.new<OutcomeEvent>()
+    for row in rows {
+        let kind = match jv_get_str(row, "kind") { .Some(s) => s, .None => "" }
+        if !is_outcome_kind(kind) {
+            continue
+        }
+        let id = match jv_get_str(row, "id") { .Some(s) => s.trim(), .None => "" }
+        if id.len() == 0 {
+            continue
+        }
+        let state = match jv_get_str(row, "state") { .Some(s) => s, .None => "" }
+        if !(is_terminal_state(state) || state == "open") {
+            continue
+        }
+        let at = match jv_get_str(row, "at") { .Some(s) => s, .None => "" }
+        let note = jv_get_str(row, "note")
+        let evidence = jv_get_str(row, "evidence")
+        out.push(OutcomeEvent { kind, id, state, at, note, evidence })
+    }
+    out
+}
+
+pub fn parse_seed_events_text(text: str) -> Vec<OutcomeEvent> {
+    seed_events_from(parse_jsonl_objects(text))
+}
+
+pub fn parse_event_file_text(text: str) -> Vec<OutcomeEvent> {
+    events_from_rows(parse_jsonl_objects(text))
+}
+
+pub fn join_key_of_context(context: Option<std.json.Value>) -> Option<JoinKey> {
+    let ctx = context?
+    if !ctx.is_object() {
+        return .None
+    }
+    let join = jv_get(ctx, "join")?
+    if !join.is_object() {
+        return .None
+    }
+    let kind = jv_get_str(join, "kind")?
+    if !is_outcome_kind(kind) {
+        return .None
+    }
+    let raw_id = jv_get_str(join, "id")?
+    let id = raw_id.trim()
+    if id.len() == 0 {
+        return .None
+    }
+    .Some(JoinKey { kind, id })
+}
+
+priv fn parse_entry_outcome(row: std.json.Value) -> Option<i64> {
+    let v = jv_get(row, "outcome")?
+    let x = json_finite_number(v)?
+    if x == 0.0 {
+        return .Some(0)
+    }
+    if x == 1.0 {
+        return .Some(1)
+    }
+    .None
+}
+
+priv fn ledger_row_valid(row: std.json.Value) -> bool {
+    if jv_get_str(row, "ts") is .None {
+        return false
+    }
+    if jv_get_str(row, "question") is .None {
+        return false
+    }
+    match jv_get(row, "decision") {
+        .Some(d) => {
+            if d.is_str() || d.is_bool() {
+                return true
+            }
+            d.is_number() && json_finite_number(d) is .Some(_)
+        },
+        .None => false,
+    }
+}
+
+priv fn label_row_outcome(row: std.json.Value) -> Option<i64> {
+    if jv_get_str(row, "ts") is .None {
+        return .None
+    }
+    if jv_get_str(row, "question") is .None {
+        return .None
+    }
+    match jv_get(row, "outcome") {
+        .Some(v) => {
+            let x = json_finite_number(v)?
+            if x == 0.0 {
+                return .Some(0)
+            }
+            if x == 1.0 {
+                return .Some(1)
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+pub fn parse_ledger_entries(ledger_text: str, labels_text: str) -> Vec<LedgerEntry> {
+    let entries = Vec.new<LedgerEntry>()
+    for row in parse_jsonl_objects(ledger_text) {
+        if !ledger_row_valid(row) {
+            continue
+        }
+        let ts = match jv_get_str(row, "ts") { .Some(s) => s, .None => "" }
+        let question = match jv_get_str(row, "question") { .Some(s) => s, .None => "" }
+        let context = jv_get(row, "context")
+        let outcome = parse_entry_outcome(row)
+        entries.push(LedgerEntry { ts, question, context, outcome })
+    }
+    let labels = Vec.new<(str, str, i64)>()
+    for row in parse_jsonl_objects(labels_text) {
+        match label_row_outcome(row) {
+            .Some(outcome) => {
+                let ts = match jv_get_str(row, "ts") { .Some(s) => s, .None => "" }
+                let question = match jv_get_str(row, "question") { .Some(s) => s, .None => "" }
+                labels.push((ts, question, outcome))
+            },
+            .None => (),
+        }
+    }
+    for i in 0..entries.len() {
+        let occurrences: u64 = 0
+        for j in 0..entries.len() {
+            if entries[j].ts == entries[i].ts && entries[j].question == entries[i].question {
+                occurrences += 1
+            }
+        }
+        if occurrences != 1 {
+            continue
+        }
+        let k = labels.len()
+        while k > 0 {
+            k -= 1
+            if labels[k].0 == entries[i].ts && labels[k].1 == entries[i].question {
+                entries[i].outcome = .Some(labels[k].2)
+                break
+            }
+        }
+    }
+    entries
+}
+
+priv fn find_event_last(events: Vec<OutcomeEvent>, kind: str, id: str) -> Option<OutcomeEvent> {
+    let i = events.len()
+    while i > 0 {
+        i -= 1
+        if events[i].kind == kind && events[i].id == id {
+            return .Some(events[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn join_outcomes(entries: Vec<LedgerEntry>, events: Vec<OutcomeEvent>, now: str) -> JoinReport {
+    let labels = Vec.new<OutcomeLabel>()
+    let no_key: u64 = 0
+    let no_event: u64 = 0
+    let open: u64 = 0
+    let already_labeled: u64 = 0
+    for entry in entries {
+        match entry.outcome {
+            .Some(0) => {
+                already_labeled += 1
+                continue
+            },
+            .Some(1) => {
+                already_labeled += 1
+                continue
+            },
+            _ => (),
+        }
+        let key = match join_key_of_context(entry.context) {
+            .Some(k) => k,
+            .None => {
+                no_key += 1
+                continue
+            },
+        }
+        let event = match find_event_last(events, key.kind, key.id) {
+            .Some(e) => e,
+            .None => {
+                no_event += 1
+                continue
+            },
+        }
+        if event.state == "open" {
+            open += 1
+            continue
+        }
+        let outcome: i64 = if event.state == "succeeded" { 1 } else { 0 }
+        let note = "joined ${event.kind} ${event.id}: ${event.state}"
+        match event.note {
+            .Some(n) => {
+                if n.len() > 0 {
+                    note.push(" (${n})")
+                }
+            },
+            .None => (),
+        }
+        let evidence = match event.evidence {
+            .Some(e) => e,
+            .None => {
+                let at_part = if event.at.len() > 0 { event.at.clone() } else { "unknown" }
+                "${event.kind}:${event.id}@${at_part}"
+            },
+        }
+        labels.push(OutcomeLabel {
+            ts: entry.ts.clone(),
+            question: entry.question.clone(),
+            outcome,
+            note,
+            labeled_at: now.clone(),
+            outcome_source: "observed",
+            evidence,
+        })
+    }
+    let joined = labels.len()
+    JoinReport {
+        labels,
+        joined,
+        skipped: JoinSkipped { no_key, no_event, open, already_labeled },
+    }
+}
+
+pub fn parse_outcome_args(args: [str], default_seeds_path: str) -> OutcomeCliArgs {
+    let valid = args.len() > 0 && args[0] == "run"
+    let dry_run = contains_arg(args, "--dry-run")
+    let json = contains_arg(args, "--json")
+    let seeds_path = match flag_value(args, "seeds") {
+        .Some(v) => v,
+        .None => default_seeds_path,
+    }
+    let events_path = flag_value(args, "events")
+    let limit: Option<f64> = match flag_value(args, "limit") {
+        .Some(v) => .Some(js_number_from_str(v)),
+        .None => .None,
+    }
+    OutcomeCliArgs { valid, dry_run, json, seeds_path, events_path, limit }
+}
+
+priv fn contains_arg(args: [str], name: str) -> bool {
+    for a in args {
+        if a == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn flag_value(args: [str], name: str) -> Option<str> {
+    let flag = "--${name}"
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag {
+            if i + 1 < args.len() {
+                return .Some(args[i + 1].clone())
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn limit_entries(entries: Vec<LedgerEntry>, limit: Option<f64>) -> Vec<LedgerEntry> {
+    let lim = match limit {
+        .Some(v) => v,
+        .None => return entries.clone(),
+    }
+    if lim != lim {
+        return entries.clone()
+    }
+    if lim == 0.0 {
+        return entries.clone()
+    }
+    let truncated = lim.to_i64()
+    if truncated >= 0 {
+        let take = truncated.to_u64()
+        if take >= entries.len() {
+            return entries.clone()
+        }
+        let start = entries.len() - take
+        let out = Vec.new<LedgerEntry>()
+        for i in start..entries.len() {
+            out.push(entries[i].clone())
+        }
+        return out
+    }
+    let skip = (0 - truncated).to_u64()
+    if skip >= entries.len() {
+        return Vec.new<LedgerEntry>()
+    }
+    let out = Vec.new<LedgerEntry>()
+    for i in skip..entries.len() {
+        out.push(entries[i].clone())
+    }
+    out
+}
+
+pub fn filter_unlabeled(entries: Vec<LedgerEntry>) -> Vec<LedgerEntry> {
+    let out = Vec.new<LedgerEntry>()
+    for entry in entries {
+        match entry.outcome {
+            .Some(0) | .Some(1) => (),
+            _ => out.push(entry.clone()),
+        }
+    }
+    out
+}
+
+pub fn outcome_label_json(label: OutcomeLabel) -> Json {
+    jobj([
+        ("ts", jstr(label.ts)),
+        ("question", jstr(label.question)),
+        ("outcome", jint(label.outcome)),
+        ("note", jstr(label.note)),
+        ("labeledAt", jstr(label.labeled_at)),
+        ("outcomeSource", jstr(label.outcome_source)),
+        ("evidence", jstr(label.evidence)),
+    ])
+}
+
+pub fn outcome_report_json(dry_run: bool, seeds_path: str, events_count: u64, report: JoinReport) -> Json {
+    let labels = Vec.new<Json>()
+    for label in report.labels {
+        labels.push(outcome_label_json(label))
+    }
+    let skipped = jobj([
+        ("noKey", jnum(report.skipped.no_key)),
+        ("noEvent", jnum(report.skipped.no_event)),
+        ("open", jnum(report.skipped.open)),
+        ("alreadyLabeled", jnum(report.skipped.already_labeled)),
+    ])
+    jobj([
+        ("dryRun", jbool(dry_run)),
+        ("seeds", jstr(seeds_path)),
+        ("events", jnum(events_count)),
+        ("labels", jarr(labels)),
+        ("joined", jnum(report.joined)),
+        ("skipped", skipped),
+    ])
+}
+
+pub fn outcome_text_report(dry_run: bool, events_count: u64, report: JoinReport) -> str {
+    let prefix = if dry_run { "would join" } else { "joined" }
+    let out = "${prefix} ${report.joined} decision(s) from ${events_count} event(s) (no key ${report.skipped.no_key}, no event ${report.skipped.no_event}, open ${report.skipped.open}, already labeled ${report.skipped.already_labeled})\n"
+    let limit = if report.labels.len() > 5 { 5 } else { report.labels.len() }
+    for i in 0..limit {
+        let label = report.labels[i]
+        out.push("  ${label.ts} ${label.question} = ${label.outcome} (${label.note})\n")
+    }
+    out
+}
+
+pub fn outcome_usage_text() -> str {
+    "${OUTCOME_USAGE}\n"
+}
+
+pub fn redact_label_text(text: str) -> str {
+    let out = ""
+    let n = text.len()
+    let i: u64 = 0
+    let run_start: u64 = 0
+    while i < n {
+        let matched = redact_prefix_len(text, i)
+        if matched > 0 {
+            if i > run_start {
+                out.push(text[run_start..i].clone())
+            }
+            out.push("[redacted]")
+            i += matched
+            while i < n && is_secret_char(text.byte(i)) {
+                i += 1
+            }
+            run_start = i
+            continue
+        }
+        i += 1
+    }
+    if run_start < n {
+        out.push(text[run_start..n].clone())
+    }
+    out
+}
+
+priv fn redact_prefix_len(text: str, at: u64) -> u64 {
+    let prefixes = ["sk-", "apikey_", "gsk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "AKIA", "ASIA"]
+    for prefix in prefixes {
+        if at + prefix.len() <= text.len() && text[at..at + prefix.len()] == prefix {
+            if at >= text.len() || at > 0 && is_secret_char(text.byte(at - 1)) {
+                continue
+            }
+            let after = at + prefix.len()
+            let run: u64 = 0
+            let j = after
+            while j < text.len() && is_secret_char(text.byte(j)) {
+                run += 1
+                j += 1
+            }
+            let min_len: u64 = if prefix == "AKIA" || prefix == "ASIA" {
+                12
+            } else if prefix == "sk-" || prefix == "gsk_" || prefix == "apikey_" {
+                8
+            } else if prefix.contains("gh") {
+                20
+            } else {
+                8
+            }
+            if run >= min_len {
+                return prefix.len() + run
+            }
+        }
+    }
+    0
+}
+
+priv fn is_secret_char(b: u8) -> bool {
+    is_ident_byte(b) || b == '-' || b == '.'
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+pub fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    if !exists {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+pub fn read_ledger_host(ledger_path: str, labels_path: str) -> Vec<LedgerEntry> needs { std.sys.Fs } {
+    let ledger_text = read_optional_text(ledger_path) ?? ""
+    let labels_text = read_optional_text(labels_path) ?? ""
+    parse_ledger_entries(ledger_text, labels_text)
+}
+
+pub fn read_seed_events_host(path: str) -> Vec<OutcomeEvent> needs { std.sys.Fs } {
+    match read_optional_text(path) {
+        .Some(text) => parse_seed_events_text(text),
+        .None => Vec.new<OutcomeEvent>(),
+    }
+}
+
+pub fn read_event_file_host(path: str) -> Result<Vec<OutcomeEvent>, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("io"),
+        std.Malformed { .. } => return .Err("io"),
+    }
+    .Ok(parse_event_file_text(text))
+}
+
+pub fn append_labels_file(labels_path: str, labels: Vec<OutcomeLabel>) needs { std.sys.Fs } {
+    if labels.len() == 0 {
+        return
+    }
+    let parent = match try std.path.parent(labels_path) {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    if parent.len() > 0 {
+        match try std.sys.Fs.make_dir_all(parent) {
+            .Ok(_) => (),
+            .Err(_) => return,
+        }
+    }
+    let rows = ""
+    for label in labels {
+        let copy = OutcomeLabel {
+            ts: label.ts.clone(),
+            question: redact_label_text(label.question),
+            outcome: label.outcome,
+            note: redact_label_text(label.note),
+            labeled_at: label.labeled_at.clone(),
+            outcome_source: label.outcome_source.clone(),
+            evidence: redact_label_text(label.evidence),
+        }
+        rows.push(json_compact(outcome_label_json(copy)))
+        rows.push("\n")
+    }
+    let existing = match read_optional_text(labels_path) {
+        .Some(t) => t,
+        .None => "",
+    }
+    existing.push(rows)
+    match try std.sys.Fs.write_atomic(labels_path, std.bytes.of_str(existing)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
