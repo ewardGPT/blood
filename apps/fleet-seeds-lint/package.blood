@@ -1,0 +1,8 @@
+/// `fleet-seeds-lint`: blocking seeds lint scoped to non-closed issues.
+Package {
+    name: "fleet_seeds_lint"
+    version: "0.1.0"
+    src: "."
+    entry: "fleet_seeds_lint.main"
+    caps: [.Fs, .Env, .Process, .Stdio]
+}
